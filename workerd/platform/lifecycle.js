@@ -167,23 +167,30 @@ export class RuntimeCapacity {
 
 // This source runs INSIDE the dynamic Worker. Never call abortIsolate in the
 // static platform host. Nonces are incarnation identifiers, not credentials.
-export function managedModules(code, target, nonce, specs = {}, failureAttributes = () => ({})){
+export function managedModules(code, target, nonce, specs = {}, failureAttributes = () => ({}), tailKey = ""){
   const main=code.mainModule;
   return {
-    '__cellhive-state.js': `export ${Lifetime.toString()}; export const life=new Lifetime(); globalThis.__cellhiveLife=life;`,
+    '__cellhive-state.js': `export ${Lifetime.toString()}; export const life=new Lifetime(); globalThis.__cellhiveLife=life; ${tailKey ? "export const tailDebug=console.debug.bind(console);" : ""}`,
     '__cellhive-quota.js': quotaSource(code.limits?.subRequests, specs),
     '__cellhive-workers.js': `export * from 'cloudflare:workers'; import {waitUntil as original} from 'cloudflare:workers'; import {life} from '__cellhive-state.js'; export const waitUntil=p=>original(life.background(p));`,
     '__cellhive-managed.js': `
       import {WorkerEntrypoint,abortIsolate} from 'cloudflare:workers';
       import {runInvocation} from '__cellhive-quota.js';
-      import {life} from '__cellhive-state.js';
+      import {life${tailKey ? ',tailDebug' : ''}} from '__cellhive-state.js';
       import * as target from ${JSON.stringify(main)};
       const nonce=${JSON.stringify(nonce)};
       const failureAttributes=${failureAttributes.toString()};
       const diagnosticHeader='x-cellhive-invocation-failure';
-      const failure=(stage,error,origin)=>new Response(String(error),{status:500,headers:{
-        [diagnosticHeader]:encodeURIComponent(JSON.stringify(failureAttributes(stage,error,500,origin)))
-      }});
+      const failure=(stage,error,origin)=>{
+        const diagnostics=failureAttributes(stage,error,500,origin);
+        ${tailKey ? `if(origin==='user_function'){
+          tailDebug('__cellhive_fetch_throw_v1__',${JSON.stringify(tailKey)},
+            diagnostics['cellhive.error_name'] || 'Error',diagnostics['cellhive.error'],diagnostics['cellhive.error_frame']);
+        }` : ''}
+        return new Response(String(error),{status:500,headers:{
+          [diagnosticHeader]:encodeURIComponent(JSON.stringify(diagnostics))
+        }});
+      };
       function cleanResponse(res){
         if(!res.headers.has(diagnosticHeader))return res;
         const headers=new Headers(res.headers);headers.delete(diagnosticHeader);

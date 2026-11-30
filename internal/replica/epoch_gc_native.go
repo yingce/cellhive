@@ -63,6 +63,16 @@ func (m *Manager) readRetiredMark(ctx context.Context, s cell.Scope) (*uint64, e
 	return &mark.Below, nil
 }
 
+// RetiredBelow reads the authoritative GC floor for offline inventory. Zero
+// means that the scope has no retirement marker.
+func (m *Manager) RetiredBelow(ctx context.Context, s cell.Scope) (uint64, error) {
+	mark, err := m.readRetiredMark(ctx, s)
+	if err != nil || mark == nil {
+		return 0, err
+	}
+	return *mark, nil
+}
+
 // retireNativeEpochs uses only celld's stream-wide retired.json. No per-epoch
 // seal, tombstone, reader-pin or retirement objects are read or written.
 func (m *Manager) retireNativeEpochs(ctx context.Context, s cell.Scope, current uint64, keepPrevious int, opts RetireOptions) (int, error) {

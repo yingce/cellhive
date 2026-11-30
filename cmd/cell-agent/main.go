@@ -59,7 +59,38 @@ import (
 	"cellhive/internal/workflow"
 )
 
+func validateAgentArgs(args []string) error {
+	if len(args) == 2 && (args[0] == "coordination-init" || args[0] == "coordination-recovery-init") && args[1] == "--offline" {
+		return nil
+	}
+	if len(args) != 0 {
+		return fmt.Errorf("unsupported cell-agent arguments; use offline export/convert/import for schema migration")
+	}
+	return nil
+}
+
+func nativeCaptureMode(capture, native string) (bool, error) {
+	captureEnabled := capture != "off" && capture != "0" && capture != "false"
+	switch native {
+	case "":
+		return captureEnabled, nil
+	case "off", "0", "false":
+		return false, nil
+	case "on", "1", "true":
+		if !captureEnabled {
+			return false, errors.New("native capture recovery requires capture enabled")
+		}
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid CELLHIVE_CAPTURE_NATIVE value %q", native)
+	}
+}
+
 func main() {
+	if err := validateAgentArgs(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	level := slog.LevelInfo
 	if value := os.Getenv("CELLHIVE_LOG_LEVEL"); value != "" {
 		if err := level.UnmarshalText([]byte(value)); err != nil {
@@ -69,7 +100,18 @@ func main() {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	cfg := config.FromEnv()
+	// Native capture reconstructs a verified full image on cold admission.
+	nativeCapture, err := nativeCaptureMode(os.Getenv("CELLHIVE_CAPTURE"), os.Getenv("CELLHIVE_CAPTURE_NATIVE"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if nativeCapture {
+		cfg.PagedRestore = false
+	}
 	if err := cfg.Validate(); err != nil {
 		log.Error("invalid config", "err", err)
 		os.Exit(2)
@@ -98,7 +140,7 @@ func main() {
 		log.Warn(w)
 	}
 
-	b, err := openBucket(context.Background(), cfg)
+	b, err := openBucket(ctx, cfg)
 	if err != nil {
 		log.Error("open bucket", "err", err)
 		os.Exit(1)
@@ -122,20 +164,17 @@ func main() {
 	}
 	var coordinationBucket *coordination.Bucket
 	if cfg.CoordinationBackend == "redis" {
-		coordinationBucket, err = coordination.Open(context.Background(), b, cfg.CoordinationRedisURL, cfg.CoordinationRegion)
+		coordinationBucket, err = coordination.Open(ctx, b, cfg.CoordinationRedisURL, cfg.CoordinationRegion)
 		if err != nil {
 			log.Error("open coordination authority failed", "err", err)
 			os.Exit(1)
 		}
 		defer coordinationBucket.Close()
 		b = coordinationBucket
-	} else if err = coordination.CheckObjectMode(context.Background(), b); err != nil {
+	} else if err = coordination.CheckObjectMode(ctx, b); err != nil {
 		log.Error("coordination binding check failed", "err", err)
 		os.Exit(1)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	// OpenTelemetry OTLP/HTTP export (ADR-167). Empty endpoint = no-op.
 	tel, err := telemetry.New(ctx, telemetry.Config{
@@ -223,6 +262,8 @@ func main() {
 	peerMgr := peer.NewManager(peerTransport)
 	nodeLog := nodelog.New(b, cfg.NodeID)
 
+	// A GC proof must read the remote chain, even when the owner has a local LTX cache.
+	go spool.RunCompaction(bucket.WithReadSource(ctx, bucket.CompactionRead), replica.New(b).VerifyFollowerSegments, log)
 	rep := replica.New(b)
 	if cleanup, err := rep.EnableLocalLTXCache(cfg.DataDir); err != nil {
 		log.Warn("local LTX cache disabled", "err", err)
@@ -472,6 +513,36 @@ func main() {
 	// read-only requests that never start capture. Epoch zero plans all epochs.
 	store.LocalDurable = func(hctx context.Context, sc cell.Scope) (uint64, error) {
 		return rep.DurableWatermarkChain(hctx, sc, 0)
+	}
+	if nativeCapture {
+		// Startup has already completed BOTH startupUploads.ReplaySpool and
+		// takeoverRecovery.RecoverLocal above. Claim/BeforeTakeover recovers
+		// predecessor followers; this per-open flush covers accepted live spool
+		// entries before an old local image can be replaced.
+		store.NativeSchema = true
+		store.RecoverVerified = func(rctx context.Context, sc cell.Scope, path string) (cell.LTXPosition, error) {
+			expected, _, err := om.Resolve(rctx, sc)
+			if err != nil {
+				return cell.LTXPosition{}, err
+			}
+			r := cellcapture.ImageRecovery{Replica: rep,
+				Finalize: func(ctx context.Context, stage string, _ uint64) error {
+					return cellstore.RequireNativeImage(ctx, stage)
+				},
+				Replay: uploader.FlushScope,
+				Verify: func(ctx context.Context, scope cell.Scope) error {
+					current, _, err := om.Resolve(ctx, scope)
+					if err != nil {
+						return err
+					}
+					if current.Node != cfg.NodeID || current.Session != cfg.SessionID || current.Epoch != expected.Epoch {
+						return owner.ErrNotOwner
+					}
+					return nil
+				},
+			}
+			return r.Recover(rctx, sc, path)
+		}
 	}
 
 	// Cold restore (ADR-092): a fresh owner hydrates a cell from its bucket
@@ -924,6 +995,7 @@ func main() {
 	} else {
 		captureMgr = &cellcapture.Manager{
 			Store:        store,
+			NativeCuts:   nativeCapture,
 			Committer:    srv.CaptureCommitter(),
 			AutoSnapshot: true,
 			PrepareContinuation: func(cctx context.Context, sc cell.Scope) error {
@@ -2060,11 +2132,11 @@ func runCellDiskLoop(ctx context.Context, log *slog.Logger, store *cellstore.Sto
 				if cerr != nil {
 					return true, false
 				}
-				txid, terr := c.TxID(ctx)
+				pos, terr := c.DiskEvictionPosition(ctx, ep)
 				if terr != nil {
 					return true, false
 				}
-				if ok, cerr := rep.Covers(ctx, sc, ep, txid); cerr == nil && ok {
+				if ok, cerr := rep.Covers(ctx, sc, pos.Epoch, pos.TXID); cerr == nil && ok {
 					return true, true
 				}
 				return true, false
@@ -2088,16 +2160,16 @@ func runCellDiskLoop(ctx context.Context, log *slog.Logger, store *cellstore.Sto
 				// (and been acked) after the eligibility check above, and the
 				// bucket manifest must still cover it.
 				verify := func() error {
-					txid, terr := c.TxID(ctx)
+					pos, terr := c.DiskEvictionPosition(ctx, ep)
 					if terr != nil {
 						return terr
 					}
-					covered, rerr := rep.Covers(ctx, sc, ep, txid)
+					covered, rerr := rep.Covers(ctx, sc, pos.Epoch, pos.TXID)
 					if rerr != nil {
 						return rerr
 					}
 					if !covered {
-						return fmt.Errorf("cellstore: bucket manifest does not cover txid %d", txid)
+						return fmt.Errorf("cellstore: bucket manifest does not cover txid %d", pos.TXID)
 					}
 					return nil
 				}
@@ -2349,71 +2421,7 @@ func runWorkflowRetentionLoop(ctx context.Context, log *slog.Logger, srv *server
 // CELLHIVE_BUCKET uses the local filesystem; unknown schemes must fail closed
 // rather than turning a cloud URL into a local path.
 func openBucket(ctx context.Context, cfg config.Config) (bucket.Bucket, error) {
-	if cfg.BucketURL == "" {
-		return bucket.NewFSBucket(cfg.BucketDir)
-	}
-	if strings.HasPrefix(cfg.BucketURL, "s3://") {
-		name := strings.TrimPrefix(cfg.BucketURL, "s3://")
-		data, err := bucket.NewS3Bucket(ctx, bucket.S3Options{
-			Endpoint:  cfg.S3Endpoint,
-			Region:    cfg.S3Region,
-			AccessKey: cfg.S3AccessKey,
-			SecretKey: cfg.S3SecretKey,
-			Bucket:    name,
-			PathStyle: cfg.S3PathStyle,
-		})
-		if err != nil {
-			return nil, err
-		}
-		return bucket.NewS3ControlBucket(data), nil
-	}
-	if strings.HasPrefix(cfg.BucketURL, "oss://") || strings.HasPrefix(cfg.BucketURL, "cos://") {
-		name := cfg.BucketURL[6:]
-		if name == "" || strings.Contains(name, "/") {
-			return nil, fmt.Errorf("invalid provider bucket name %q", name)
-		}
-		endpoint, access, secret := cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey
-		var appender bucket.PositionAppender
-		var err error
-		if strings.HasPrefix(cfg.BucketURL, "oss://") {
-			if cfg.OSSEndpoint == "" {
-				return nil, fmt.Errorf("OSS_ENDPOINT is required")
-			}
-			endpoint = cfg.OSSEndpoint
-			if !strings.Contains(endpoint, "://") {
-				endpoint = "https://" + endpoint
-			}
-			access, secret = cfg.OSSAccessKey, cfg.OSSSecretKey
-			appender, err = bucket.NewOSSAppender(endpoint, name, access, secret)
-		} else {
-			endpoint = cfg.COSEndpoint
-			access, secret = cfg.COSAccessKey, cfg.COSSecretKey
-			if cfg.COSEndpoint == "" {
-				return nil, fmt.Errorf("COS_ENDPOINT is required")
-			}
-			appender, err = bucket.NewCOSAppender(endpoint, access, secret)
-		}
-		if err != nil {
-			return nil, err
-		}
-		region := cfg.S3Region
-		if strings.HasPrefix(cfg.BucketURL, "cos://") {
-			endpoint, region, err = bucket.COSServiceEndpoint(endpoint, name)
-			if err != nil {
-				return nil, err
-			}
-		}
-		data, err := bucket.NewS3Bucket(ctx, bucket.S3Options{Endpoint: endpoint, Region: region, AccessKey: access, SecretKey: secret, Bucket: name, PathStyle: false, DisableOptionalChecksums: true})
-		if err != nil {
-			return nil, err
-		}
-		return bucket.NewProviderBucket(data, appender, bucket.AuthorityOptions{ValidateRoots: cfg.AuthorityMode == "validate" || cfg.AuthorityMode == "reclaim", ReclaimRetired: cfg.AuthorityMode == "reclaim"}), nil
-	}
-	scheme := cfg.BucketURL
-	if i := strings.Index(scheme, "://"); i >= 0 {
-		scheme = scheme[:i]
-	}
-	return nil, fmt.Errorf("unsupported bucket scheme %q: authority storage must implement atomic create, CAS, and conditional delete", scheme)
+	return config.OpenBucket(ctx, cfg)
 }
 
 // projectionCacheTTL bounds how long a dispatch callback may reuse a routing

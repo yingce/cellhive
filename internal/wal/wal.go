@@ -127,6 +127,40 @@ func Read(path string) (*Snapshot, error) {
 		}
 		return nil, err
 	}
+	return readBytes(data)
+}
+
+// ReadThrough reads exactly an independently established committed cut. It
+// ignores legitimate uncommitted/rollback spill bytes after that cut, but never
+// accepts a shorter parseable prefix. The caller must exclude writers/rotation.
+func ReadThrough(path string, cut Position) (*Snapshot, error) {
+	if !cut.Valid || cut.Frames == 0 || cut.PageSize < 512 || cut.PageSize > 65536 || cut.Frames > uint64((int64(^uint64(0)>>1)-walHeaderSize)/int64(frameHdrSize+cut.PageSize)) {
+		return nil, errors.New("wal: invalid committed cut")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, cut.EndOffset()))
+	if err != nil || int64(len(data)) != cut.EndOffset() {
+		return nil, errors.Join(err, io.ErrUnexpectedEOF)
+	}
+	snapshot, err := readBytes(data)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(snapshot.Frames)) != cut.Frames || snapshot.Header.PageSize != cut.PageSize || snapshot.Header.Salt1 != cut.Salt1 || snapshot.Header.Salt2 != cut.Salt2 || snapshot.Frames[len(snapshot.Frames)-1].DBSize != cut.Commit {
+		return nil, errors.New("wal: committed cut does not match complete WAL prefix")
+	}
+	last := data[len(data)-int(cut.PageSize)-frameHdrSize:]
+	if binary.BigEndian.Uint32(last[16:20]) != cut.Checksum1 || binary.BigEndian.Uint32(last[20:24]) != cut.Checksum2 {
+		return nil, ErrChecksum
+	}
+	return snapshot, nil
+}
+
+func readBytes(data []byte) (*Snapshot, error) {
 	if len(data) < walHeaderSize {
 		return nil, ErrNoWAL
 	}

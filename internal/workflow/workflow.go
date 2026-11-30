@@ -39,7 +39,7 @@ const (
 )
 
 const schema = `
-CREATE TABLE IF NOT EXISTS instances (
+CREATE TABLE IF NOT EXISTS _cf_instances (
   id             TEXT PRIMARY KEY,
   params         BLOB,
   status         TEXT NOT NULL,
@@ -55,34 +55,35 @@ CREATE TABLE IF NOT EXISTS instances (
   target_version INTEGER NOT NULL DEFAULT 0,
   target_class   TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS instances_retention ON instances(status, updated_ms);
-CREATE TABLE IF NOT EXISTS steps (
+CREATE INDEX IF NOT EXISTS _cf_instances_retention ON _cf_instances(status, updated_ms);
+CREATE TABLE IF NOT EXISTS _cf_steps (
   instance_id TEXT NOT NULL,
   name        TEXT NOT NULL,
   result      BLOB,
   PRIMARY KEY (instance_id, name)
 );
-CREATE TABLE IF NOT EXISTS events (
+CREATE TABLE IF NOT EXISTS _cf_events (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   instance_id TEXT NOT NULL,
   payload     BLOB,
   created_ms  INTEGER NOT NULL,
   consumed    INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS step_attempts (
+CREATE TABLE IF NOT EXISTS _cf_step_attempts (
   instance_id TEXT NOT NULL,
   name        TEXT NOT NULL,
   attempts    INTEGER NOT NULL DEFAULT 0,
   last_error  TEXT NOT NULL DEFAULT '',
+  retry_at_ms INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (instance_id, name)
 );
-CREATE TABLE IF NOT EXISTS waits (
+CREATE TABLE IF NOT EXISTS _cf_waits (
   instance_id TEXT NOT NULL,
   name        TEXT NOT NULL,
   deadline_ms INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (instance_id, name)
 );
-CREATE INDEX IF NOT EXISTS events_instance ON events(instance_id, id);
+CREATE INDEX IF NOT EXISTS _cf_events_instance ON _cf_events(instance_id, id);
 `
 
 // Store persists workflow instances in cells.
@@ -130,7 +131,7 @@ func (s *Store) CompletedSteps(ctx context.Context, ns, name, id string) ([]Comp
 	if err != nil {
 		return nil, err
 	}
-	rows, err := c.DB.QueryContext(ctx, `SELECT name, result FROM steps WHERE instance_id=? ORDER BY rowid`, id)
+	rows, err := c.DB.QueryContext(ctx, `SELECT name, result FROM _cf_steps WHERE instance_id=? ORDER BY rowid`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -185,14 +186,15 @@ func (s *Store) cell(ctx context.Context, ns, name string) (*cellstore.Cell, err
 		return nil, err
 	}
 	for _, stmt := range []string{
-		`ALTER TABLE events ADD COLUMN consumed INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE instances ADD COLUMN run_token TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE instances ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE instances ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE instances ADD COLUMN target_worker TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE instances ADD COLUMN target_bundle TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE instances ADD COLUMN target_version INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE instances ADD COLUMN target_class TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE _cf_step_attempts ADD COLUMN retry_at_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE _cf_events ADD COLUMN consumed INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE _cf_instances ADD COLUMN run_token TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE _cf_instances ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE _cf_instances ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE _cf_instances ADD COLUMN target_worker TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE _cf_instances ADD COLUMN target_bundle TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE _cf_instances ADD COLUMN target_version INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE _cf_instances ADD COLUMN target_class TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := c.Tx(ctx, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, stmt)
@@ -251,7 +253,7 @@ func (s *Store) ClaimRunLimited(ctx context.Context, ns, name, id string, ttlMs 
 	now := s.now().UnixMilli()
 	var leased bool
 	if _, err := s.writeWake(ctx, c, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx, `SELECT status, lease_until_ms, generation FROM instances WHERE id = ?`, id).Scan(&cur, &lease, &gen); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT status, lease_until_ms, generation FROM _cf_instances WHERE id = ?`, id).Scan(&cur, &lease, &gen); err != nil {
 			return err
 		}
 		switch Status(cur) {
@@ -263,7 +265,7 @@ func (s *Store) ClaimRunLimited(ctx context.Context, ns, name, id string, ttlMs 
 		}
 		if limit > 0 {
 			var active int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM instances WHERE status = ? AND lease_until_ms > ? AND id <> ?`, string(StatusRunning), now, id).Scan(&active); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM _cf_instances WHERE status = ? AND lease_until_ms > ? AND id <> ?`, string(StatusRunning), now, id).Scan(&active); err != nil {
 				return err
 			}
 			if active >= limit {
@@ -273,7 +275,7 @@ func (s *Store) ClaimRunLimited(ctx context.Context, ns, name, id string, ttlMs 
 		token = newRunToken()
 		gen++
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE instances SET run_token = ?, lease_until_ms = ?, generation = ?, status = ?, updated_ms = ? WHERE id = ?`,
+			`UPDATE _cf_instances SET run_token = ?, lease_until_ms = ?, generation = ?, status = ?, updated_ms = ? WHERE id = ?`,
 			token, now+ttlMs, gen, string(StatusRunning), now, id); err != nil {
 			return err
 		}
@@ -302,7 +304,7 @@ func (s *Store) RenewRun(ctx context.Context, ns, name, id, token string, ttlMs 
 	if err != nil {
 		return err
 	}
-	n, err := execCell(ctx, c, `UPDATE instances SET lease_until_ms = ? WHERE id = ? AND run_token = ?`,
+	n, err := execCell(ctx, c, `UPDATE _cf_instances SET lease_until_ms = ? WHERE id = ? AND run_token = ?`,
 		s.now().UnixMilli()+ttlMs, id, token)
 	if err != nil {
 		return err
@@ -320,7 +322,7 @@ func (s *Store) RunStatus(ctx context.Context, ns, name, id, token string) (Stat
 		return "", err
 	}
 	var cur, tok string
-	if err := c.DB.QueryRowContext(ctx, `SELECT status, run_token FROM instances WHERE id = ?`, id).Scan(&cur, &tok); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT status, run_token FROM _cf_instances WHERE id = ?`, id).Scan(&cur, &tok); err != nil {
 		return "", err
 	}
 	if token != "" && tok != token {
@@ -335,7 +337,7 @@ func (s *Store) ReleaseRun(ctx context.Context, ns, name, id, token string) erro
 	if err != nil {
 		return err
 	}
-	_, err = execCell(ctx, c, `UPDATE instances SET lease_until_ms = 0, run_token = '' WHERE id = ? AND (run_token = ? OR ? = '')`, id, token, token)
+	_, err = execCell(ctx, c, `UPDATE _cf_instances SET lease_until_ms = 0, run_token = '' WHERE id = ? AND (run_token = ? OR ? = '')`, id, token, token)
 	return err
 }
 
@@ -352,7 +354,7 @@ func (s *Store) Prune(ctx context.Context, ns, name string, beforeMs int64) (int
 	// concurrent Resume/Restart had just moved back to queued.
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx,
-			`SELECT id FROM instances WHERE status IN (?,?,?) AND updated_ms < ?`,
+			`SELECT id FROM _cf_instances WHERE status IN (?,?,?) AND updated_ms < ?`,
 			string(StatusComplete), string(StatusErrored), string(StatusTerminated), beforeMs)
 		if err != nil {
 			return err
@@ -372,13 +374,13 @@ func (s *Store) Prune(ctx context.Context, ns, name string, beforeMs int64) (int
 		}
 		rows.Close()
 		for _, id := range ids {
-			for _, tbl := range []string{"steps", "step_attempts", "events", "waits"} {
+			for _, tbl := range []string{"_cf_steps", "_cf_step_attempts", "_cf_events", "_cf_waits"} {
 				if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl+" WHERE instance_id = ?", id); err != nil {
 					return err
 				}
 			}
 			res, err := tx.ExecContext(ctx,
-				`DELETE FROM instances WHERE id=? AND status IN (?,?,?) AND updated_ms < ?`,
+				`DELETE FROM _cf_instances WHERE id=? AND status IN (?,?,?) AND updated_ms < ?`,
 				id, string(StatusComplete), string(StatusErrored), string(StatusTerminated), beforeMs)
 			if err != nil {
 				return err
@@ -422,7 +424,7 @@ func (s *Store) pruneRetentionBatch(ctx context.Context, ns, name string, succes
 	}
 	removed := 0
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id FROM instances WHERE (status=? AND ? > 0 AND updated_ms < ?) OR (status=? AND ? > 0 AND updated_ms < ?) LIMIT ?`, string(StatusComplete), successBefore, successBefore, string(StatusErrored), errorBefore, errorBefore, limit)
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM _cf_instances WHERE (status=? AND ? > 0 AND updated_ms < ?) OR (status=? AND ? > 0 AND updated_ms < ?) LIMIT ?`, string(StatusComplete), successBefore, successBefore, string(StatusErrored), errorBefore, errorBefore, limit)
 		if err != nil {
 			return err
 		}
@@ -440,12 +442,12 @@ func (s *Store) pruneRetentionBatch(ctx context.Context, ns, name string, succes
 		}
 		rows.Close()
 		for _, id := range ids {
-			for _, tbl := range []string{"steps", "step_attempts", "events", "waits"} {
+			for _, tbl := range []string{"_cf_steps", "_cf_step_attempts", "_cf_events", "_cf_waits"} {
 				if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl+" WHERE instance_id = ?", id); err != nil {
 					return err
 				}
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM instances WHERE id = ?`, id); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM _cf_instances WHERE id = ?`, id); err != nil {
 				return err
 			}
 			removed++
@@ -463,7 +465,7 @@ func (s *Store) Drop(ctx context.Context, ns, name string) error {
 		return err
 	}
 	if _, err := c.Tx(ctx, func(tx *sql.Tx) error {
-		for _, tbl := range []string{"steps", "step_attempts", "events", "waits", "instances"} {
+		for _, tbl := range []string{"_cf_steps", "_cf_step_attempts", "_cf_events", "_cf_waits", "_cf_instances"} {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
 				return err
 			}
@@ -475,34 +477,36 @@ func (s *Store) Drop(ctx context.Context, ns, name string) error {
 	return nil
 }
 
-// GetAttempt returns the persisted retry attempt count/error for a step.
-func (s *Store) GetAttempt(ctx context.Context, ns, name, id, step string) (int, string, bool, error) {
-	c, err := s.cell(ctx, ns, name)
-	if err != nil {
-		return 0, "", false, err
-	}
-	var attempts int
-	var lastErr string
-	err = c.DB.QueryRowContext(ctx, `SELECT attempts, last_error FROM step_attempts WHERE instance_id = ? AND name = ?`, id, step).Scan(&attempts, &lastErr)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, "", false, nil
-		}
-		return 0, "", false, err
-	}
-	return attempts, lastErr, true, nil
+type Attempt struct {
+	Attempts  int    `json:"attempts"`
+	Error     string `json:"error"`
+	RetryAtMs int64  `json:"retry_at_ms"`
+	Found     bool   `json:"found"`
 }
 
-// SetAttempt upserts the retry attempt count/error for a step (durable retries).
+func (s *Store) GetAttempt(ctx context.Context, ns, name, id, step string) (Attempt, error) {
+	var a Attempt
+	c, err := s.cell(ctx, ns, name)
+	if err != nil {
+		return a, err
+	}
+	err = c.DB.QueryRowContext(ctx, `SELECT attempts,last_error,retry_at_ms FROM _cf_step_attempts WHERE instance_id=? AND name=?`, id, step).Scan(&a.Attempts, &a.Error, &a.RetryAtMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, nil
+	}
+	a.Found = err == nil
+	return a, err
+}
+
+const putAttemptSQL = `INSERT INTO _cf_step_attempts(instance_id,name,attempts,last_error,retry_at_ms) VALUES(?,?,?,?,?)
+	ON CONFLICT(instance_id,name) DO UPDATE SET attempts=excluded.attempts,last_error=excluded.last_error,retry_at_ms=excluded.retry_at_ms`
+
 func (s *Store) SetAttempt(ctx context.Context, ns, name, id, step string, attempts int, lastErr string, run ...string) error {
 	c, err := s.cell(ctx, ns, name)
 	if err != nil {
 		return err
 	}
-	_, err = execRunCell(ctx, c, id, run,
-		`INSERT INTO step_attempts(instance_id, name, attempts, last_error) VALUES(?,?,?,?)
-		 ON CONFLICT(instance_id, name) DO UPDATE SET attempts = excluded.attempts, last_error = excluded.last_error`,
-		id, step, attempts, lastErr)
+	_, err = execRunCell(ctx, c, id, run, putAttemptSQL, id, step, attempts, lastErr, 0)
 	return err
 }
 
@@ -512,7 +516,7 @@ func (s *Store) ClearAttempt(ctx context.Context, ns, name, id, step string, run
 	if err != nil {
 		return err
 	}
-	_, err = execRunCell(ctx, c, id, run, `DELETE FROM step_attempts WHERE instance_id = ? AND name = ?`, id, step)
+	_, err = execRunCell(ctx, c, id, run, `DELETE FROM _cf_step_attempts WHERE instance_id = ? AND name = ?`, id, step)
 	return err
 }
 
@@ -523,7 +527,7 @@ func (s *Store) SetWait(ctx context.Context, ns, name, id, step string, deadline
 		return err
 	}
 	_, err = execCell(ctx, c,
-		`INSERT INTO waits(instance_id, name, deadline_ms) VALUES(?,?,?)
+		`INSERT INTO _cf_waits(instance_id, name, deadline_ms) VALUES(?,?,?)
 		 ON CONFLICT(instance_id, name) DO UPDATE SET deadline_ms = excluded.deadline_ms`, id, step, deadlineMs)
 	return err
 }
@@ -534,7 +538,7 @@ func (s *Store) ClearWait(ctx context.Context, ns, name, id, step string, run ..
 	if err != nil {
 		return err
 	}
-	_, err = execRunCell(ctx, c, id, run, `DELETE FROM waits WHERE instance_id = ? AND name = ?`, id, step)
+	_, err = execRunCell(ctx, c, id, run, `DELETE FROM _cf_waits WHERE instance_id = ? AND name = ?`, id, step)
 	return err
 }
 
@@ -545,7 +549,7 @@ func (s *Store) GetWait(ctx context.Context, ns, name, id, step string) (int64, 
 		return 0, false, err
 	}
 	var deadline int64
-	err = c.DB.QueryRowContext(ctx, `SELECT deadline_ms FROM waits WHERE instance_id = ? AND name = ?`, id, step).Scan(&deadline)
+	err = c.DB.QueryRowContext(ctx, `SELECT deadline_ms FROM _cf_waits WHERE instance_id = ? AND name = ?`, id, step).Scan(&deadline)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, false, nil
@@ -575,7 +579,7 @@ func (s *Store) ConsumeEventForStep(ctx context.Context, ns, name, id, step, evT
 			return err
 		}
 		if step != "" {
-			err := tx.QueryRowContext(ctx, `SELECT result FROM steps WHERE instance_id=? AND name=?`, id, step).Scan(&payload)
+			err := tx.QueryRowContext(ctx, `SELECT result FROM _cf_steps WHERE instance_id=? AND name=?`, id, step).Scan(&payload)
 			if err == nil {
 				found = true
 				return nil
@@ -585,21 +589,21 @@ func (s *Store) ConsumeEventForStep(ctx context.Context, ns, name, id, step, evT
 			}
 		}
 		var eventID int64
-		err := tx.QueryRowContext(ctx, `SELECT id,payload FROM events WHERE instance_id=? AND consumed=0 AND (?='' OR CASE WHEN json_valid(CAST(payload AS TEXT)) THEN json_extract(CAST(payload AS TEXT),'$.type') END=?) ORDER BY id LIMIT 1`, id, evType, evType).Scan(&eventID, &payload)
+		err := tx.QueryRowContext(ctx, `SELECT id,payload FROM _cf_events WHERE instance_id=? AND consumed=0 AND (?='' OR CASE WHEN json_valid(CAST(payload AS TEXT)) THEN json_extract(CAST(payload AS TEXT),'$.type') END=?) ORDER BY id LIMIT 1`, id, evType, evType).Scan(&eventID, &payload)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE events SET consumed=1 WHERE id=?`, eventID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE _cf_events SET consumed=1 WHERE id=?`, eventID); err != nil {
 			return err
 		}
 		if step != "" {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO steps(instance_id,name,result) VALUES(?,?,?)`, id, step, payload); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO _cf_steps(instance_id,name,result) VALUES(?,?,?)`, id, step, payload); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM waits WHERE instance_id=? AND name=?`, id, step); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM _cf_waits WHERE instance_id=? AND name=?`, id, step); err != nil {
 				return err
 			}
 		}
@@ -618,7 +622,7 @@ func checkRunTx(ctx context.Context, tx *sql.Tx, id string, run []string) error 
 		return nil
 	}
 	var current string
-	err := tx.QueryRowContext(ctx, `SELECT run_token FROM instances WHERE id=?`, id).Scan(&current)
+	err := tx.QueryRowContext(ctx, `SELECT run_token FROM _cf_instances WHERE id=?`, id).Scan(&current)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrStaleRun
 	}
@@ -688,7 +692,7 @@ func (s *Store) CreateWithTarget(ctx context.Context, ns, name, id string, param
 	}
 	now := s.now().UnixMilli()
 	if _, err := s.writeWake(ctx, c, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `INSERT INTO instances(id, params, status, created_ms, updated_ms, target_worker, target_bundle, target_version, target_class) VALUES(?,?,?,?,?,?,?,?,?)
+		res, err := tx.ExecContext(ctx, `INSERT INTO _cf_instances(id, params, status, created_ms, updated_ms, target_worker, target_bundle, target_version, target_class) VALUES(?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO NOTHING`,
 			id, params, string(StatusQueued), now, now, target.Worker, target.BundleSHA, target.Version, target.ClassName)
 		if err != nil {
@@ -725,7 +729,7 @@ func (s *Store) CreateBatchWithTarget(ctx context.Context, ns, name string, inst
 			}
 			ids[i] = id
 			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO instances(id, params, status, created_ms, updated_ms, target_worker, target_bundle, target_version, target_class) VALUES(?,?,?,?,?,?,?,?,?)
+				`INSERT INTO _cf_instances(id, params, status, created_ms, updated_ms, target_worker, target_bundle, target_version, target_class) VALUES(?,?,?,?,?,?,?,?,?)
 				 ON CONFLICT(id) DO NOTHING`,
 				id, in.Params, string(StatusQueued), now, now, target.Worker, target.BundleSHA, target.Version, target.ClassName); err != nil {
 				return err
@@ -758,7 +762,7 @@ func (s *Store) Get(ctx context.Context, ns, name, id string) (Instance, error) 
 	var in Instance
 	var status string
 	err = c.DB.QueryRowContext(ctx,
-		`SELECT id, params, status, output, error, created_ms, updated_ms, target_worker, target_bundle, target_version, target_class FROM instances WHERE id = ?`, id).
+		`SELECT id, params, status, output, error, created_ms, updated_ms, target_worker, target_bundle, target_version, target_class FROM _cf_instances WHERE id = ?`, id).
 		Scan(&in.ID, &in.Params, &status, &in.Output, &in.Error, &in.CreatedMs, &in.UpdatedMs, &in.TargetWorker, &in.TargetBundle, &in.TargetVersion, &in.TargetClass)
 	if err != nil {
 		return Instance{}, err
@@ -785,7 +789,7 @@ func (s *Store) ListPage(ctx context.Context, ns, name string, limit, offset int
 		return nil, fmt.Errorf("negative workflow page offset")
 	}
 	rows, err := c.DB.QueryContext(ctx,
-		`SELECT id, params, status, output, error, created_ms, updated_ms, target_worker, target_bundle, target_version, target_class FROM instances
+		`SELECT id, params, status, output, error, created_ms, updated_ms, target_worker, target_bundle, target_version, target_class FROM _cf_instances
 		 WHERE (?='' OR status=?) AND (?=0 OR created_ms>=?) AND (?=0 OR created_ms<=?)
 		 ORDER BY created_ms DESC, id DESC LIMIT ? OFFSET ?`, string(status), string(status), fromMs, fromMs, toMs, toMs, limit, offset)
 	if err != nil {
@@ -812,7 +816,7 @@ func (s *Store) SetStatus(ctx context.Context, ns, name, id string, status Statu
 		return err
 	}
 	_, err = execRunCell(ctx, c, id, run,
-		`UPDATE instances SET status = ?, error = ?, updated_ms = ?, run_token = CASE WHEN ? THEN '' ELSE run_token END, lease_until_ms = CASE WHEN ? THEN 0 ELSE lease_until_ms END WHERE id = ?`,
+		`UPDATE _cf_instances SET status = ?, error = ?, updated_ms = ?, run_token = CASE WHEN ? THEN '' ELSE run_token END, lease_until_ms = CASE WHEN ? THEN 0 ELSE lease_until_ms END WHERE id = ?`,
 		string(status), errText, s.now().UnixMilli(), status != StatusRunning, status != StatusRunning, id)
 	return err
 }
@@ -827,7 +831,7 @@ func (s *Store) Delete(ctx context.Context, ns, name, id string) (bool, error) {
 	}
 	var removed bool
 	if _, err := c.Tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM instances WHERE id = ?`, id)
+		res, err := tx.ExecContext(ctx, `DELETE FROM _cf_instances WHERE id = ?`, id)
 		if err != nil {
 			return err
 		}
@@ -835,7 +839,7 @@ func (s *Store) Delete(ctx context.Context, ns, name, id string) (bool, error) {
 			return nil
 		}
 		removed = true
-		for _, tbl := range []string{"steps", "step_attempts", "events", "waits"} {
+		for _, tbl := range []string{"_cf_steps", "_cf_step_attempts", "_cf_events", "_cf_waits"} {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl+" WHERE instance_id = ?", id); err != nil {
 				return err
 			}
@@ -854,7 +858,7 @@ func (s *Store) SetOutput(ctx context.Context, ns, name, id string, output []byt
 		return err
 	}
 	_, err = execRunCell(ctx, c, id, run,
-		`UPDATE instances SET status = ?, output = ?, updated_ms = ?, run_token = '', lease_until_ms = 0 WHERE id = ?`,
+		`UPDATE _cf_instances SET status = ?, output = ?, updated_ms = ?, run_token = '', lease_until_ms = 0 WHERE id = ?`,
 		string(StatusComplete), output, s.now().UnixMilli(), id)
 	return err
 }
@@ -870,7 +874,7 @@ func (s *Store) Resume(ctx context.Context, ns, name, id string) error {
 		return err
 	}
 	_, err = s.writeWake(ctx, c, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE instances SET status=?,updated_ms=? WHERE id=?`, string(StatusQueued), s.now().UnixMilli(), id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE _cf_instances SET status=?,updated_ms=? WHERE id=?`, string(StatusQueued), s.now().UnixMilli(), id); err != nil {
 			return err
 		}
 		return s.queueTx(ctx, tx, c, id, s.now().UnixMilli())
@@ -890,13 +894,13 @@ func (s *Store) Restart(ctx context.Context, ns, name, id string) error {
 	}
 	now := s.now().UnixMilli()
 	_, err = s.writeWake(ctx, c, func(tx *sql.Tx) error {
-		for _, tbl := range []string{"steps", "step_attempts", "events", "waits"} {
+		for _, tbl := range []string{"_cf_steps", "_cf_step_attempts", "_cf_events", "_cf_waits"} {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl+" WHERE instance_id = ?", id); err != nil {
 				return err
 			}
 		}
 		_, err := tx.ExecContext(ctx,
-			`UPDATE instances SET status = ?, output = NULL, error = '', updated_ms = ?, run_token = '', lease_until_ms = 0 WHERE id = ?`,
+			`UPDATE _cf_instances SET status = ?, output = NULL, error = '', updated_ms = ?, run_token = '', lease_until_ms = 0 WHERE id = ?`,
 			string(StatusQueued), now, id)
 		if err != nil {
 			return err
@@ -913,7 +917,7 @@ func (s *Store) PutStep(ctx context.Context, ns, name, id, step string, result [
 		return err
 	}
 	_, err = execRunCell(ctx, c, id, run,
-		`INSERT INTO steps(instance_id, name, result) VALUES(?,?,?)
+		`INSERT INTO _cf_steps(instance_id, name, result) VALUES(?,?,?)
 		 ON CONFLICT(instance_id, name) DO NOTHING`, id, step, result)
 	return err
 }
@@ -926,7 +930,7 @@ func (s *Store) GetStep(ctx context.Context, ns, name, id, step string) ([]byte,
 	}
 	var result []byte
 	err = c.DB.QueryRowContext(ctx,
-		`SELECT result FROM steps WHERE instance_id = ? AND name = ?`, id, step).Scan(&result)
+		`SELECT result FROM _cf_steps WHERE instance_id = ? AND name = ?`, id, step).Scan(&result)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, false, nil
@@ -943,10 +947,10 @@ func (s *Store) AppendEvent(ctx context.Context, ns, name, id string, payload []
 		return err
 	}
 	_, err = s.writeWake(ctx, c, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO events(instance_id,payload,created_ms) VALUES(?,?,?)`, id, payload, s.now().UnixMilli()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO _cf_events(instance_id,payload,created_ms) VALUES(?,?,?)`, id, payload, s.now().UnixMilli()); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE instances SET status=? WHERE id=? AND status=?`, string(StatusQueued), id, string(StatusSleeping)); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE _cf_instances SET status=? WHERE id=? AND status=?`, string(StatusQueued), id, string(StatusSleeping)); err != nil {
 			return err
 		}
 		return s.queueTx(ctx, tx, c, id, s.now().UnixMilli())
@@ -961,7 +965,7 @@ func (s *Store) Events(ctx context.Context, ns, name, id string) ([][]byte, erro
 		return nil, err
 	}
 	rows, err := c.DB.QueryContext(ctx,
-		`SELECT payload FROM events WHERE instance_id = ? ORDER BY id`, id)
+		`SELECT payload FROM _cf_events WHERE instance_id = ? ORDER BY id`, id)
 	if err != nil {
 		return nil, err
 	}

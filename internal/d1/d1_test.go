@@ -90,8 +90,8 @@ func TestMigrationAtomicAndIdempotent(t *testing.T) {
 	if err != nil || applied {
 		t.Fatalf("retry = %v, %v", applied, err)
 	}
-	if _, err := s.ApplyMigration(ctx, "acme", "main", "0001_init.sql", good+" SELECT 1;"); err == nil {
-		t.Fatal("changed migration was silently skipped")
+	if applied, err := s.ApplyMigration(ctx, "acme", "main", "0001_init.sql", "INSERT INTO migrated VALUES ('duplicate');"); err != nil || applied {
+		t.Fatalf("changed migration retry = %v, %v", applied, err)
 	}
 	rows, err = s.ListMigrations(ctx, "acme", "main")
 	if err != nil || len(rows) != 1 || rows[0].Name != "0001_init.sql" {
@@ -177,7 +177,7 @@ func TestExportSQLRoundTripAndTableFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	all, err := s.ExportSQL(ctx, "acme", "source", nil, true, true)
-	if err != nil || strings.Contains(string(all), "__cellhive_d1_imports") {
+	if err != nil || strings.Contains(string(all), "_cf_d1_imports") {
 		t.Fatalf("internal import ledger leaked into SQL export: %v, %s", err, all)
 	}
 	for _, statement := range []string{`CREATE TABLE seqtest(id INTEGER PRIMARY KEY AUTOINCREMENT)`, `INSERT INTO seqtest DEFAULT VALUES`, `INSERT INTO seqtest DEFAULT VALUES`, `DELETE FROM seqtest WHERE id=2`} {
@@ -215,8 +215,8 @@ func TestCustomMigrationTableIsIndependent(t *testing.T) {
 			t.Fatalf("whitespace retry %q = %v, %v", table, applied, err)
 		}
 	}
-	if _, err := s.ApplyMigrationTable(ctx, "acme", "main", `custom"migrations`, "0001_init.sql", "CREATE TABLE changed(v TEXT);"); err == nil {
-		t.Fatal("changed custom migration was accepted")
+	if applied, err := s.ApplyMigrationTable(ctx, "acme", "main", `custom"migrations`, "0001_init.sql", "CREATE TABLE changed(v TEXT);"); err != nil || applied {
+		t.Fatalf("custom migration retry = %v, %v", applied, err)
 	}
 	if _, err := s.ListMigrationsTable(ctx, "acme", "main", "sqlite_master"); err == nil {
 		t.Fatal("reserved table name was accepted")
@@ -327,7 +327,7 @@ func TestDumpReturnsSanitizedSQLite(t *testing.T) {
 	if !bytes.HasPrefix(dump, []byte("SQLite format 3")) {
 		t.Fatalf("dump header = %q", dump[:min(len(dump), 16)])
 	}
-	if bytes.Contains(dump, []byte("cell_meta")) || bytes.Contains(dump, []byte("__cellhive")) {
+	if bytes.Contains(dump, []byte("_cf_")) {
 		t.Fatal("dump leaked CellHive internal tables")
 	}
 }

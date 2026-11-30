@@ -317,25 +317,29 @@ func (m *Manager) RetireEpochsWithOptions(ctx context.Context, s cell.Scope, cur
 // RestoreChain buffers the native planner's selected cross-epoch chain.
 // Large-cell paths should use PageFetcher or OpenRestoreChain instead.
 func (m *Manager) RestoreChain(ctx context.Context, s cell.Scope, maxEpoch uint64) ([]Segment, error) {
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		segs, err := m.restoreChainOnce(ctx, s, maxEpoch)
-		if err == nil {
-			return segs, nil
+	var segments []Segment
+	err := retryRestoreRead(ctx, func() (bool, error) {
+		var err error
+		segments, err = m.restoreChainOnce(ctx, s, maxEpoch)
+		return true, err
+	})
+	return segments, err
+}
+
+// Epoch GC may retire an input after planning. Replan on missing read objects,
+// but never repeat publication or local finalization on its own failure.
+func retryRestoreRead(ctx context.Context, attempt func() (reading bool, err error)) error {
+	for i := 0; ; i++ {
+		reading, err := attempt()
+		if !reading || !errors.Is(err, bucket.ErrNotFound) || i == 2 {
+			return err
 		}
-		if !errors.Is(err, bucket.ErrNotFound) {
-			return nil, err
-		}
-		// Epoch GC may have retired an epoch that this attempt planned to read.
-		// Re-list: a newer complete baseline can move the start epoch above it.
-		lastErr = err
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	return nil, lastErr
 }
 
 func (m *Manager) restoreChainOnce(ctx context.Context, s cell.Scope, maxEpoch uint64) ([]Segment, error) {

@@ -3,6 +3,7 @@ package upload
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -36,6 +37,15 @@ type Spool struct {
 	mu  sync.Mutex
 	seq uint64
 	n   int
+
+	// The scope index is rebuilt from the existing CHSP1 headers on open. A
+	// cold activation needs only its own IDs and reads one payload at a time.
+	// Each indexed ID records whether the owner disk is its sole known copy.
+	byScope          map[cell.Scope]map[uint64]bool
+	localOnly        map[cell.Scope]int
+	scopes           map[uint64]cell.Scope
+	unresolved       error
+	quarantineErrors map[cell.Scope]error
 
 	// parentSynced memoizes only the parent-directory fsync needed after creating
 	// the spool directory. The spool directory itself changes on every publish
@@ -92,6 +102,7 @@ func (s *Spool) quarantine(name string) {
 		return
 	}
 	s.mu.Lock()
+	s.recordQuarantine(s.scopes[id], name)
 	if id <= s.seq && s.n > 0 {
 		s.n--
 	}
@@ -118,13 +129,34 @@ func OpenSpool(dir string, maxEntries int) (*Spool, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	s := &Spool{dir: dir, max: maxEntries}
+	s := &Spool{
+		dir: dir, max: maxEntries,
+		byScope:   make(map[cell.Scope]map[uint64]bool),
+		localOnly: make(map[cell.Scope]int),
+		scopes:    make(map[uint64]cell.Scope),
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".corrupt") {
+			id, _ := parseSpoolID(strings.TrimSuffix(e.Name(), ".corrupt"))
+			sc, _ := readSpoolScope(filepath.Join(dir, e.Name()), id)
+			s.recordQuarantine(sc, e.Name())
+			if id > s.seq {
+				s.seq = id
+			}
+			continue
+		}
 		if id, ok := parseSpoolID(e.Name()); ok {
+			scope, err := readSpoolScope(filepath.Join(dir, e.Name()), id)
+			if err != nil {
+				s.unresolved = fmt.Errorf("upload: unreadable spool header %s: %w", e.Name(), err)
+			} else {
+				// Old formats carry no peer proof. Replay these before fleet ACK.
+				s.index(scope, id, true)
+			}
 			s.n++
 			if id > s.seq {
 				s.seq = id
@@ -132,6 +164,79 @@ func OpenSpool(dir string, maxEntries int) (*Spool, error) {
 		}
 	}
 	return s, nil
+}
+
+// A corrupt entry with no recoverable scope must fail all cuts closed.
+func (s *Spool) recordQuarantine(sc cell.Scope, name string) {
+	err := fmt.Errorf("upload: unresolved quarantined spool %s", name)
+	if sc == (cell.Scope{}) {
+		s.unresolved = err
+		return
+	}
+	if s.quarantineErrors == nil {
+		s.quarantineErrors = make(map[cell.Scope]error)
+	}
+	s.quarantineErrors[sc] = err
+}
+
+func readSpoolScope(path string, id uint64) (cell.Scope, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return cell.Scope{}, err
+	}
+	defer f.Close()
+	var header [len(spoolMagic) + 8 + 8 + 4]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil {
+		return cell.Scope{}, err
+	}
+	n := binary.BigEndian.Uint32(header[len(header)-4:])
+	if string(header[:len(spoolMagic)]) != spoolMagic || binary.BigEndian.Uint64(header[len(spoolMagic):]) != id || n > 1<<16 {
+		return cell.Scope{}, fmt.Errorf("invalid spool header")
+	}
+	name := make([]byte, n)
+	if _, err := io.ReadFull(f, name); err != nil {
+		return cell.Scope{}, err
+	}
+	return cell.ParseScope(string(name))
+}
+
+func (s *Spool) index(sc cell.Scope, id uint64, localOnly bool) {
+	if s.byScope[sc] == nil {
+		s.byScope[sc] = make(map[uint64]bool)
+	}
+	s.byScope[sc][id] = localOnly
+	if localOnly {
+		s.localOnly[sc]++
+	}
+	s.scopes[id] = sc
+}
+
+func (s *Spool) scopeErrorLocked(sc cell.Scope) error {
+	if s.unresolved != nil {
+		return s.unresolved
+	}
+	return s.quarantineErrors[sc]
+}
+
+func (s *Spool) scopeIDs(sc cell.Scope) ([]uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.scopeErrorLocked(sc); err != nil {
+		return nil, err
+	}
+	ids := make([]uint64, 0, len(s.byScope[sc]))
+	for id := range s.byScope[sc] {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids, nil
+}
+
+func (s *Spool) contains(id uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.scopes[id]
+	return ok
 }
 
 func parseSpoolID(name string) (uint64, bool) {
@@ -153,6 +258,22 @@ func (s *Spool) path(id uint64) string {
 // the append; the file may still exist, but the caller must not treat the entry
 // as durable (replay is idempotent if it is later found).
 func (s *Spool) Append(sc cell.Scope, epoch uint64, segments [][]byte) (uint64, error) {
+	id, err := s.appendFile(sc, epoch, segments)
+	if err == nil {
+		s.publish(sc, id, true)
+	}
+	return id, err
+}
+
+func (s *Spool) publish(sc cell.Scope, id uint64, localOnly bool) {
+	s.mu.Lock()
+	s.index(sc, id, localOnly)
+	s.mu.Unlock()
+}
+
+// The caller publishes the scope index after fsync. Batcher registers the
+// queue owner in that same short critical section; disk I/O needs no lane lock.
+func (s *Spool) appendFile(sc cell.Scope, epoch uint64, segments [][]byte) (uint64, error) {
 	started := time.Now()
 	s.appendCalls.Add(1)
 	defer func() { s.appendNanos.Add(time.Since(started).Nanoseconds()) }()
@@ -246,6 +367,18 @@ func (s *Spool) Remove(id uint64) error {
 		return err
 	}
 	s.mu.Lock()
+	sc := s.scopes[id]
+	delete(s.scopes, id)
+	if s.byScope[sc][id] {
+		s.localOnly[sc]--
+		if s.localOnly[sc] == 0 {
+			delete(s.localOnly, sc)
+		}
+	}
+	delete(s.byScope[sc], id)
+	if len(s.byScope[sc]) == 0 {
+		delete(s.byScope, sc)
+	}
 	if s.n > 0 {
 		s.n--
 	}
@@ -299,6 +432,14 @@ func (s *Spool) load(limit int, strict bool) ([]SpoolEntry, error) {
 			continue
 		}
 		ent, err := decodeSpoolEntry(data)
+		if err == nil {
+			s.mu.Lock()
+			scope, indexed := s.scopes[id]
+			s.mu.Unlock()
+			if ent.ID != id || (indexed && ent.Scope != scope) {
+				err = fmt.Errorf("upload: inconsistent identity in spool %s", name)
+			}
+		}
 		if err != nil {
 			if strict {
 				return nil, fmt.Errorf("upload: unreadable spool %s: %w", name, err)

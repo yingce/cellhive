@@ -72,7 +72,7 @@ func BenchmarkPutTxBatch100(b *testing.B) {
 			for j := 0; j < 100; j++ {
 				k := fmt.Sprintf("k%d", (base+j)%100000)
 				if _, err := tx.ExecContext(ctx,
-					`INSERT INTO kv(key,value,meta,updated_ms) VALUES(?,?,?,0)
+					`INSERT INTO _cf_kv(key,value,meta,updated_ms) VALUES(?,?,?,0)
 					 ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, val, nil); err != nil {
 					return err
 				}
@@ -133,7 +133,7 @@ func BenchmarkUpsertInTx(b *testing.B) {
 		if err := c.txNoBump(ctx, func(tx *sql.Tx) error {
 			k := "k" + strconv.Itoa(i%1000)
 			_, err := tx.ExecContext(ctx,
-				`INSERT INTO kv(key,value,meta,updated_ms) VALUES(?,?,?,0)
+				`INSERT INTO _cf_kv(key,value,meta,updated_ms) VALUES(?,?,?,0)
 				 ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, val, nil)
 			return err
 		}); err != nil {

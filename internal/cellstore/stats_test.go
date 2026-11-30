@@ -109,7 +109,7 @@ func TestKVExpiryIndexUsed(t *testing.T) {
 		t.Fatalf("cell: %v", err)
 	}
 	rows, err := c.DB.QueryContext(ctx,
-		`EXPLAIN QUERY PLAN SELECT MIN(expires_ms) FROM kv WHERE expires_ms>0`)
+		`EXPLAIN QUERY PLAN SELECT MIN(expires_ms) FROM _cf_kv WHERE expires_ms>0`)
 	if err != nil {
 		t.Fatalf("explain: %v", err)
 	}

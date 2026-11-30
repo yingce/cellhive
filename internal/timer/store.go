@@ -24,26 +24,26 @@ type Store struct {
 }
 
 const schema = `
-CREATE TABLE IF NOT EXISTS timers (
+CREATE TABLE IF NOT EXISTS _cf_timers (
   token      TEXT PRIMARY KEY,
   due_ms     INTEGER NOT NULL,
   kind       TEXT NOT NULL,
   scope      TEXT NOT NULL,
   occurrence TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS timers_due ON timers(due_ms);
-CREATE INDEX IF NOT EXISTS timers_kind_occurrence ON timers(kind, occurrence);
-CREATE INDEX IF NOT EXISTS timers_due_token ON timers(due_ms, token);
-CREATE TABLE IF NOT EXISTS timer_retry (
+CREATE INDEX IF NOT EXISTS _cf_timers_due ON _cf_timers(due_ms);
+CREATE INDEX IF NOT EXISTS _cf_timers_kind_occurrence ON _cf_timers(kind, occurrence);
+CREATE INDEX IF NOT EXISTS _cf_timers_due_token ON _cf_timers(due_ms, token);
+CREATE TABLE IF NOT EXISTS _cf_timer_retry (
   token          TEXT PRIMARY KEY,
   attempt        INTEGER NOT NULL,
   retry_after_ms INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS fired (
+CREATE TABLE IF NOT EXISTS _cf_fired (
   token      TEXT PRIMARY KEY,
   expires_ms INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS fired_expires ON fired(expires_ms);
+CREATE INDEX IF NOT EXISTS _cf_fired_expires ON _cf_fired(expires_ms);
 `
 
 // InsertTx allows a producer sharing the timer cell to commit its state and
@@ -53,7 +53,7 @@ func InsertTx(ctx context.Context, tx *sql.Tx, t Timer) error {
 	if !t.Kind.Valid() || t.Token == "" {
 		return fmt.Errorf("timer: invalid transactional timer")
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO timers(token,due_ms,kind,scope,occurrence) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM fired WHERE token=?) ON CONFLICT(token) DO UPDATE SET due_ms=excluded.due_ms,kind=excluded.kind,scope=excluded.scope,occurrence=excluded.occurrence WHERE NOT EXISTS (SELECT 1 FROM timer_retry WHERE token=excluded.token)`, t.Token, t.DueAtMs, string(t.Kind), t.Scope, t.Occurrence, t.Token)
+	_, err := tx.ExecContext(ctx, `INSERT INTO _cf_timers(token,due_ms,kind,scope,occurrence) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM _cf_fired WHERE token=?) ON CONFLICT(token) DO UPDATE SET due_ms=excluded.due_ms,kind=excluded.kind,scope=excluded.scope,occurrence=excluded.occurrence WHERE NOT EXISTS (SELECT 1 FROM _cf_timer_retry WHERE token=excluded.token)`, t.Token, t.DueAtMs, string(t.Kind), t.Scope, t.Occurrence, t.Token)
 	return err
 }
 
@@ -69,7 +69,7 @@ func NewStore(ctx context.Context, c *cellstore.Cell) (*Store, error) {
 	// Timer stores are opened on every due poll. Re-running the idempotent DDL
 	// inside Cell.Tx would still advance its capture txid on every read.
 	var objects int
-	err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name IN ('timers','timers_due','timers_kind_occurrence','timers_due_token','timer_retry','fired','fired_expires')`).Scan(&objects)
+	err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name IN ('_cf_timers','_cf_timers_due','_cf_timers_kind_occurrence','_cf_timers_due_token','_cf_timer_retry','_cf_fired','_cf_fired_expires')`).Scan(&objects)
 	if err != nil {
 		return nil, fmt.Errorf("timer: check schema: %w", err)
 	}
@@ -94,7 +94,7 @@ func NewStore(ctx context.Context, c *cellstore.Cell) (*Store, error) {
 func (s *Store) NextDue(ctx context.Context) (int64, error) {
 	var next sql.NullInt64
 	if err := s.cell.DB.QueryRowContext(ctx, `SELECT MIN(CASE WHEN r.retry_after_ms > t.due_ms THEN r.retry_after_ms ELSE t.due_ms END)
-		FROM timers t LEFT JOIN timer_retry r ON r.token=t.token`).Scan(&next); err != nil {
+		FROM _cf_timers t LEFT JOIN _cf_timer_retry r ON r.token=t.token`).Scan(&next); err != nil {
 		return 0, err
 	}
 	if !next.Valid {
@@ -109,7 +109,7 @@ func (s *Store) NextDue(ctx context.Context) (int64, error) {
 func (s *Store) KVExpiryDue(ctx context.Context) (int64, bool, error) {
 	var due sql.NullInt64
 	var count int
-	err := s.cell.DB.QueryRowContext(ctx, `SELECT MIN(due_ms), COUNT(*) FROM timers WHERE kind=? AND occurrence=?`,
+	err := s.cell.DB.QueryRowContext(ctx, `SELECT MIN(due_ms), COUNT(*) FROM _cf_timers WHERE kind=? AND occurrence=?`,
 		string(KindKVExpire), string(KindKVExpire)).Scan(&due, &count)
 	if err != nil {
 		return 0, false, err
@@ -179,10 +179,10 @@ func (s *Store) Upsert(ctx context.Context, t Timer) error {
 // DO object's single alarm, ADR-079).
 func (s *Store) RemoveByOccurrence(ctx context.Context, occurrence string) error {
 	_, err := s.cell.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM timer_retry WHERE token IN (SELECT token FROM timers WHERE occurrence=?)`, occurrence); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM _cf_timer_retry WHERE token IN (SELECT token FROM _cf_timers WHERE occurrence=?)`, occurrence); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM timers WHERE occurrence=?`, occurrence)
+		_, err := tx.ExecContext(ctx, `DELETE FROM _cf_timers WHERE occurrence=?`, occurrence)
 		return err
 	})
 	if err == nil {
@@ -194,10 +194,10 @@ func (s *Store) RemoveByOccurrence(ctx context.Context, occurrence string) error
 // Due returns timers due at or before nowMs, ascending by due time, excluding
 // tokens already fired within their TTL. limit <= 0 means no limit.
 func (s *Store) Due(ctx context.Context, nowMs int64, limit int) ([]Timer, error) {
-	q := `SELECT t.token, t.due_ms, t.kind, t.scope, t.occurrence, r.token IS NOT NULL FROM timers t
-	      LEFT JOIN timer_retry r ON r.token=t.token
+	q := `SELECT t.token, t.due_ms, t.kind, t.scope, t.occurrence, r.token IS NOT NULL FROM _cf_timers t
+	      LEFT JOIN _cf_timer_retry r ON r.token=t.token
 	      WHERE t.due_ms <= ? AND COALESCE(r.retry_after_ms, 0) <= ?
-	        AND t.token NOT IN (SELECT token FROM fired WHERE expires_ms > ?)
+	        AND t.token NOT IN (SELECT token FROM _cf_fired WHERE expires_ms > ?)
 	      ORDER BY t.due_ms ASC, t.token ASC`
 	args := []any{nowMs, nowMs, nowMs}
 	if limit > 0 {
@@ -226,14 +226,14 @@ func (s *Store) Due(ctx context.Context, nowMs int64, limit int) ([]Timer, error
 // one transaction, so a successful dispatch is not re-delivered within the TTL.
 func (s *Store) MarkFired(ctx context.Context, token string, expiresMs int64) error {
 	_, err := s.cell.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO fired(token, expires_ms) VALUES(?,?)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO _cf_fired(token, expires_ms) VALUES(?,?)
 			ON CONFLICT(token) DO UPDATE SET expires_ms=excluded.expires_ms`, token, expiresMs); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM timers WHERE token = ?`, token); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM _cf_timers WHERE token = ?`, token); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM timer_retry WHERE token = ?`, token); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM _cf_timer_retry WHERE token = ?`, token); err != nil {
 			return err
 		}
 		return nil
@@ -249,7 +249,7 @@ func (s *Store) MarkFired(ctx context.Context, token string, expiresMs int64) er
 func (s *Store) IsFired(ctx context.Context, token string, nowMs int64) (bool, error) {
 	var n int
 	if err := s.cell.DB.QueryRowContext(ctx,
-		`SELECT count(1) FROM fired WHERE token = ? AND expires_ms > ?`, token, nowMs).Scan(&n); err != nil {
+		`SELECT count(1) FROM _cf_fired WHERE token = ? AND expires_ms > ?`, token, nowMs).Scan(&n); err != nil {
 		return false, err
 	}
 	return n > 0, nil
@@ -259,7 +259,7 @@ func (s *Store) IsFired(ctx context.Context, token string, nowMs int64) (bool, e
 func (s *Store) Prune(ctx context.Context, nowMs int64) (int, error) {
 	var n int64
 	if _, err := s.cell.Tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM fired WHERE expires_ms <= ?`, nowMs)
+		res, err := tx.ExecContext(ctx, `DELETE FROM _cf_fired WHERE expires_ms <= ?`, nowMs)
 		if err != nil {
 			return err
 		}
@@ -275,7 +275,7 @@ func (s *Store) Prune(ctx context.Context, nowMs int64) (int, error) {
 // on every timer poll when there is nothing to prune.
 func (s *Store) HasExpiredFired(ctx context.Context, nowMs int64) (bool, error) {
 	var found int
-	err := s.cell.DB.QueryRowContext(ctx, `SELECT 1 FROM fired WHERE expires_ms <= ? LIMIT 1`, nowMs).Scan(&found)
+	err := s.cell.DB.QueryRowContext(ctx, `SELECT 1 FROM _cf_fired WHERE expires_ms <= ? LIMIT 1`, nowMs).Scan(&found)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -285,6 +285,6 @@ func (s *Store) HasExpiredFired(ctx context.Context, nowMs int64) (bool, error) 
 // Count returns the number of live (unfired) timer rows.
 func (s *Store) Count(ctx context.Context) (int, error) {
 	var n int
-	err := s.cell.DB.QueryRowContext(ctx, `SELECT count(1) FROM timers`).Scan(&n)
+	err := s.cell.DB.QueryRowContext(ctx, `SELECT count(1) FROM _cf_timers`).Scan(&n)
 	return n, err
 }

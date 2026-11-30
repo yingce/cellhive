@@ -22,6 +22,12 @@ func TestSchedulingOutboxQueueVisibilityRetryAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, name := range []string{"_cf_messages", "_cf_idempotency", "_cf_queue_meta", "_cf_messages_claim", "_cf_messages_available", "_cf_messages_source", "_cf_messages_idem", "_cf_idempotency_expiry", "_cf_schedule_outbox", "_cf_schedule_outbox_messages_INSERT"} {
+		var n int
+		if err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE name=?`, name).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("schema object %s: count=%d err=%v", name, n, err)
+		}
+	}
 	read := func() scheduleoutbox.Snapshot {
 		t.Helper()
 		s, err := scheduleoutbox.Read(ctx, c.DB, scheduleoutbox.Queue)
@@ -56,7 +62,7 @@ func TestSchedulingOutboxQueueVisibilityRetryAndDelete(t *testing.T) {
 	}
 	aborted := errors.New("rollback")
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM messages`); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM _cf_messages`); err != nil {
 			return err
 		}
 		return aborted

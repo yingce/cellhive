@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -278,7 +279,7 @@ func (s *Server) handleCellImport(w http.ResponseWriter, r *http.Request) {
 		dataEpoch = shardEpoch
 	}
 	spool := filepath.Join(dir, "snapshot.ltx")
-	watermark, err := encodeImportedSQLite(ctx, path, spool, !sc.IsReservedClass())
+	watermark, err := encodeImportedSQLite(ctx, path, spool, !sc.IsReservedClass(), s.Store != nil && s.Store.NativeSchema)
 	if err != nil {
 		writeErr(w, 400, "invalid_sqlite", err.Error())
 		return
@@ -353,12 +354,26 @@ func (s *Server) handleCellImport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"scope": sc.String(), "epoch": dataEpoch, "owner_epoch": epoch, "txid": watermark, "imported": true})
 }
 
-func encodeImportedSQLite(ctx context.Context, path, spool string, nativeDO bool) (uint64, error) {
-	c, err := cellstore.OpenAt(ctx, path)
+func encodeImportedSQLite(ctx context.Context, path, spool string, nativeDO, nativeFormat bool) (uint64, error) {
+	if nativeDO {
+		return EncodeOfflineSnapshot(ctx, path, spool, 1)
+	}
+	c, err := cellstore.OpenImportAtMode(ctx, path, nativeFormat)
 	if err != nil {
 		return 0, err
 	}
 	defer c.Close()
+	return encodeSnapshotStream(ctx, spool, c.SnapshotStream)
+}
+
+// EncodeOfflineSnapshot streams a complete, verified standalone SQLite image at the given chain cut.
+func EncodeOfflineSnapshot(ctx context.Context, path, spool string, cut uint64) (uint64, error) {
+	return encodeSnapshotStream(ctx, spool, func(ctx context.Context, partBytes int, fn cellstore.SnapshotPartFunc) (uint64, uint32, uint32, error) {
+		return streamImportedNativeSQLite(ctx, path, cut, partBytes, fn)
+	})
+}
+
+func encodeSnapshotStream(ctx context.Context, spool string, stream func(context.Context, int, cellstore.SnapshotPartFunc) (uint64, uint32, uint32, error)) (uint64, error) {
 	f, err := os.OpenFile(spool, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return 0, err
@@ -366,11 +381,8 @@ func encodeImportedSQLite(ctx context.Context, path, spool string, nativeDO bool
 	defer f.Close()
 	out := bufio.NewWriterSize(f, 256<<10)
 	var enc *ltx.NativeEncoder
-	wm, _, _, err := c.SnapshotStream(ctx, ltx.DefaultSnapshotPartBytes, func(_, _ int, watermark uint64, ps, commit, first uint32, pages [][]byte) error {
+	wm, _, _, err := stream(ctx, ltx.DefaultSnapshotPartBytes, func(_, _ int, watermark uint64, ps, commit, first uint32, pages [][]byte) error {
 		if enc == nil {
-			if nativeDO {
-				watermark = 1
-			}
 			var e error
 			enc, e = ltx.NewNativeEncoder(out, ltx.NativeHeader{PageSize: ps, Commit: commit, MinTXID: 1, MaxTXID: watermark, Timestamp: time.Now().UnixMilli()})
 			if e != nil {
@@ -400,10 +412,58 @@ func encodeImportedSQLite(ctx context.Context, path, spool string, nativeDO bool
 	if err == nil {
 		err = f.Sync()
 	}
-	if nativeDO {
-		wm = 1
-	}
 	return wm, err
+}
+
+// Native imports are private, complete SQLite images, not Cell databases.
+// Stream their pages without opening/bootstrapping host metadata or changing
+// workerd's own _cf_ tables. The caller has already checked SQLite integrity.
+func streamImportedNativeSQLite(ctx context.Context, path string, cut uint64, partBytes int, fn cellstore.SnapshotPartFunc) (uint64, uint32, uint32, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer f.Close()
+	var header [100]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil {
+		return 0, 0, 0, err
+	}
+	ps := uint32(binary.BigEndian.Uint16(header[16:18]))
+	if ps == 1 {
+		ps = 65536
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if ps < 512 || ps > 65536 || ps&(ps-1) != 0 || st.Size()%int64(ps) != 0 || st.Size()/int64(ps) > int64(^uint32(0)) {
+		return 0, 0, 0, errors.New("invalid SQLite snapshot page size or length")
+	}
+	commit := uint32(st.Size() / int64(ps))
+	if commit == 0 || partBytes < int(ps) {
+		return 0, 0, 0, errors.New("empty SQLite snapshot or insufficient page buffer")
+	}
+	perPart := partBytes / int(ps)
+	total := (int(commit) + perPart - 1) / perPart
+	buf := make([]byte, perPart*int(ps))
+	for part := 0; part < total; part++ {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, 0, err
+		}
+		first := part*perPart + 1
+		count := min(perPart, int(commit)-first+1)
+		if _, err := f.ReadAt(buf[:count*int(ps)], int64(first-1)*int64(ps)); err != nil {
+			return 0, 0, 0, err
+		}
+		pages := make([][]byte, count)
+		for i := range pages {
+			pages[i] = buf[i*int(ps) : (i+1)*int(ps)]
+		}
+		if err := fn(part, total, cut, ps, commit, uint32(first), pages); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	return cut, ps, commit, nil
 }
 
 // Transfer ownership is temporary for DO shards. Once the complete SQLite

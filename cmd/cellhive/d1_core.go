@@ -201,8 +201,7 @@ func d1MigrationsCore(verb, namespace, database, message string, o d1MigrationsO
 			printJSON(result)
 			return nil
 		}
-		for _, file := range files {
-			name := filepath.Base(file)
+		for _, name := range pending {
 			raw, err := os.ReadFile(filepath.Join(o.directory, name))
 			if err != nil {
 				return err

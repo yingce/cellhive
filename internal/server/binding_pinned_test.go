@@ -39,7 +39,7 @@ func TestPinnedKVVersionMappingAndRevocation(t *testing.T) {
 			t.Fatal(err)
 		}
 		var value string
-		if err := c.DB.QueryRow("SELECT value FROM kv WHERE key='version'").Scan(&value); err != nil || value != want {
+		if err := c.DB.QueryRow("SELECT value FROM _cf_kv WHERE key='version'").Scan(&value); err != nil || value != want {
 			t.Fatalf("pinned value %q: %v", value, err)
 		}
 	}

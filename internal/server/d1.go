@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 
 	"cellhive/internal/d1"
@@ -155,26 +156,17 @@ func (s *Server) handleD1Query(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var res d1.Result
-	// A read-only statement never writes, so it skips the capture proof (the
-	// request is still pinned for eviction by scopeAuth). Mutations, including
-	// PRAGMA/WITH which may write, go through capturedWrite.
-	if d1.IsReadOnly(req.SQL) {
-		var err error
-		res, err = s.D1.Query(r.Context(), ns, db, req.SQL, req.Params)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "d1_error", err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"results": []d1.Result{res}, "success": true})
-		return
-	}
-	if err := s.capturedWrite(r.Context(), d1.Scope(ns, db), func() error {
+	position, err := s.capturedWriteProof(r.Context(), d1.Scope(ns, db), func() error {
 		var e error
 		res, e = s.D1.Query(r.Context(), ns, db, req.SQL, req.Params)
 		return e
-	}); err != nil {
+	})
+	if err != nil {
 		s.captureErr(w, err, "d1_error")
 		return
+	}
+	if position.TXID != 0 {
+		res.Bookmark = strconv.FormatUint(position.TXID, 10)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": []d1.Result{res}, "success": true})
 }
@@ -192,13 +184,17 @@ func (s *Server) handleD1Exec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var res d1.Result
-	if err := s.capturedWrite(r.Context(), d1.Scope(ns, db), func() error {
+	position, err := s.capturedWriteProof(r.Context(), d1.Scope(ns, db), func() error {
 		var e error
 		res, e = s.D1.Exec(r.Context(), ns, db, req.SQL, req.Params)
 		return e
-	}); err != nil {
+	})
+	if err != nil {
 		s.captureErr(w, err, "d1_error")
 		return
+	}
+	if position.TXID != 0 {
+		res.Bookmark = strconv.FormatUint(position.TXID, 10)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": []d1.Result{res}, "success": true})
 }
@@ -216,13 +212,19 @@ func (s *Server) handleD1Batch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var res []d1.Result
-	if err := s.capturedWrite(r.Context(), d1.Scope(ns, db), func() error {
+	position, err := s.capturedWriteProof(r.Context(), d1.Scope(ns, db), func() error {
 		var e error
 		res, e = s.D1.Batch(r.Context(), ns, db, req.Statements)
 		return e
-	}); err != nil {
+	})
+	if err != nil {
 		s.captureErr(w, err, "d1_error")
 		return
+	}
+	if position.TXID != 0 {
+		for i := range res {
+			res[i].Bookmark = strconv.FormatUint(position.TXID, 10)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": res, "success": true})
 }

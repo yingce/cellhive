@@ -7,12 +7,19 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"cellhive/internal/cell"
+	"cellhive/internal/cellcapture"
+	"cellhive/internal/cellstore"
+	"cellhive/internal/control"
+	"cellhive/internal/peer"
+	"cellhive/internal/restore"
 	"cellhive/internal/upload"
 )
 
@@ -72,6 +79,7 @@ func (s *countingBatchSink) AppendBatch(_ context.Context, _ cell.Scope, _ uint6
 
 func TestSerialBucketCommitsShareOneUpload(t *testing.T) {
 	s, _ := newTestServer(t)
+	s.Cfg.Durability = "bucket"
 	sc := cell.Scope{Namespace: "demo", Class: "__kv__", ID: "batched"}
 	rr := do(t, s.Handler(), http.MethodPost, "/v1/internal/claim", "tok", []byte(`{"scope":"`+sc.String()+`"}`))
 	if rr.Code != http.StatusOK {
@@ -188,5 +196,161 @@ func TestRequireBucketWaitsForObjectPutWhileSpoolReturns(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("requireBucket neither returned nor cancelled while PUT blocked")
+	}
+}
+
+// A fsynced owner spool is not a proof available after losing the owner disk.
+// Use the real capture and replica chain, then restore the acknowledged row.
+type gatedReplicaSink struct {
+	upload.Sink
+	release <-chan struct{}
+}
+
+func (s gatedReplicaSink) AppendBatch(ctx context.Context, sc cell.Scope, epoch uint64, segments [][]byte) (string, string, error) {
+	select {
+	case <-s.release:
+		return s.Sink.AppendBatch(ctx, sc, epoch, segments)
+	case <-ctx.Done():
+		return "", "", ctx.Err()
+	}
+}
+
+func TestCellCaptureSpoolProofIsNotRemoteProof(t *testing.T) {
+	s, _ := newTestServer(t)
+	sc := cell.Scope{Namespace: "demo", Class: "__kv__", ID: "capture-remote-proof"}
+	rr := do(t, s.Handler(), http.MethodPost, "/v1/internal/claim", "tok", []byte(`{"scope":"`+sc.String()+`"}`))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("claim: %d %s", rr.Code, rr.Body.String())
+	}
+	s.Lease = nil
+	s.Capture = &cellcapture.Manager{
+		Store: s.Store, Committer: s.CaptureCommitter(), AutoSnapshot: true,
+		Owner: func(context.Context, cell.Scope) (bool, uint64, error) { return true, 1, nil },
+	}
+	defer s.Capture.Stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	release := make(chan struct{})
+	var released sync.Once
+	unblock := func() { released.Do(func() { close(release) }) }
+	defer unblock()
+	up := upload.New(gatedReplicaSink{Sink: s.Replica, release: release}, s.Log, 256, 1<<20, time.Hour)
+	spool, err := upload.OpenSpool(t.TempDir(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up.SetSpool(spool)
+	up.Start(ctx)
+	defer func() { cancel(); up.Stop() }()
+	s.Uploader = up
+	if _, err := s.Capture.Ensure(ctx, sc); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Store.Cell(ctx, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := c.PutTx(ctx, "must-survive-owner-loss", []byte("remote-value"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Capture.Wait(ctx, sc, ticket); err != nil {
+		t.Fatal(err)
+	}
+	assertRestored := func(wantRows int) {
+		t.Helper()
+		segments, err := s.Replica.Restore(ctx, sc, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := make([][]byte, 0, len(segments))
+		for _, segment := range segments {
+			raw = append(raw, segment.Raw)
+		}
+		dst := filepath.Join(t.TempDir(), "restored.db")
+		if _, err := restore.ApplyFile(dst, raw); err != nil {
+			t.Fatal(err)
+		}
+		db, err := cellstore.Open(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var rows int
+		if err := db.QueryRow(`SELECT count(*) FROM _cf_kv WHERE key='must-survive-owner-loss' AND value=?`, []byte("remote-value")).Scan(&rows); err != nil || rows != wantRows {
+			t.Fatalf("restored matching rows=%d want=%d err=%v", rows, wantRows, err)
+		}
+	}
+	// The existing configured proof accepts spool fsync. It must never be used
+	// to justify discarding local state and restoring the bucket-only prefix.
+	assertRestored(0)
+	unblock()
+	if err := up.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Capture.Wait(ctx, sc, ticket); err != nil {
+		t.Fatal(err)
+	}
+	assertRestored(1)
+}
+
+func TestPipelinedFleetProvesEarlierSpoolAndPlatformControl(t *testing.T) {
+	owner, _ := newTestServer(t)
+	follower, _ := newTestServer(t)
+	peerHTTP := httptest.NewServer(follower.Handler())
+	defer peerHTTP.Close()
+	owner.Lease = nil
+	sc := cell.Scope{Namespace: "demo", Class: "__kv__", ID: "mixed"}
+	platform := control.ScopeFor(sc.Namespace)
+	for _, scope := range []cell.Scope{platform, sc} {
+		rr := do(t, owner.Handler(), http.MethodPost, "/v1/internal/claim", "tok", []byte(`{"scope":"`+scope.String()+`"}`))
+		if rr.Code != http.StatusOK {
+			t.Fatal(rr.Body.String())
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	transport := peer.NewStreamTransport(owner.Cfg.TokenPeer, 2, 4)
+	shipper := peer.NewShipBatcher(transport, 256, 4<<20, time.Millisecond, 1, 1, 0, 0)
+	shipper.Start(ctx)
+	defer func() { cancel(); shipper.Stop() }()
+	owner.PeerShipper = shipper
+	up := upload.New(owner.Replica, owner.Log, 256, 1<<20, time.Hour)
+	sp, err := upload.OpenSpool(t.TempDir(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up.SetSpool(sp)
+	owner.Uploader = up
+	first := nativeTestFile(t, 1, 1, []byte("first"))
+	if err := up.EnqueueSpool(ctx, platform, 1, first); err != nil {
+		t.Fatal(err)
+	}
+	commit := func(raw []byte, peer string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/internal/commit_binary?scope="+sc.String()+"&epoch=1&pipelined=1&base=1", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+testRoleJWT(t, "internal"))
+		req.Header.Set("x-cellhive-followers", peer)
+		rr := httptest.NewRecorder()
+		owner.Handler().ServeHTTP(rr, req)
+		return rr
+	}
+	second := nativeTestFile(t, 2, 2, []byte("second"))
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- commit(second, peerHTTP.URL) }()
+	if rr := commit(first, ""); rr.Code != http.StatusOK || !bytes.Contains(rr.Body.Bytes(), []byte(`"bucket-spool"`)) {
+		t.Fatalf("first ACK: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := <-done; rr.Code != http.StatusOK || !bytes.Contains(rr.Body.Bytes(), []byte(`"fleet"`)) {
+		t.Fatalf("second ACK: %d %s", rr.Code, rr.Body.String())
+	}
+	for _, scope := range []cell.Scope{platform, sc} {
+		segs, err := owner.Replica.Restore(ctx, scope, 1)
+		if err != nil || len(segs) != 1 || !bytes.Equal(segs[0].Raw, first) {
+			t.Fatalf("missing bucket predecessor %v: count=%d err=%v", scope, len(segs), err)
+		}
+	}
+	segs, err := follower.Spool.Segments(sc, 1)
+	if err != nil || len(segs) != 1 || !bytes.Equal(segs[0], second) {
+		t.Fatalf("missing follower continuation: count=%d err=%v", len(segs), err)
 	}
 }

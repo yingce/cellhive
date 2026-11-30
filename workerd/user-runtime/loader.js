@@ -99,7 +99,7 @@ function managedCode(entry) {
   const modules=Object.assign({},base.modules);
   // Track importable waitUntil as well as ctx.waitUntil in the same child state.
   modules['tenant.js']=modules['tenant.js'].replaceAll('"cloudflare:workers"','"__cellhive-workers.js"').replaceAll("'cloudflare:workers'","'__cellhive-workers.js'");
-  Object.assign(modules,managedModules(base,entry.plan.directFetch?'default':'CellHiveHost',entry.nonce,entry.plan.spec,invocationFailureAttributes));
+  Object.assign(modules,managedModules(base,entry.plan.directFetch?'default':'CellHiveHost',entry.nonce,entry.plan.spec,invocationFailureAttributes,entry.tailOn ? entry.plan.tailKey : ""));
   const flags=base.limits?.subRequests?[...base.compatibilityFlags.filter(f=>f!=='no_nodejs_als'),'nodejs_als']:base.compatibilityFlags;
   return Object.assign({},base,{mainModule:'__cellhive-managed.js',modules,compatibilityFlags:[...new Set(flags)]});
 }

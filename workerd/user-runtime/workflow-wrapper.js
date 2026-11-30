@@ -17,6 +17,7 @@ prepareBindingEnv(__env, __cellhivePlatform);
 
 class SleepSignal {}
 class StopSignal {}
+class RetryStorageError extends Error {}
 
 function b64encode(s) {
   return btoa(unescape(encodeURIComponent(s)));
@@ -51,6 +52,7 @@ export class CellHiveWorkflow extends WorkerEntrypoint {
       } catch (e) {
         if (e instanceof SleepSignal) return { status: "sleeping" };
         if (e instanceof StopSignal) return { status: "stopped" };
+        if (e instanceof RetryStorageError) throw e;
         await finishError(workflowBridge, eventJson.instanceId, String(e && e.message ? e.message : e));
         return { status: "errored", error: String(e && e.message ? e.message : e) };
       }
@@ -108,13 +110,25 @@ function makeStep(bridge, id) {
   const base = () => ({});
   const named = (name) => ({ name });
 
-  async function getAttempt(name) {
-    const r = await call(bridge, "attempt.get", named(name));
-    if (!r.ok) return 0;
-    return (await r.json()).attempts || 0;
+  // A transient or ambiguous storage response must not finish the workflow
+  // as a tenant error. Let dispatch retry under its normal lease fence.
+  async function retryStateCall(op, params) {
+    try {
+      const r = await call(bridge, op, params);
+      if (r.status === 409) throw new StopSignal();
+      if (!r.ok) throw new Error(op + " returned " + r.status);
+      return await r.json();
+    } catch (e) {
+      if (e instanceof StopSignal) throw e;
+      throw new RetryStorageError("workflow retry state unavailable", { cause: e });
+    }
   }
   async function setAttempt(name, attempts, message) {
     await call(bridge, "attempt.put", Object.assign(named(name), { attempts, error: message || "" }));
+  }
+  async function parkRetry(params) {
+    await retryStateCall("sleep", params);
+    throw new SleepSignal();
   }
   async function clearAttempt(name) {
     await call(bridge, "attempt.delete", named(name));
@@ -153,7 +167,11 @@ function makeStep(bridge, id) {
       const limit = typeof retries.limit === "number" ? retries.limit : 0;
       // Durable retries: the attempt count lives in the cell, so a crash or a
       // re-dispatch resumes the same attempt/backoff instead of restarting.
-      const attempts = await getAttempt(name);
+      const attempt = await retryStateCall("attempt.get", named(name));
+      if (Date.now() < attempt.retry_at_ms) {
+        await parkRetry({ name, wake_at_ms: attempt.retry_at_ms });
+      }
+      const attempts = attempt.attempts || 0;
       try {
         const timeout = parseDurationMs(config.timeout);
         let result;
@@ -168,13 +186,13 @@ function makeStep(bridge, id) {
         return result;
       } catch (e) {
         const next = attempts + 1;
-        await setAttempt(name, next, String(e && e.message ? e.message : e));
-        if (e instanceof NonRetryableError) throw e;
-        if (next > limit) throw e;
-        // Park; a timer re-dispatches after the backoff delay.
+        const message = String(e && e.message ? e.message : e);
+        if (e instanceof NonRetryableError || next > limit) {
+          await setAttempt(name, next, message);
+          throw e;
+        }
         const wake = Date.now() + retryDelayMs(retries, attempts);
-        await call(bridge, "sleep", Object.assign(named(name), { wake_at_ms: wake }));
-        throw new SleepSignal();
+        await parkRetry({ name, attempts: next, error: message, wake_at_ms: wake });
       }
     },
     async sleep(name, duration) {

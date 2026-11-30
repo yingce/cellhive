@@ -47,6 +47,7 @@ type Manager struct {
 	Log          *slog.Logger
 	Checkpoint   time.Duration // owner re-check interval
 	AutoSnapshot bool          // emit a baseline snapshot at first capture
+	NativeCuts   bool          // gated: requires verified cold recovery and ticket-only callers
 	// PrepareContinuation performs required schema initialization under the
 	// resident maintenance gate, before capture fixes its initial WAL cursor.
 	PrepareContinuation func(context.Context, cell.Scope) error
@@ -121,6 +122,7 @@ type resumeHint struct {
 
 type state struct {
 	scope  cell.Scope
+	cell   *cellstore.Cell
 	epoch  uint64
 	cap    *sqlcapture.Capture
 	cancel context.CancelFunc
@@ -171,6 +173,9 @@ func (m *Manager) Ensure(ctx context.Context, scope cell.Scope) (uint64, error) 
 }
 
 func (m *Manager) ensure(ctx context.Context, scope cell.Scope, expectedEpoch uint64) (uint64, error) {
+	if m.NativeCuts && m.Store.RecoverVerified == nil {
+		return 0, errors.New("cellcapture: native capture requires verified cold recovery wiring")
+	}
 	start := time.Now()
 	mode := "error"
 	defer func() {
@@ -199,17 +204,21 @@ func (m *Manager) ensure(ctx context.Context, scope cell.Scope, expectedEpoch ui
 				return 0, err
 			}
 		}
-		baseline, err := c.TxID(ctx)
-		if err != nil {
-			return 0, err
+		baseline := c.RecoveryPosition().TXID
+		if !m.NativeCuts {
+			var err error
+			baseline, err = c.TxID(ctx)
+			if err != nil {
+				return 0, err
+			}
 		}
 		m.mu.Lock()
 		if m.caps == nil {
 			m.caps = map[string]*state{}
 		}
 		if st := m.caps[key]; st != nil {
-			if st.stopping || st.epoch != epoch {
-				if st.epoch != epoch {
+			if st.stopping || st.epoch != epoch || st.cell != c {
+				if st.epoch != epoch || st.cell != c {
 					m.stopLocked(key, st, false)
 				}
 				m.mu.Unlock()
@@ -253,9 +262,17 @@ func (m *Manager) ensure(ctx context.Context, scope cell.Scope, expectedEpoch ui
 			}
 			m.mu.Unlock()
 			mode = "warm"
+			if m.NativeCuts {
+				return st.cap.Stats().DurableTxID, nil
+			}
 			return baseline, nil
 		}
-		cap, err := sqlcapture.New(c, scope, epoch, baseline, m.Committer)
+		var cap *sqlcapture.Capture
+		if m.NativeCuts {
+			cap, err = sqlcapture.NewNativeLoop(ctx, c, scope, epoch, baseline, m.Committer, m.SnapshotMaxBytes)
+		} else {
+			cap, err = sqlcapture.New(c, scope, epoch, baseline, m.Committer)
+		}
 		if err != nil {
 			m.mu.Unlock()
 			return 0, err
@@ -265,7 +282,7 @@ func (m *Manager) ensure(ctx context.Context, scope cell.Scope, expectedEpoch ui
 		cap.SnapshotMaxBytes = m.SnapshotMaxBytes
 		cap.SnapshotPartBytes = m.SnapshotPartBytes
 		cctx, cancel := context.WithCancel(context.Background())
-		if m.AutoCheckpointBytes > 0 {
+		if m.AutoCheckpointBytes > 0 && !m.NativeCuts {
 			cell := c
 			cap.SetCheckpointer(func(cctx context.Context) (uint64, error) { return cell.SafeCheckpoint(cctx) })
 			cap.SetCommittedWatermark(func() uint64 {
@@ -277,11 +294,53 @@ func (m *Manager) ensure(ctx context.Context, scope cell.Scope, expectedEpoch ui
 			})
 			cap.SetAutoCheckpoint(m.AutoCheckpointBytes)
 		}
+		if m.NativeCuts {
+			cap.SetAutoCheckpoint(m.AutoCheckpointBytes)
+		}
 		ready := make(chan struct{})
-		st := &state{scope: scope, epoch: epoch, cap: cap, cancel: cancel, ready: ready,
+		st := &state{scope: scope, cell: c, epoch: epoch, cap: cap, cancel: cancel, ready: ready,
 			stopped: make(chan struct{}), backgroundDone: make(chan struct{})}
 		m.caps[key] = st
 		m.mu.Unlock()
+		if m.NativeCuts {
+			// Full-image staging must not hold the manager-wide mutex. Other
+			// scopes continue while callers for this activation wait on ready.
+			initCtx, initCancel := context.WithCancel(ctx)
+			stopInit := context.AfterFunc(cctx, initCancel)
+			initErr := cap.InitializeNative(initCtx)
+			stopInit()
+			initCancel()
+			if err := initErr; err != nil {
+				close(st.backgroundDone)
+				close(ready)
+				m.mu.Lock()
+				m.stopLocked(key, st, false)
+				m.mu.Unlock()
+				return 0, err
+			}
+			// Native baseline failures retain their exact pending bytes in this
+			// activation. A caller timeout does not discard an ambiguous proof.
+			cap.Start(cctx)
+			go m.watchOwner(cctx, key, scope, st)
+			close(st.backgroundDone)
+			go func() {
+				select {
+				case <-cap.NativeReady():
+				case <-cap.Done():
+				}
+				close(ready)
+			}()
+			select {
+			case <-ready:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+			if err := cap.Err(); err != nil {
+				return 0, err
+			}
+			mode = "native"
+			return cap.Stats().DurableTxID, nil
+		}
 
 		// Initialization belongs to both the request and capture lifetime. Drop
 		// must cancel a snapshot even while the long-lived loop has not started.
@@ -476,6 +535,47 @@ func (m *Manager) Wait(ctx context.Context, scope cell.Scope, txid uint64) error
 	return st.cap.Wait(ctx, txid)
 }
 
+// WaitTicket preserves activation identity across a manager lookup. A ticket
+// issued by an evicted/reopened Cell cannot acknowledge through its successor.
+func (m *Manager) WaitTicket(ctx context.Context, scope cell.Scope, ticket cellstore.CaptureTicket) (cell.LTXPosition, error) {
+	m.mu.Lock()
+	st := m.caps[scope.String()]
+	if st == nil || st.stopping {
+		m.mu.Unlock()
+		return cell.LTXPosition{}, ErrNotOwner
+	}
+	m.mu.Unlock()
+	select {
+	case <-st.ready:
+	case <-ctx.Done():
+		return cell.LTXPosition{}, ctx.Err()
+	}
+	m.mu.Lock()
+	ready := m.caps[scope.String()] == st && !st.stopping
+	m.mu.Unlock()
+	if !ready {
+		return cell.LTXPosition{}, ErrNotOwner
+	}
+	position, err := st.cap.WaitTicket(ctx, ticket)
+	if err != nil {
+		return cell.LTXPosition{}, err
+	}
+	owned, epoch, err := m.Owner(ctx, scope)
+	if err != nil {
+		return cell.LTXPosition{}, err
+	}
+	if !owned || epoch != st.epoch {
+		return cell.LTXPosition{}, ErrNotOwner
+	}
+	m.mu.Lock()
+	current := m.caps[scope.String()] == st && !st.stopping
+	m.mu.Unlock()
+	if !current {
+		return cell.LTXPosition{}, ErrNotOwner
+	}
+	return position, nil
+}
+
 // stopLocked keeps cancelled captures discoverable until all capture work has
 // exited. The reaper also handles timed-out callers without retaining history.
 // m.mu must be held. A non-Drop stop permanently suppresses this state's hint.
@@ -486,7 +586,7 @@ func (m *Manager) stopLocked(key string, st *state, saveHint bool) {
 		}
 		return
 	}
-	st.stopping, st.saveHint = true, saveHint && !st.hintInvalid
+	st.stopping, st.saveHint = true, saveHint && !st.hintInvalid && !m.NativeCuts
 	st.cancel()
 	go func() {
 		<-st.ready
@@ -586,11 +686,12 @@ func (m *Manager) Drain(ctx context.Context) error {
 			if c == nil {
 				return nil
 			}
-			txid, err := c.TxID(ctx)
+			ticket, err := c.CaptureTicket(ctx)
 			if err != nil {
 				return err
 			}
-			return it.cap.Wait(ctx, txid)
+			_, err = it.cap.WaitTicket(ctx, ticket)
+			return err
 		}()
 		if err != nil && firstErr == nil {
 			firstErr = err

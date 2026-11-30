@@ -43,15 +43,15 @@ func Current(ctx context.Context, db *sql.DB, kind Kind) (bool, error) {
 		return false, err
 	}
 	var n int
-	if err = db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='schedule_outbox'`).Scan(&n); err != nil || n == 0 {
+	if err = db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='_cf_schedule_outbox'`).Scan(&n); err != nil || n == 0 {
 		return false, err
 	}
-	if err = db.QueryRowContext(ctx, `SELECT count(*) FROM schedule_outbox WHERE kind=?`, kind).Scan(&n); err != nil || n != 1 {
+	if err = db.QueryRowContext(ctx, `SELECT count(*) FROM _cf_schedule_outbox WHERE kind=?`, kind).Scan(&n); err != nil || n != 1 {
 		return false, err
 	}
 	for _, table := range ts {
 		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
-			if err = db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name=?`, "schedule_outbox_"+table+"_"+op).Scan(&n); err != nil || n != 1 {
+			if err = db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name=?`, "_cf_schedule_outbox_"+table+"_"+op).Scan(&n); err != nil || n != 1 {
 				return false, err
 			}
 		}
@@ -66,13 +66,13 @@ func Install(ctx context.Context, tx *sql.Tx, kind Kind) error {
 	if err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schedule_outbox(kind TEXT PRIMARY KEY, revision INTEGER NOT NULL, acknowledged INTEGER NOT NULL); INSERT OR IGNORE INTO schedule_outbox(kind,revision,acknowledged) VALUES(?,1,0)`, kind); err != nil {
+	if _, err = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS _cf_schedule_outbox(kind TEXT PRIMARY KEY, revision INTEGER NOT NULL, acknowledged INTEGER NOT NULL); INSERT OR IGNORE INTO _cf_schedule_outbox(kind,revision,acknowledged) VALUES(?,1,0)`, kind); err != nil {
 		return err
 	}
 	for _, table := range ts {
 		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
 			// Identifiers and the literal kind come exclusively from the whitelist above.
-			stmt := fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS schedule_outbox_%s_%s AFTER %s ON %s BEGIN UPDATE schedule_outbox SET revision=revision+1 WHERE kind='%s'; END`, table, op, op, table, kind)
+			stmt := fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS _cf_schedule_outbox_%s_%s AFTER %s ON _cf_%s BEGIN UPDATE _cf_schedule_outbox SET revision=revision+1 WHERE kind='%s'; END`, table, op, op, table, kind)
 			if _, err = tx.ExecContext(ctx, stmt); err != nil {
 				return err
 			}
@@ -88,15 +88,15 @@ func Read(ctx context.Context, db *sql.DB, kind Kind) (Snapshot, error) {
 	var dueQuery string
 	switch kind {
 	case Timer:
-		dueQuery = `SELECT MIN(CASE WHEN r.retry_after_ms > t.due_ms THEN r.retry_after_ms ELSE t.due_ms END) FROM timers t LEFT JOIN timer_retry r ON r.token=t.token`
+		dueQuery = `SELECT MIN(CASE WHEN r.retry_after_ms > t.due_ms THEN r.retry_after_ms ELSE t.due_ms END) FROM _cf_timers t LEFT JOIN _cf_timer_retry r ON r.token=t.token`
 	case Queue:
-		dueQuery = `SELECT MIN(MAX(visible_at_ms,lease_until_ms)) FROM messages`
+		dueQuery = `SELECT MIN(MAX(visible_at_ms,lease_until_ms)) FROM _cf_messages`
 	default:
 		return Snapshot{}, fmt.Errorf("scheduleoutbox: unknown kind %q", kind)
 	}
 	var s Snapshot
 	var due sql.NullInt64
-	err := db.QueryRowContext(ctx, `SELECT revision,revision<>acknowledged,(`+dueQuery+`) FROM schedule_outbox WHERE kind=?`, kind).Scan(&s.Revision, &s.Pending, &due)
+	err := db.QueryRowContext(ctx, `SELECT revision,revision<>acknowledged,(`+dueQuery+`) FROM _cf_schedule_outbox WHERE kind=?`, kind).Scan(&s.Revision, &s.Pending, &due)
 	s.DueMs, s.HasDue = due.Int64, due.Valid
 	return s, err
 }
@@ -107,7 +107,7 @@ func AckTx(ctx context.Context, tx *sql.Tx, kind Kind, revision int64) error {
 	if _, err := tables(kind); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE schedule_outbox SET acknowledged=? WHERE kind=? AND revision=? AND acknowledged<>?`, revision, kind, revision, revision)
+	_, err := tx.ExecContext(ctx, `UPDATE _cf_schedule_outbox SET acknowledged=? WHERE kind=? AND revision=? AND acknowledged<>?`, revision, kind, revision, revision)
 	return err
 }
 

@@ -152,7 +152,7 @@ func TestKVCaptureConsistencyN(t *testing.T) {
 	db := restoreDB(t, rep, scope, 1)
 
 	got := make(map[string]string, n)
-	rows, err := db.Query("SELECT key, value FROM kv")
+	rows, err := db.Query("SELECT key, value FROM _cf_kv")
 	if err != nil {
 		t.Fatalf("query restored kv: %v", err)
 	}

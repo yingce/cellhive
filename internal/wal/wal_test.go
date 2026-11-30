@@ -2,6 +2,7 @@ package wal_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -110,6 +111,92 @@ func TestCursorGroupsTransactions(t *testing.T) {
 	}
 	if flattened != len(res.NewCommitted) {
 		t.Fatalf("flattened frames = %d, NewCommitted = %d", flattened, len(res.NewCommitted))
+	}
+}
+
+// Physical EOF is not SQLite's committed WAL boundary. A rolled-back spilling
+// transaction can leave a long valid/uncommitted tail after the next COMMIT.
+// Capture-owned tickets must bind to a verified commit cut, not require EOF.
+func TestCursorCommittedCutExcludesRolledBackSpill(t *testing.T) {
+	c, ctx := openCell(t)
+	if _, err := c.DB.ExecContext(ctx, `CREATE TABLE spill(v BLOB); PRAGMA cache_size=2; PRAGMA cache_spill=ON`); err != nil {
+		t.Fatal(err)
+	}
+	cur := wal.NewCursor()
+	defer cur.Close()
+	if _, err := cur.Poll(c.WALPath()); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := c.DB.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i := 0; i < 256; i++ {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO spill VALUES(zeroblob(4096))`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.PutTx(ctx, "after-rollback", []byte("committed"), nil); err != nil {
+		t.Fatal(err)
+	}
+	result, err := cur.Poll(c.WALPath())
+	if err != nil || len(result.Transactions) != 1 {
+		t.Fatalf("committed transactions=%d err=%v", len(result.Transactions), err)
+	}
+	info, err := os.Stat(c.WALPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end := cur.Position().EndOffset(); end >= info.Size() {
+		t.Fatalf("fixture did not leave a rollback tail: commit end=%d EOF=%d", end, info.Size())
+	} else {
+		t.Logf("verified committed cut=%d, physical EOF=%d", end, info.Size())
+	}
+	if bounded, err := wal.ReadThrough(c.WALPath(), cur.Position()); err != nil || uint64(len(bounded.Frames)) != cur.Position().Frames {
+		t.Fatalf("authoritative cut rejected valid rollback tail: %v", err)
+	}
+	var rows int
+	if err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM spill`).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("rolled-back rows=%d err=%v", rows, err)
+	}
+	var value string
+	if err := c.DB.QueryRowContext(ctx, `SELECT value FROM _cf_kv WHERE key='after-rollback'`).Scan(&value); err != nil || value != "committed" {
+		t.Fatalf("committed row=%q err=%v", value, err)
+	}
+}
+
+func TestReadThroughRejectsCorruptSampledSuffix(t *testing.T) {
+	c, ctx := openCell(t)
+	for _, key := range []string{"first", "last"} {
+		if _, err := c.PutTx(ctx, key, []byte(key), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cur := wal.NewCursor()
+	defer cur.Close()
+	if _, err := cur.Poll(c.WALPath()); err != nil {
+		t.Fatal(err)
+	}
+	cut := cur.Position()
+	f, err := os.OpenFile(c.WALPath(), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var b [1]byte
+	if _, err := f.ReadAt(b[:], cut.EndOffset()-1); err != nil {
+		t.Fatal(err)
+	}
+	b[0] ^= 0xff
+	if _, err := f.WriteAt(b[:], cut.EndOffset()-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wal.ReadThrough(c.WALPath(), cut); err == nil {
+		t.Fatal("accepted valid prefix while sampled suffix was corrupt")
 	}
 }
 

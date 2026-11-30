@@ -97,6 +97,30 @@ func TestQueueConsumerSpanLinksMixedProducerTraces(t *testing.T) {
 	}
 }
 
+func TestIngestConsumerSpanPreservesValidLinks(t *testing.T) {
+	sink := newOTLPSink(t)
+	ctx := context.Background()
+	tel, err := New(ctx, Config{Endpoint: sink.srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Ingest(ctx, []RemoteSpan{{
+		Name: "queue.consume", Kind: "consumer",
+		TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SpanID: "bbbbbbbbbbbbbbbb",
+		Links: []RemoteLink{
+			{TraceID: "11111111111111111111111111111111", SpanID: "2222222222222222", Flags: 1, Attributes: map[string]string{"messaging.message.id": "m1"}},
+			{TraceID: "invalid"},
+		},
+	}})
+	if err := tel.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	spans := sink.exported()
+	if len(spans) != 1 || len(spans[0].links) != 1 || spans[0].links[0] != [3]string{"11111111111111111111111111111111", "2222222222222222", "m1"} {
+		t.Fatalf("exported spans: %+v", spans)
+	}
+}
+
 func (s *otlpSink) exported() []exportedSpan {
 	s.mu.Lock()
 	defer s.mu.Unlock()

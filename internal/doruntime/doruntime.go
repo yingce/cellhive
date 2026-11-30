@@ -147,7 +147,7 @@ const config :Workerd.Config = (
         (name = "FILE_LOG_TOKEN", fromEnvironment = "CELLHIVE_HOST_FILE_LOG_TOKEN"),
         (name = "CH_LOG_CAPTURE", text = "{{if .DisableTenantLogs}}0{{else}}1{{end}}"),
         (name = "CH_TAIL_CAPTURE", text = "{{.TailCapture}}"),
-        (name = "LOG_CAPTURE_URLS", text = {{.LogCaptureURLsJSON}}),
+        (name = "LOG_CAPTURE_URLS", fromEnvironment = "CELLHIVE_HOST_LOG_CAPTURE_URLS"),
       ],
       globalOutbound = "private-outbound",
       durableObjectNamespaces = [
@@ -165,11 +165,6 @@ const config :Workerd.Config = (
 `
 
 // Render copies the platform JS into dir and writes the workerd config.
-func (c Config) LogCaptureURLsJSON() string {
-	b, _ := json.Marshal(c.LogCaptureURLs)
-	return strconv.Quote(string(b))
-}
-
 func Render(dir string, cfg Config) (string, error) {
 	if cfg.Addr == "" || cfg.DiskDir == "" || cfg.PlatformJS == "" {
 		return "", errors.New("doruntime: Addr, DiskDir and PlatformJS are required")
@@ -238,6 +233,10 @@ func Render(dir string, cfg Config) (string, error) {
 // WorkerdEnv returns the complete host environment consumed by the generated
 // Cap'n Proto fromEnvironment bindings.
 func WorkerdEnv(cfg Config) ([]string, error) {
+	urls, err := json.Marshal(cfg.LogCaptureURLs)
+	if err != nil {
+		return nil, err
+	}
 	return runtimeenv.Build(map[string]string{
 		"CELLHIVE_HOST_AI_KEY":              cfg.AIKey,
 		"CELLHIVE_HOST_AI_URL":              cfg.AIURL,
@@ -245,6 +244,7 @@ func WorkerdEnv(cfg Config) ([]string, error) {
 		"CELLHIVE_HOST_BINDING_SIGNING_KEY": cfg.BindingSigningKey,
 		"CELLHIVE_HOST_CELL_URL":            cfg.CellURL,
 		"CELLHIVE_HOST_FILE_LOG_TOKEN":      cfg.LogSpool.Token(),
+		"CELLHIVE_HOST_LOG_CAPTURE_URLS":    string(urls),
 		"CELLHIVE_HOST_LOG_TOKEN":           cfg.LogToken,
 		"CELLHIVE_HOST_DO_TICKET_SECRET":    cfg.DoTicketSecret,
 		"CELLHIVE_HOST_GATE_URL":            cfg.GateURL,
@@ -271,6 +271,7 @@ func Run(ctx context.Context, workerdBin, capnpPath string, supplied ...[]string
 		"CELLHIVE_HOST_CELL_TOKEN",
 		"CELLHIVE_HOST_BINDING_SIGNING_KEY",
 		"CELLHIVE_HOST_CELL_URL",
+		"CELLHIVE_HOST_LOG_CAPTURE_URLS",
 		"CELLHIVE_HOST_LOG_TOKEN",
 		"CELLHIVE_HOST_DO_TICKET_SECRET",
 		"CELLHIVE_HOST_GATE_URL",

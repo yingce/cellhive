@@ -2,6 +2,8 @@ package cellstore
 
 import (
 	"context"
+	"database/sql"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -27,13 +29,18 @@ func TestCheckpointRejectsBusyReader(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			reader, err := db.DB.BeginTx(ctx, nil)
+			readDB, err := sql.Open(DriverName, (&url.URL{Scheme: "file", OmitHost: true, Path: db.Path, RawQuery: "mode=ro&_query_only=1"}).String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer readDB.Close()
+			reader, err := readDB.BeginTx(ctx, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer reader.Rollback()
 			var count int
-			if err := reader.QueryRowContext(ctx, "SELECT count(*) FROM cell_meta").Scan(&count); err != nil {
+			if err := reader.QueryRowContext(ctx, "SELECT count(*) FROM _cf_cell_meta").Scan(&count); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := db.PutTx(ctx, "new", []byte("value"), nil); err != nil {

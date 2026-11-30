@@ -1,5 +1,21 @@
 # 运维 Runbook
 
+## SQLite 单次离线切换
+
+生产 cell-agent 在启用 capture 时默认使用原生 WAL 提交证明。新建的宿主 cell 和离线转换输出使用相同格式，无平台水位表。冷激活会从已验证的完整复制链恢复，当前使用全量镜像。原生 workerd DO 继续使用自己的 SQLite 存储。
+
+捕获器在 WAL 达到默认 1 MiB 时，先证明当前提交前缀再执行截断检查点，以限制持续串行写入时每次重复校验的字节数。可用 `CELLHIVE_CELL_WAL_CHECKPOINT` 调整。WAL 读事务由 cell 持有到轮转或关闭，请求结束不会释放该事务。
+
+一次停写、一次切流的整库迁移使用仓库脚本，要求 Go、CGo 和本仓源码。在旧集群停止入口写入和后台派发，排空所有 owner/follower 的已确认尾日志和上传 spool，核对旧库本地水位与桶恢复水位后，停掉全部参与者。仅有桶副本无法证明节点上没有已确认的尾日志。
+
+1. 创建并核验完整的离线桶副本，包含 bundles、assets、R2、DO、协调记录和历史 LTX。Redis 模式还需同一时间点的独立 Redis 备份。准备私有工作目录和空的目标节点数据盘，并记录原根密钥的引用。
+2. 选择切换方向。对象协调模式可从旧桶准备清单，写入独立的目标副本。需要保留桶名时（包括 Redis 模式），从独立备份准备清单，写入已停服的原桶。此时应保留完整备份供回退。Redis 的 prepare 从备份读取原 region 和 generation，apply 使用目标服务的实际配置并核对绑定摘要。
+3. 加载准备端的桶与协调配置，运行 `scripts/migrate-host-sqlite.sh prepare --offline /absolute/new-plan`。脚本枚举有 LTX 的 scope，要求找到平台控制库，按恢复链校验旧库、转换宿主数据并保存清单。D1 转换会删除旧版私有迁移哈希表，保留默认和自定义迁移记录以及文件导入记录。已是原生格式的 D1 库仅在存在旧私有哈希表时生成新快照。工作目录含业务数据，应按备份保护。离线宿主导出兼容 timer 查询索引尚未建立、首次安装调度 outbox、Queue 同时含 timer 存储，以及 Workflow 仅初始化 timer 的旧库。保留已有计数，首次安装的种类从待发布 revision 1 开始。prepare 报告所有 scope 的错误，仅当全部成功才发布 manifest。
+4. 切换到写入端的桶与协调配置，运行 `scripts/migrate-host-sqlite.sh apply --offline /absolute/new-plan`。脚本先比对全部 scope 的 epoch、已退役 epoch 下界（ltx/retired.json）、水位和镜像摘要，再以原 epoch、水位加一为每个需转换的库发布完整快照，随后从桶冷恢复并比对 SHA-256。中断后保持停写，对同一目标重跑同一条 apply。遇到不支持的格式、scope 缺失或数据不一致时，按命令报错定位。
+5. 全部核对通过后，用新数据盘、原根密钥和原服务身份配置启动新版服务，验证业务读写、定时器和调度，再一次切流。切流后若需回滚，须保留或重放新确认的写入。
+
+普通用户上传 SQLite 走独立导入路径。D1 可创建普通业务表 `kv` 或 `cell_meta`；宿主保留 `_cf_` 前缀。
+
 ## DLQ、资源清理与 Queue/Cron 执行记录
 
 以下是 CellHive 管理扩展，使用 `:8082` 和 `x-cellhive-admin-token`（或配置的 JWT），namespace 权限先于转发检查。

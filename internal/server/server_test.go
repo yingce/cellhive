@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -58,7 +59,7 @@ func newTestServerWithBucket(t *testing.T, wrap func(bucket.Bucket) bucket.Bucke
 	if wrap != nil {
 		b = wrap(b)
 	}
-	cfg := config.Config{NodeID: "node-1", TokenPeer: "tok", TokenInternal: "tok", TokenDispatch: "tok", ScopeSecret: "tok", TokenLog: "tok", AdminToken: "admin-tok", BucketDir: dir, Durability: "auto", BucketWait: true}
+	cfg := config.Config{NodeID: "node-1", TokenPeer: "tok", TokenInternal: "tok", TokenDispatch: "tok", ScopeSecret: "tok", TokenLog: "tok", AdminToken: "admin-tok", BucketDir: dir, Durability: "auto"}
 	cfg = testAuthConfig(cfg)
 	lm := lease.NewManager(b, "node-1", "s1", "127.0.0.1:7000", "", 10*time.Second)
 	if err := lm.Publish(t.Context(), lease.Load{}); err != nil {
@@ -187,6 +188,7 @@ func TestCommitFleetAndBucketFallback(t *testing.T) {
 	segB64 := base64.StdEncoding.EncodeToString(seg)
 
 	// Fleet posture: a reachable follower acks the write.
+	ownerSrv.Cfg.Durability = "fleet"
 	body := fmt.Sprintf(`{"scope":%q,"epoch":1,"segment":%q,"followers":[%q]}`, sc, segB64, fh.URL)
 	rr := do(t, oh, http.MethodPost, "/v1/internal/commit", "tok", []byte(body))
 	if rr.Code != http.StatusOK {
@@ -207,7 +209,13 @@ func TestCommitFleetAndBucketFallback(t *testing.T) {
 		t.Fatalf("follower spool = %v, %v", keys, err)
 	}
 
-	// Bucket posture: no followers -> synchronous bucket upload.
+	// Loss of the only follower must not produce a successful fallback.
+	fh.Close()
+	if response := do(t, oh, http.MethodPost, "/v1/internal/commit", "tok", []byte(body)); response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unreachable fleet follower: %d %s", response.Code, response.Body.String())
+	}
+	ownerSrv.Cfg.Durability = "auto"
+	// Auto with no local upload spool waits for the bucket.
 	body2 := fmt.Sprintf(`{"scope":%q,"epoch":1,"segment":%q,"followers":[]}`, sc, segB64)
 	rr2 := do(t, oh, http.MethodPost, "/v1/internal/commit", "tok", []byte(body2))
 	if rr2.Code != http.StatusOK {
@@ -248,6 +256,10 @@ func TestCommitDoesNotFleetAckOutsideRecordedEnsemble(t *testing.T) {
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"bucket-batch"`) {
 		t.Fatalf("commit = %d %s, want synchronous bucket fallback", rr.Code, rr.Body.String())
 	}
+	ownerSrv.Cfg.Durability = "fleet"
+	if rr := do(t, h, http.MethodPost, "/v1/internal/commit", "tok", []byte(body)); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unrecorded fleet session: %d %s", rr.Code, rr.Body.String())
+	}
 	scope, _ := cell.ParseScope(scopeText)
 	if segments, err := followerSrv.Spool.Segments(scope, 1); err != nil || len(segments) != 0 {
 		t.Fatalf("unrecorded follower received %d segments, err=%v", len(segments), err)
@@ -271,42 +283,10 @@ func TestFleetSessionAcceptsDifferentCellEpochsWithSameFollowers(t *testing.T) {
 	}
 }
 
-func TestCommitBucketModes(t *testing.T) {
-	for _, wait := range []bool{true, false} {
-		mode := "async"
-		if wait {
-			mode = "batch"
-		}
-		t.Run(mode, func(t *testing.T) {
-			srv, _ := newTestServer(t)
-			srv.Cfg.BucketWait = wait
-			h := srv.Handler()
-			sc := "demo/__kv__/" + mode
-			if rr := do(t, h, http.MethodPost, "/v1/internal/claim", "tok", []byte(`{"scope":"`+sc+`"}`)); rr.Code != http.StatusOK {
-				t.Fatalf("claim: %d %s", rr.Code, rr.Body.String())
-			}
-			seg := nativeTestFile(t, 1, 1, []byte("bucket-"+mode))
-			body := fmt.Sprintf(`{"scope":%q,"epoch":1,"segment":%q,"followers":[]}`, sc, base64.StdEncoding.EncodeToString(seg))
-			rr := do(t, h, http.MethodPost, "/v1/internal/commit", "tok", []byte(body))
-			if rr.Code != http.StatusOK {
-				t.Fatalf("commit: %d %s", rr.Code, rr.Body.String())
-			}
-			var res struct {
-				Mode string `json:"mode"`
-			}
-			_ = json.Unmarshal(rr.Body.Bytes(), &res)
-			if res.Mode != "bucket-"+mode {
-				t.Fatalf("mode = %q, want bucket-%s", res.Mode, mode)
-			}
-		})
-	}
-}
-
-func TestCommitFleetOnSingleNodeWaitsForBucket(t *testing.T) {
+func TestCommitFleetOnSingleNodeRequiresFollower(t *testing.T) {
 	srv, _ := newTestServer(t)
-	// fleet requires RPO=0; even with BucketWait=false it must wait (and warn).
+	// A healthy bucket cannot replace a missing follower for an ordinary fleet write.
 	srv.Cfg.Durability = "fleet"
-	srv.Cfg.BucketWait = false
 	h := srv.Handler()
 	sc := "demo/__kv__/main"
 	if rr := do(t, h, http.MethodPost, "/v1/internal/claim", "tok", []byte(`{"scope":"`+sc+`"}`)); rr.Code != http.StatusOK {
@@ -315,9 +295,22 @@ func TestCommitFleetOnSingleNodeWaitsForBucket(t *testing.T) {
 	seg := nativeTestFile(t, 1, 1, []byte("fleet-solo"))
 	body := fmt.Sprintf(`{"scope":%q,"epoch":1,"segment":%q,"followers":[]}`, sc, base64.StdEncoding.EncodeToString(seg))
 	rr := do(t, h, http.MethodPost, "/v1/internal/commit", "tok", []byte(body))
-	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"bucket-batch"`) {
-		t.Fatalf("fleet-without-peer commit = %d %s, want bucket-batch", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), `"follower_required"`) {
+		t.Fatalf("fleet-without-peer commit = %d %s", rr.Code, rr.Body.String())
 	}
+	scope, _ := cell.ParseScope(sc)
+	if err := srv.commitSegmentBatchCore(t.Context(), scope, 1, [][]byte{seg}); !errors.Is(err, errFollowerRequired) {
+		t.Fatalf("fleet batch without peer = %v", err)
+	}
+	url := "/v1/internal/commit_binary?scope=" + sc + "&epoch=1&pipelined=1"
+	if rr := do(t, h, http.MethodPost, url, "tok", seg); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("pipelined fleet without peer = %d %s", rr.Code, rr.Body.String())
+	}
+	proof, err := srv.commitSegmentCore(t.Context(), scope, 1, seg, nil, true, true)
+	if err != nil || proof.Mode != "bucket-batch" {
+		t.Fatalf("explicit bucket proof = %+v, %v", proof, err)
+	}
+
 }
 
 func TestCommitAutoSelectsFollowersFromLeases(t *testing.T) {
@@ -633,7 +626,7 @@ func newForwardServer(t *testing.T, dir, node string) (*Server, *owner.Manager, 
 	if err != nil {
 		t.Fatalf("bucket: %v", err)
 	}
-	cfg := config.Config{NodeID: node, TokenPeer: "tok", TokenInternal: "tok", TokenDispatch: "tok", ScopeSecret: "tok", TokenLog: "tok", AdminToken: "admin-tok", BucketDir: dir, Durability: "bucket", BucketWait: true}
+	cfg := config.Config{NodeID: node, TokenPeer: "tok", TokenInternal: "tok", TokenDispatch: "tok", ScopeSecret: "tok", TokenLog: "tok", AdminToken: "admin-tok", BucketDir: dir, Durability: "bucket"}
 	cfg = testAuthConfig(cfg)
 	om := &owner.Manager{B: b, NodeID: node, Session: node + "-s", Role: cell.RoleCellAgent, OwnerTTL: time.Minute}
 	srv := New(Deps{Cfg: cfg, Bucket: b, Owner: om, Replica: replica.New(b), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
@@ -885,7 +878,7 @@ func newControlForwardServer(t *testing.T, bucketDir, node string) (*Server, *ow
 	cfg := config.Config{
 		NodeID: node, TokenPeer: "tok", TokenInternal: "tok", TokenDispatch: "tok",
 		ScopeSecret: "tok", TokenLog: "tok", AdminToken: "admin-tok",
-		BucketDir: bucketDir, Durability: "bucket", BucketWait: true,
+		BucketDir: bucketDir, Durability: "bucket",
 	}
 	cfg = testAuthConfig(cfg)
 	om := &owner.Manager{B: b, NodeID: node, Session: node + "-s", Role: cell.RoleCellAgent, OwnerTTL: time.Minute}
@@ -1427,7 +1420,7 @@ func TestLogSubscribeFleetFanout(t *testing.T) {
 	srv := New(Deps{
 		Cfg: testAuthConfig(config.Config{
 			NodeID: "n1", TokenInternal: "tok", AdminToken: "admin-tok", TokenLog: "tok",
-			ScopeSecret: "s", BucketDir: dir, Durability: "bucket", BucketWait: true,
+			ScopeSecret: "s", BucketDir: dir, Durability: "bucket",
 		}),
 		Bucket: b, Lease: self, Logs: logbuf.New(10, 10),
 	})

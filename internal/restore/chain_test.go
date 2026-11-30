@@ -2,7 +2,9 @@ package restore
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -253,5 +255,55 @@ func TestRestoreRejectsPrivateSegmentFormat(t *testing.T) {
 	}
 	if _, err := ApplyFile(filepath.Join(t.TempDir(), "legacy.db"), [][]byte{raw}); err == nil {
 		t.Error("full restore accepted private 44-byte segment")
+	}
+}
+
+func TestStreamRestoreRejectsLateCorruptionAfterWritingPrivateImage(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "live.db")
+	if err := os.WriteFile(dest, []byte("old image"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dest+"-wal", []byte("old WAL"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const pageSize, count = 4096, 300
+	pages := make(map[uint32][]byte)
+	page := bytes.Repeat([]byte{'x'}, pageSize)
+	for n := uint32(1); n <= count; n++ {
+		pages[n] = page
+	}
+	raw := nativeTestFile(t, pageSize, count, 1, 9, pages)
+	body, trailer := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		defer body.Close()
+		_, _, err := ApplyFileReaders(dest, []io.Reader{body}, nil)
+		done <- err
+	}()
+	defer trailer.Close()
+	if _, err := trailer.Write(raw[:len(raw)-1]); err != nil {
+		t.Fatal(err)
+	}
+	stages, err := filepath.Glob(dest + ".tmp-*")
+	if err != nil || len(stages) != 1 {
+		t.Fatalf("staging files %v err=%v", stages, err)
+	}
+	if info, err := os.Stat(stages[0]); err != nil || info.Size() == 0 {
+		t.Fatalf("restore buffered input instead of writing private image before trailer: %v", err)
+	}
+	if _, err := trailer.Write([]byte{raw[len(raw)-1] ^ 1}); err != nil {
+		t.Fatal(err)
+	}
+	trailer.Close()
+	if err := <-done; !errors.Is(err, ltx.ErrChecksum) {
+		t.Fatalf("damaged trailer result=%v", err)
+	}
+	for path, want := range map[string]string{dest: "old image", dest + "-wal": "old WAL"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("lost %s after corruption: %q err=%v", path, got, err)
+		}
+	}
+	if _, err := os.Stat(stages[0]); !os.IsNotExist(err) {
+		t.Fatalf("partial staged image left behind: %v", err)
 	}
 }

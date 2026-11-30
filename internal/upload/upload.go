@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +23,7 @@ type Sink interface {
 }
 
 type item struct {
+	live    *liveUpload
 	scope   cell.Scope
 	epoch   uint64
 	seg     []byte
@@ -28,6 +31,16 @@ type item struct {
 	done    chan error    // non-nil for EnqueueWait callers
 	spoolID uint64        // >0 when the segment is persisted in the spool
 	barrier chan struct{} // non-nil: flush prior items, then close
+}
+
+// liveUpload lets cold activation take queued work directly, even if another
+// cell has stalled the shard. Exactly one caller owns the actual upload.
+type liveUpload struct {
+	it      item
+	seq     uint64
+	started bool
+	done    chan struct{}
+	err     error
 }
 
 // itemSegs returns the LTX segments carried by one item.
@@ -86,8 +99,12 @@ type Batcher struct {
 	// spoolHeld marks entries already sitting on a flush queue. Replay must not
 	// upload them early; a crash drops this set and the next process replays
 	// whatever files remain.
-	spoolHoldMu sync.Mutex
-	spoolHeld   map[uint64]struct{}
+	spoolHoldMu   sync.Mutex
+	spoolHeld     map[uint64]chan struct{}
+	live          map[cell.Scope]map[*liveUpload]struct{}
+	liveSeq       uint64
+	unproven      map[cell.Scope]error
+	batchInFlight map[cell.Scope]chan struct{}
 
 	closeOnce sync.Once
 }
@@ -239,46 +256,73 @@ func (b *Batcher) replayEntries(ctx context.Context, entries []SpoolEntry) {
 		if ctx.Err() != nil {
 			return
 		}
-		if b.spoolIsHeld(e.ID) {
+		done, owned := b.claimReplay(e.ID)
+		if !owned {
 			continue
 		}
-		if retiredSink, ok := b.sink.(interface {
-			EpochRetired(context.Context, cell.Scope, uint64) (bool, error)
-		}); ok {
-			retired, err := retiredSink.EpochRetired(ctx, e.Scope, e.Epoch)
-			if err != nil {
-				b.errors.Add(1)
-				continue
-			}
-			if retired {
-				if err := b.spool.Remove(e.ID); err != nil {
-					b.spoolErrors.Add(1)
-				} else {
-					b.discarded.Add(uint64(len(e.Segments)))
-				}
-				continue
-			}
-		}
-		if err := b.appendBatch(ctx, e.Scope, e.Epoch, e.Segments); err != nil {
-			if errors.Is(err, cell.ErrResourceDeleted) {
-				if err := b.spool.Remove(e.ID); err != nil {
-					b.spoolErrors.Add(1)
-				} else {
-					b.discarded.Add(uint64(len(e.Segments)))
-				}
-				continue
-			}
+		_ = b.replayEntry(ctx, e)
+		b.finishReplay(e.ID, done)
+	}
+}
+
+func (b *Batcher) claimReplay(id uint64) (chan struct{}, bool) {
+	b.spoolHoldMu.Lock()
+	defer b.spoolHoldMu.Unlock()
+	if done := b.spoolHeld[id]; done != nil {
+		return done, false
+	}
+	if !b.spool.contains(id) {
+		return nil, false
+	}
+	if b.spoolHeld == nil {
+		b.spoolHeld = make(map[uint64]chan struct{})
+	}
+	done := make(chan struct{})
+	b.spoolHeld[id] = done
+	return done, true
+}
+
+func (b *Batcher) finishReplay(id uint64, done chan struct{}) {
+	b.spoolHoldMu.Lock()
+	delete(b.spoolHeld, id)
+	close(done)
+	b.spoolHoldMu.Unlock()
+}
+
+func (b *Batcher) replayEntry(ctx context.Context, e SpoolEntry) error {
+	retired := false
+	var err error
+	if sink, ok := b.sink.(interface {
+		EpochRetired(context.Context, cell.Scope, uint64) (bool, error)
+	}); ok {
+		retired, err = sink.EpochRetired(ctx, e.Scope, e.Epoch)
+		if err != nil {
 			b.errors.Add(1)
-			if b.log != nil {
-				b.log.Warn("spooled upload replay failed", "scope", e.Scope.String(), "epoch", e.Epoch, "segments", len(e.Segments), "err", err)
-			}
-			continue
+			return err
 		}
+	}
+	if !retired {
+		err = b.appendBatch(ctx, e.Scope, e.Epoch, e.Segments)
+	}
+	if err != nil && !errors.Is(err, cell.ErrResourceDeleted) {
+		b.errors.Add(1)
+		if b.log != nil {
+			b.log.Warn("spooled upload replay failed", "scope", e.Scope.String(), "epoch", e.Epoch, "err", err)
+		}
+		return err
+	}
+	if err := b.spool.Remove(e.ID); err != nil {
+		b.spoolErrors.Add(1)
+		return err
+	}
+	if retired || errors.Is(err, cell.ErrResourceDeleted) {
+		b.discarded.Add(uint64(len(e.Segments)))
+	} else {
 		b.replayed.Add(1)
 		b.batches.Add(1)
 		b.segments.Add(uint64(len(e.Segments)))
-		_ = b.spool.Remove(e.ID)
 	}
+	return nil
 }
 
 func (b *Batcher) loop(ctx context.Context, sh *shard) {
@@ -335,8 +379,40 @@ func (b *Batcher) loop(ctx context.Context, sh *shard) {
 	}
 }
 
+// A shard and a cold activation may both have work for the same cell.
+func (b *Batcher) beginBatch(ctx context.Context, sc cell.Scope) (func(), error) {
+	for {
+		b.spoolHoldMu.Lock()
+		active := b.batchInFlight[sc]
+		if active == nil {
+			if b.batchInFlight == nil {
+				b.batchInFlight = make(map[cell.Scope]chan struct{})
+			}
+			active = make(chan struct{})
+			b.batchInFlight[sc] = active
+			b.spoolHoldMu.Unlock()
+			return func() {
+				b.spoolHoldMu.Lock()
+				delete(b.batchInFlight, sc)
+				close(active)
+				b.spoolHoldMu.Unlock()
+			}, nil
+		}
+		b.spoolHoldMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-active:
+		}
+	}
+}
+
 // flushGroup groups pending items by (scope, epoch) and uploads each group.
 func (b *Batcher) flushGroup(ctx context.Context, items []item) {
+	b.flushGroups(ctx, context.Background(), items)
+}
+
+func (b *Batcher) flushGroups(ctx, waitCtx context.Context, items []item) error {
 	type group struct {
 		scope    cell.Scope
 		epoch    uint64
@@ -353,15 +429,38 @@ func (b *Batcher) flushGroup(ctx context.Context, items []item) {
 			index[key] = g
 			groups = append(groups, g)
 		}
-		g.segments = append(g.segments, itemSegs(it)...)
 		g.items = append(g.items, it)
 	}
 	for _, g := range groups {
+		end, err := b.beginBatch(waitCtx, g.scope)
+		if err != nil {
+			return err
+		}
+		// Claim only when this scope is about to reach the sink. Items for other
+		// scopes in this batch remain available to independent activations.
+		claimed := g.items[:0]
+		b.spoolHoldMu.Lock()
+		for _, it := range g.items {
+			if it.live != nil {
+				if it.live.started {
+					continue
+				}
+				it.live.started = true
+			}
+			g.segments = append(g.segments, itemSegs(it)...)
+			claimed = append(claimed, it)
+		}
+		b.spoolHoldMu.Unlock()
+		g.items = claimed
+		if len(g.items) == 0 {
+			end()
+			continue
+		}
+
 		// Bounded retries with backoff: a transient bucket error must not
 		// silently drop the async copy of an already-acked write. A permanent
 		// failure is counted and logged loudly (see docs/known-issues.md: no
 		// durable retry queue yet).
-		var err error
 		for attempt := 0; attempt < 3; attempt++ {
 			if err = b.appendBatch(ctx, g.scope, g.epoch, g.segments); err == nil {
 				break
@@ -386,11 +485,9 @@ func (b *Batcher) flushGroup(ctx context.Context, items []item) {
 				if it.spoolID != 0 && b.spool != nil {
 					if err := b.spool.Remove(it.spoolID); err != nil {
 						b.spoolErrors.Add(1)
-						b.releaseSpool(it.spoolID)
 						continue
 					}
 				}
-				b.releaseSpool(it.spoolID)
 				b.discarded.Add(1)
 			}
 		} else if err != nil {
@@ -398,7 +495,6 @@ func (b *Batcher) flushGroup(ctx context.Context, items []item) {
 			// segment we could not persist is really dropped (counted + alerted).
 			b.errors.Add(1)
 			for _, it := range g.items {
-				b.releaseSpool(it.spoolID)
 				if it.spoolID != 0 {
 					b.deferred.Add(1)
 				} else {
@@ -415,15 +511,17 @@ func (b *Batcher) flushGroup(ctx context.Context, items []item) {
 				if it.spoolID != 0 && b.spool != nil {
 					_ = b.spool.Remove(it.spoolID)
 				}
-				b.releaseSpool(it.spoolID)
 			}
 		}
 		for _, it := range g.items {
+			b.finishLive(it, err)
 			if it.done != nil {
 				it.done <- err
 			}
 		}
+		end()
 	}
+	return nil
 }
 
 // errUploadSpoolUnavailable means the segment was not made durable locally, so
@@ -438,36 +536,28 @@ func (b *Batcher) EnqueueSpool(ctx context.Context, s cell.Scope, epoch uint64, 
 	if b == nil || b.spool == nil {
 		return errUploadSpoolUnavailable
 	}
-	id, err := b.spool.Append(s, epoch, [][]byte{seg})
+	it, queued, err := b.queueAsync(s, epoch, seg, true)
 	if err != nil {
-		b.spoolErrors.Add(1)
 		return err
 	}
-	b.holdSpool(id)
-	sh := b.shardFor(s)
-	select {
-	case sh.ch <- item{scope: s, epoch: epoch, seg: seg, spoolID: id}:
-		return nil
-	default:
-		if err := b.appendBatch(ctx, s, epoch, [][]byte{seg}); err != nil {
-			if errors.Is(err, cell.ErrResourceDeleted) {
-				_ = b.spool.Remove(id)
-				b.releaseSpool(id)
-				return err
-			}
-			// The spool file is the acknowledgement. Replay uploads it; the
-			// caller must not start a second PUT for the same segment.
-			b.releaseSpool(id)
-			b.errors.Add(1)
-			b.deferred.Add(1)
-			return nil
-		}
-		_ = b.spool.Remove(id)
-		b.releaseSpool(id)
-		b.batches.Add(1)
-		b.segments.Add(1)
+	if queued {
 		return nil
 	}
+	err = b.appendBatch(ctx, s, epoch, [][]byte{seg})
+	defer b.finishLive(it, err)
+	if err != nil && !errors.Is(err, cell.ErrResourceDeleted) {
+		b.errors.Add(1)
+		b.deferred.Add(1)
+		return nil
+	}
+	if remErr := b.spool.Remove(it.spoolID); remErr != nil {
+		b.spoolErrors.Add(1)
+	}
+	if err == nil {
+		b.batches.Add(1)
+		b.segments.Add(1)
+	}
+	return err
 }
 
 // EnqueueWait submits a segment and blocks until the covering batch is durable.
@@ -551,79 +641,217 @@ func (b *Batcher) Enqueue(ctx context.Context, s cell.Scope, epoch uint64, seg [
 			b.log.Info("slow upload enqueue", "scope", s.String(), "epoch", epoch, "synchronous", synchronous, "elapsed_ms", float64(elapsed)/float64(time.Millisecond))
 		}
 	}()
-	var spoolID uint64
+	it, queued, _ := b.queueAsync(s, epoch, seg, false)
+	if queued {
+		return
+	}
+	synchronous = true
+	b.syncFallbacks.Add(1)
+	fallbackStart := time.Now()
+	defer func() { b.syncFallbackNanos.Add(uint64(time.Since(fallbackStart).Nanoseconds())) }()
+	err := b.appendBatch(ctx, s, epoch, [][]byte{seg})
+	defer b.finishLive(it, err)
+	if err != nil {
+		b.errors.Add(1)
+		if it.spoolID != 0 {
+			b.deferred.Add(1)
+		} else {
+			b.dropped.Add(1)
+		}
+		if b.log != nil {
+			b.log.Warn("sync upload failed", "scope", s.String(), "epoch", epoch, "spooled", it.spoolID != 0, "err", err)
+		}
+		return
+	}
+	b.batches.Add(1)
+	b.segments.Add(1)
+	if it.spoolID != 0 {
+		if err := b.spool.Remove(it.spoolID); err != nil {
+			b.spoolErrors.Add(1)
+		}
+	}
+}
+
+// Publish the spool, register its queue owner, and enqueue as one operation
+// relative to recovery snapshots. A synchronous fallback owns its item before
+// releasing the lock.
+func (b *Batcher) queueAsync(sc cell.Scope, epoch uint64, seg []byte, requireSpool bool) (item, bool, error) {
+	it := item{scope: sc, epoch: epoch, seg: seg}
 	if b.spool != nil {
-		id, err := b.spool.Append(s, epoch, [][]byte{seg})
+		id, err := b.spool.appendFile(sc, epoch, [][]byte{seg})
 		if err != nil {
 			b.spoolErrors.Add(1)
-			if b.log != nil {
-				b.log.Warn("upload spool append failed", "scope", s.String(), "epoch", epoch, "err", err)
+			if requireSpool {
+				return item{}, false, err
 			}
-		} else {
-			spoolID = id
+			if b.log != nil {
+				b.log.Warn("upload spool append failed", "scope", sc.String(), "epoch", epoch, "err", err)
+			}
 		}
+		it.spoolID = id
 	}
-	b.holdSpool(spoolID)
-	sh := b.shardFor(s)
+	b.spoolHoldMu.Lock()
+	defer b.spoolHoldMu.Unlock()
+	if it.spoolID != 0 {
+		b.spool.publish(sc, it.spoolID, requireSpool)
+	}
+	b.liveSeq++
+	live := &liveUpload{seq: b.liveSeq, done: make(chan struct{})}
+	it.live = live
+	live.it = it
+	if b.live == nil {
+		b.live = make(map[cell.Scope]map[*liveUpload]struct{})
+	}
+	if b.live[sc] == nil {
+		b.live[sc] = make(map[*liveUpload]struct{})
+	}
+	b.live[sc][live] = struct{}{}
+	if it.spoolID != 0 {
+		if b.spoolHeld == nil {
+			b.spoolHeld = make(map[uint64]chan struct{})
+		}
+		b.spoolHeld[it.spoolID] = live.done
+	}
 	select {
-	case sh.ch <- item{scope: s, epoch: epoch, seg: seg, spoolID: spoolID}:
+	case b.shardFor(sc).ch <- it:
+		return it, true, nil
 	default:
-		// Queue full: upload synchronously (backpressure, no loss).
-		synchronous = true
-		b.syncFallbacks.Add(1)
-		fallbackStart := time.Now()
-		defer func() { b.syncFallbackNanos.Add(uint64(time.Since(fallbackStart).Nanoseconds())) }()
-		if err := b.appendBatch(ctx, s, epoch, [][]byte{seg}); err != nil {
-			b.errors.Add(1)
-			if spoolID != 0 {
-				b.deferred.Add(1)
-			} else {
-				b.dropped.Add(1)
-			}
-			if b.log != nil {
-				b.log.Warn("sync upload failed", "scope", s.String(), "epoch", epoch, "spooled", spoolID != 0, "err", err)
-			}
-			b.releaseSpool(spoolID)
-			return
-		}
-		b.batches.Add(1)
-		b.segments.Add(1)
-		if spoolID != 0 {
-			_ = b.spool.Remove(spoolID)
-		}
-		b.releaseSpool(spoolID)
+		live.started = true
+		return it, false, nil
 	}
 }
 
-func (b *Batcher) holdSpool(id uint64) {
-	if b == nil || id == 0 {
+func (b *Batcher) finishLive(it item, err error) {
+	if it.live == nil {
 		return
 	}
 	b.spoolHoldMu.Lock()
-	if b.spoolHeld == nil {
-		b.spoolHeld = map[uint64]struct{}{}
+	defer b.spoolHoldMu.Unlock()
+	if err != nil && !errors.Is(err, cell.ErrResourceDeleted) && it.spoolID == 0 {
+		// A best-effort async write can lack a local spool. Once its upload
+		// fails, a later empty queue cannot prove this process's recovery cut.
+		if b.unproven == nil {
+			b.unproven = make(map[cell.Scope]error)
+		}
+		b.unproven[it.scope] = err
 	}
-	b.spoolHeld[id] = struct{}{}
-	b.spoolHoldMu.Unlock()
+	delete(b.live[it.scope], it.live)
+	if len(b.live[it.scope]) == 0 {
+		delete(b.live, it.scope)
+	}
+	delete(b.spoolHeld, it.spoolID)
+	it.live.err = err
+	close(it.live.done)
 }
 
-func (b *Batcher) releaseSpool(id uint64) {
-	if b == nil || id == 0 {
-		return
+// FlushLocalOnly proves preceding writes whose only ACK was the owner spool.
+// The ordinary async copy of a follower-acknowledged write needs no such wait.
+func (b *Batcher) FlushLocalOnly(ctx context.Context, sc cell.Scope) error {
+	if b == nil || b.spool == nil {
+		return nil
 	}
-	b.spoolHoldMu.Lock()
-	delete(b.spoolHeld, id)
-	b.spoolHoldMu.Unlock()
+	b.spool.mu.Lock()
+	pending := b.spool.localOnly[sc] > 0
+	err := b.spool.scopeErrorLocked(sc)
+	b.spool.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if pending {
+		return b.FlushScope(ctx, sc)
+	}
+	return nil
 }
 
-func (b *Batcher) spoolIsHeld(id uint64) bool {
-	if b == nil || id == 0 {
-		return false
+// FlushScope proves the async uploads already accepted for one cell. Queued
+// work may be claimed here; an in-flight worker or replay owns its item until
+// completion. Failed durable uploads are retried from their on-disk payload.
+func (b *Batcher) FlushScope(ctx context.Context, sc cell.Scope) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	b.spoolHoldMu.Lock()
-	_, ok := b.spoolHeld[id]
+	if err := b.unproven[sc]; err != nil {
+		b.spoolHoldMu.Unlock()
+		return fmt.Errorf("upload: prior unspooled upload for %s is unproven: %w", sc.String(), err)
+	}
+	var ids []uint64
+	var err error
+	if b.spool != nil {
+		ids, err = b.spool.scopeIDs(sc)
+	}
+	items := make([]item, 0, len(b.live[sc]))
+	for live := range b.live[sc] {
+		items = append(items, live.it)
+	}
 	b.spoolHoldMu.Unlock()
-	return ok
+	if err != nil {
+		return err
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].live.seq < items[j].live.seq })
+	// Use the regular bounded batch limits even when a shard has been stalled.
+	for start := 0; start < len(items); {
+		end, size := start, 0
+		for end < len(items) && end-start < b.maxSegments && size < b.maxBytes {
+			size += itemBytes(items[end])
+			end++
+		}
+		if err := b.flushGroups(ctx, ctx, items[start:end]); err != nil {
+			return err
+		}
+		for _, it := range items[start:end] {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-it.live.done:
+			}
+			if it.spoolID == 0 && it.live.err != nil {
+				return it.live.err
+			}
+		}
+		start = end
+	}
+	for _, id := range ids {
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			done, owned := b.claimReplay(id)
+			if done == nil {
+				break
+			}
+			if !owned {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-done:
+				}
+				continue
+			}
+			err := b.replayID(ctx, id, sc)
+			b.finishReplay(id, done)
+			if err != nil {
+				return err
+			}
+			break
+		}
+	}
+	return ctx.Err()
+}
+
+func (b *Batcher) replayID(ctx context.Context, id uint64, sc cell.Scope) error {
+	data, err := os.ReadFile(b.spool.path(id))
+	if err != nil {
+		return err
+	}
+	e, err := decodeSpoolEntry(data)
+	if err != nil {
+		return err
+	}
+	if e.ID != id || e.Scope != sc {
+		return fmt.Errorf("upload: invalid identity for spool %d", id)
+	}
+	return b.replayEntry(ctx, e)
 }
 
 // Flush pushes a barrier through every shard, so all segments accepted before

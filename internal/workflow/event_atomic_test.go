@@ -168,7 +168,7 @@ func TestEventAndStepRollbackTogether(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.DB.ExecContext(ctx, `CREATE TRIGGER reject_step BEFORE INSERT ON steps BEGIN SELECT RAISE(ABORT, 'injected step failure'); END`); err != nil {
+	if _, err := c.DB.ExecContext(ctx, `CREATE TRIGGER reject_step BEFORE INSERT ON _cf_steps BEGIN SELECT RAISE(ABORT, 'injected step failure'); END`); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := s.ConsumeEventForStep(ctx, "acme", "wf", "i", "ready", "ready", ""); err == nil || found {

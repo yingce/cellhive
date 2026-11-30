@@ -20,7 +20,7 @@ import (
 )
 
 const schema = `
-CREATE TABLE IF NOT EXISTS messages (
+CREATE TABLE IF NOT EXISTS _cf_messages (
   id              TEXT PRIMARY KEY,
   body            BLOB NOT NULL,
   content_type    TEXT NOT NULL,
@@ -39,12 +39,11 @@ CREATE TABLE IF NOT EXISTS messages (
   source_created_ms INTEGER NOT NULL DEFAULT 0,
   created_ms      INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS messages_claim ON messages(visible_at_ms, id);
-CREATE INDEX IF NOT EXISTS messages_available ON messages(MAX(visible_at_ms,lease_until_ms), id);
-DROP INDEX IF EXISTS messages_visible;
-CREATE TABLE IF NOT EXISTS idempotency (key TEXT PRIMARY KEY, message_id TEXT NOT NULL, fingerprint TEXT NOT NULL, expires_ms INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS idempotency_expiry ON idempotency(expires_ms);
-CREATE TABLE IF NOT EXISTS queue_meta (key TEXT PRIMARY KEY);
+CREATE INDEX IF NOT EXISTS _cf_messages_claim ON _cf_messages(visible_at_ms, id);
+CREATE INDEX IF NOT EXISTS _cf_messages_available ON _cf_messages(MAX(visible_at_ms,lease_until_ms), id);
+CREATE TABLE IF NOT EXISTS _cf_idempotency (key TEXT PRIMARY KEY, message_id TEXT NOT NULL, fingerprint TEXT NOT NULL, expires_ms INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS _cf_idempotency_expiry ON _cf_idempotency(expires_ms);
+CREATE TABLE IF NOT EXISTS _cf_queue_meta (key TEXT PRIMARY KEY);
 `
 
 // Store persists queue messages in a cell.
@@ -103,21 +102,21 @@ func (s *Store) cell(ctx context.Context, ns, name string) (*cellstore.Cell, err
 				return err
 			}
 			for _, stmt := range []string{
-				`ALTER TABLE messages ADD COLUMN idempotency_fingerprint TEXT`,
-				`ALTER TABLE messages ADD COLUMN metadata TEXT`,
-				`ALTER TABLE messages ADD COLUMN producer_request_id TEXT NOT NULL DEFAULT ''`,
-				`ALTER TABLE messages ADD COLUMN producer_traceparent TEXT NOT NULL DEFAULT ''`,
-				`ALTER TABLE messages ADD COLUMN source_queue TEXT NOT NULL DEFAULT ''`,
-				`ALTER TABLE messages ADD COLUMN source_generation TEXT NOT NULL DEFAULT ''`,
-				`ALTER TABLE messages ADD COLUMN source_id TEXT NOT NULL DEFAULT ''`,
-				`ALTER TABLE messages ADD COLUMN source_attempts INTEGER NOT NULL DEFAULT 0`,
-				`ALTER TABLE messages ADD COLUMN source_created_ms INTEGER NOT NULL DEFAULT 0`,
+				`ALTER TABLE _cf_messages ADD COLUMN idempotency_fingerprint TEXT`,
+				`ALTER TABLE _cf_messages ADD COLUMN metadata TEXT`,
+				`ALTER TABLE _cf_messages ADD COLUMN producer_request_id TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE _cf_messages ADD COLUMN producer_traceparent TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE _cf_messages ADD COLUMN source_queue TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE _cf_messages ADD COLUMN source_generation TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE _cf_messages ADD COLUMN source_id TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE _cf_messages ADD COLUMN source_attempts INTEGER NOT NULL DEFAULT 0`,
+				`ALTER TABLE _cf_messages ADD COLUMN source_created_ms INTEGER NOT NULL DEFAULT 0`,
 			} {
 				if _, e := tx.ExecContext(ctx, stmt); e != nil && !strings.Contains(strings.ToLower(e.Error()), "duplicate column") {
 					return e
 				}
 			}
-			if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS messages_source ON messages(source_queue)`); err != nil {
+			if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS _cf_messages_source ON _cf_messages(source_queue)`); err != nil {
 				return err
 			}
 			if err := migrateIdempotency(ctx, tx, s.now().UnixMilli()); err != nil {
@@ -176,7 +175,7 @@ func (s *Store) PeekPage(ctx context.Context, ns, name, after string, limit int)
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	rows, err := c.DB.QueryContext(ctx, `SELECT id,body,content_type,visible_at_ms,attempts,lease_until_ms,COALESCE(idempotency_key,''),created_ms,COALESCE(metadata,''),source_queue,source_generation,source_id,source_attempts,source_created_ms,producer_request_id,producer_traceparent FROM messages WHERE id>? ORDER BY id LIMIT ?`, after, limit+1)
+	rows, err := c.DB.QueryContext(ctx, `SELECT id,body,content_type,visible_at_ms,attempts,lease_until_ms,COALESCE(idempotency_key,''),created_ms,COALESCE(metadata,''),source_queue,source_generation,source_id,source_attempts,source_created_ms,producer_request_id,producer_traceparent FROM _cf_messages WHERE id>? ORDER BY id LIMIT ?`, after, limit+1)
 	if err != nil {
 		return nil, "", err
 	}
@@ -322,7 +321,7 @@ func (s *Store) sendBatch(ctx context.Context, ns, name string, messages []SendM
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM idempotency WHERE expires_ms<=?`, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM _cf_idempotency WHERE expires_ms<=?`, now); err != nil {
 			return err
 		}
 		for i, m := range messages {
@@ -340,7 +339,7 @@ func (s *Store) sendBatch(ctx context.Context, ns, name string, messages []SendM
 			}
 			if ledgerKey != "" {
 				var oldID, oldFP string
-				e := tx.QueryRowContext(ctx, `SELECT message_id,fingerprint FROM idempotency WHERE key=?`, ledgerKey).Scan(&oldID, &oldFP)
+				e := tx.QueryRowContext(ctx, `SELECT message_id,fingerprint FROM _cf_idempotency WHERE key=?`, ledgerKey).Scan(&oldID, &oldFP)
 				if e == nil {
 					if oldFP != "" && oldFP != fingerprint {
 						return fmt.Errorf("queue: idempotency key %q conflicts with a different message", m.IdempotencyKey)
@@ -369,7 +368,7 @@ func (s *Store) sendBatch(ctx context.Context, ns, name string, messages []SendM
 				metadata = string(m.Metadata)
 			}
 			if _, e := tx.ExecContext(ctx,
-				`INSERT INTO messages(id, body, content_type, visible_at_ms, attempts, lease_until_ms, idempotency_key, idempotency_fingerprint, metadata, created_ms,source_queue,source_generation,source_id,source_attempts,source_created_ms,producer_request_id,producer_traceparent)
+				`INSERT INTO _cf_messages(id, body, content_type, visible_at_ms, attempts, lease_until_ms, idempotency_key, idempotency_fingerprint, metadata, created_ms,source_queue,source_generation,source_id,source_attempts,source_created_ms,producer_request_id,producer_traceparent)
 				 VALUES(?,?,?,?,0,0,?,?,?,?,?,?,?,?,?,?,?)`, id, m.Body, m.ContentType, visible, idem, fingerprint, metadata, now, m.sourceQueue, m.sourceGeneration, m.sourceID, m.sourceAttempts, m.sourceCreatedMs, m.ProducerRequestID, m.ProducerTraceparent); e != nil {
 				return e
 			}
@@ -418,7 +417,7 @@ func (s *Store) nextBatch(ctx context.Context, ns, name string, batchSize, maxWa
 	if err != nil {
 		return time.Time{}, err
 	}
-	rows, err := c.DB.QueryContext(ctx, `SELECT MAX(visible_at_ms,lease_until_ms), attempts FROM messages
+	rows, err := c.DB.QueryContext(ctx, `SELECT MAX(visible_at_ms,lease_until_ms), attempts FROM _cf_messages
 		ORDER BY MAX(visible_at_ms,lease_until_ms),id LIMIT ?`, batchSize)
 	if err != nil {
 		return time.Time{}, err
@@ -474,7 +473,7 @@ func (s *Store) Claim(ctx context.Context, ns, name string, limit int, leaseMs i
 	var out []Message
 	if _, err := c.Tx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx,
-			`SELECT id, body, content_type, visible_at_ms, attempts, lease_until_ms, COALESCE(idempotency_key,''), created_ms, COALESCE(metadata,''),source_queue,source_generation,source_id,source_attempts,source_created_ms,producer_request_id,producer_traceparent FROM messages
+			`SELECT id, body, content_type, visible_at_ms, attempts, lease_until_ms, COALESCE(idempotency_key,''), created_ms, COALESCE(metadata,''),source_queue,source_generation,source_id,source_attempts,source_created_ms,producer_request_id,producer_traceparent FROM _cf_messages
 			 WHERE visible_at_ms <= ? AND lease_until_ms <= ? ORDER BY visible_at_ms, id LIMIT ?`,
 			now, now, limit)
 		if err != nil {
@@ -500,7 +499,7 @@ func (s *Store) Claim(ctx context.Context, ns, name string, limit int, leaseMs i
 			out[i].ClaimGeneration = generation
 			lease := now + leaseMs
 			if _, err := tx.ExecContext(ctx,
-				`UPDATE messages SET lease_until_ms=?, attempts=attempts+1 WHERE id=?`, lease, out[i].ID); err != nil {
+				`UPDATE _cf_messages SET lease_until_ms=?, attempts=attempts+1 WHERE id=?`, lease, out[i].ID); err != nil {
 				return err
 			}
 			out[i].LeaseUntilMs = lease
@@ -534,7 +533,7 @@ func (s *Store) AckMany(ctx context.Context, ns, name string, ids []string) erro
 	}
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
 		for _, id := range ids {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id=?`, id); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM _cf_messages WHERE id=?`, id); err != nil {
 				return err
 			}
 		}
@@ -551,7 +550,7 @@ func (s *Store) Retry(ctx context.Context, ns, name, id string, delayMs int64) e
 	}
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
-			`UPDATE messages SET visible_at_ms=?, lease_until_ms=0 WHERE id=?`, s.now().UnixMilli()+delayMs, id)
+			`UPDATE _cf_messages SET visible_at_ms=?, lease_until_ms=0 WHERE id=?`, s.now().UnixMilli()+delayMs, id)
 		return err
 	})
 	return err
@@ -565,7 +564,7 @@ func (s *Store) Purge(ctx context.Context, ns, name string) error {
 		return err
 	}
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM messages`)
+		_, err := tx.ExecContext(ctx, `DELETE FROM _cf_messages`)
 		return err
 	})
 	return err
@@ -584,7 +583,7 @@ func (s *Store) RemoveSource(ctx context.Context, ns, name, source string, gener
 	}
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
 		var legacy int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE source_queue=''`).Scan(&legacy); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM _cf_messages WHERE source_queue=''`).Scan(&legacy); err != nil {
 			return err
 		}
 		if legacy > 0 {
@@ -592,9 +591,9 @@ func (s *Store) RemoveSource(ctx context.Context, ns, name, source string, gener
 		}
 		var err error
 		if len(generation) > 0 {
-			_, err = tx.ExecContext(ctx, `DELETE FROM messages WHERE source_queue=? AND source_generation=?`, source, generation[0])
+			_, err = tx.ExecContext(ctx, `DELETE FROM _cf_messages WHERE source_queue=? AND source_generation=?`, source, generation[0])
 		} else {
-			_, err = tx.ExecContext(ctx, `DELETE FROM messages WHERE source_queue=?`, source)
+			_, err = tx.ExecContext(ctx, `DELETE FROM _cf_messages WHERE source_queue=?`, source)
 		}
 		return err
 	})
@@ -608,7 +607,7 @@ func (s *Store) Depth(ctx context.Context, ns, name string) (int, error) {
 		return 0, err
 	}
 	var n int
-	err = c.DB.QueryRowContext(ctx, `SELECT count(1) FROM messages`).Scan(&n)
+	err = c.DB.QueryRowContext(ctx, `SELECT count(1) FROM _cf_messages`).Scan(&n)
 	return n, err
 }
 
@@ -639,7 +638,7 @@ func (s *Store) Status(ctx context.Context, ns, name string) (Status, error) {
 		        coalesce(sum(CASE WHEN lease_until_ms > ? THEN 1 ELSE 0 END), 0),
 		        coalesce(min(visible_at_ms), 0),
 		        coalesce(max(attempts), 0)
-		   FROM messages`, now, now, now).Scan(&st.Depth, &st.Visible, &st.Leased, &st.OldestVisibleMs, &st.MaxAttempts)
+		   FROM _cf_messages`, now, now, now).Scan(&st.Depth, &st.Visible, &st.Leased, &st.OldestVisibleMs, &st.MaxAttempts)
 	return st, err
 }
 

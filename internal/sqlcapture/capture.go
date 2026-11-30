@@ -70,6 +70,8 @@ const (
 // Capture polls a cell WAL, emits real WAL-page LTX segments, and advances a
 // durability barrier only after Committer confirms fleet durability.
 type Capture struct {
+	native     *NativeCapture
+	nativeInit func(context.Context) (*NativeCapture, error)
 	// pollMu coordinates only the local copy boundary, never snapshot upload.
 	pollMu       sync.Mutex
 	baselineCuts []uint64
@@ -108,9 +110,6 @@ type Capture struct {
 	// serial and pipelined commits after a switch would leave the baseline
 	// behind.
 	pipeline int
-	// pipelineBase is the first txid of the pipelined epoch; the owner uses it
-	// to initialize the scope's ordering baseline.
-	pipelineBase uint64
 	// committed reports the writer's highest committed ticket. After a
 	// checkpoint snapshot the barrier advances to the watermark, because the
 	// snapshot reflects every commit at that moment even if the WAL frame was
@@ -141,6 +140,7 @@ type Capture struct {
 }
 
 type chunkFuture struct {
+	start   uint64
 	end     uint64
 	started time.Time
 	ch      <-chan error
@@ -168,7 +168,13 @@ func New(db *cellstore.Cell, scope cell.Scope, epoch, baselineTxID uint64, commi
 
 // Start runs capture until ctx is cancelled or a fatal error. Call Snapshot
 // once, before any writer starts, to establish a baseline for restores.
-func (c *Capture) Start(ctx context.Context) { go c.loop(ctx) }
+func (c *Capture) Start(ctx context.Context) {
+	if c.native != nil {
+		go c.nativeLoop(ctx)
+		return
+	}
+	go c.loop(ctx)
+}
 
 // Notify asks the loop to poll promptly after a SQL commit.
 func (c *Capture) Notify() {
@@ -228,11 +234,36 @@ func (c *Capture) RequestBaseline(ctx context.Context) (uint64, error) {
 
 // Wait blocks until a covering LTX segment is fleet-durable.
 func (c *Capture) Wait(ctx context.Context, txid uint64) error {
+	if c.native != nil {
+		return errors.New("sqlcapture: native progress requires an activation ticket")
+	}
 	return c.barrier.wait(ctx, txid)
+}
+
+// WaitTicket returns persistent progress only after the activation-scoped
+// request is covered. TicketTXID is the temporary legacy adapter; the caller
+// never sees or equates the ticket serial with the persistent coordinate.
+func (c *Capture) WaitTicket(ctx context.Context, ticket cellstore.CaptureTicket) (cell.LTXPosition, error) {
+	if c.native != nil {
+		c.Notify()
+		return c.native.Wait(ctx, ticket)
+	}
+	txid, err := c.cell.TicketTXID(ticket)
+	if err != nil {
+		return cell.LTXPosition{}, err
+	}
+	c.Notify()
+	if err := c.Wait(ctx, txid); err != nil {
+		return cell.LTXPosition{}, err
+	}
+	return cell.LTXPosition{Epoch: c.epoch, TXID: txid}, nil
 }
 
 // Stats returns a capture snapshot.
 func (c *Capture) Stats() Stats {
+	if c.native != nil {
+		return Stats{DurableTxID: c.native.Position().TXID}
+	}
 	c.statsMu.Lock()
 	defer c.statsMu.Unlock()
 	stats := c.stats
@@ -405,10 +436,13 @@ func (c *Capture) poll(ctx context.Context) error {
 			}
 		}
 		if ac, ok := c.committer.(AsyncCommitter); ok && c.pipeline > 1 {
-			if c.pipelineBase == 0 {
-				c.pipelineBase = startTxID
+			// A freshly created owner queue needs only the unacknowledged
+			// prefix, including after the previous queue expired while idle.
+			base := startTxID
+			if len(c.inflight) > 0 {
+				base = c.inflight[0].start
 			}
-			c.inflight = append(c.inflight, chunkFuture{end: endTxID, started: time.Now(), ch: ac.CommitAsync(ctx, c.scope, c.epoch, segment, c.pipelineBase)})
+			c.inflight = append(c.inflight, chunkFuture{start: startTxID, end: endTxID, started: time.Now(), ch: ac.CommitAsync(ctx, c.scope, c.epoch, segment, base)})
 		} else if err := c.committer.Commit(ctx, c.scope, c.epoch, segment); err != nil {
 			return fmt.Errorf("sqlcapture: fleet commit %d-%d: %w", startTxID, endTxID, err)
 		} else {
@@ -531,6 +565,9 @@ const (
 // whose pages are absent from the image. Pages are read in bounded chunks and
 // encoded into one native file. A byte-only committer still buffers that file.
 func (c *Capture) Snapshot(ctx context.Context) error {
+	if c.native != nil {
+		return c.native.Poll(ctx)
+	}
 	return c.emitSnapshotStream(ctx, snapshotModeCheckpoint, 0)
 }
 

@@ -100,6 +100,18 @@ func TestWorkflowEndpoints(t *testing.T) {
 		t.Fatalf("sleep = %d %s", rr.Code, rr.Body.String())
 	}
 
+	// A retry park stores the deadline returned to the wrapper on redispatch.
+	retryQuery := "?ns=acme&workflow=MY_WF&id=i1&name=charge"
+	rr = do(t, h, http.MethodPost, "/v1/internal/workflow/sleep"+retryQuery+"&wake_at_ms=1700000001234&attempts=1&error=transient", "tok", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("park retry: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = do(t, h, http.MethodGet, "/v1/internal/workflow/attempt"+retryQuery, "tok", nil)
+	var attempt workflow.Attempt
+	if json.Unmarshal(rr.Body.Bytes(), &attempt) != nil || !attempt.Found || attempt.Attempts != 1 || attempt.Error != "transient" || attempt.RetryAtMs != 1700000001234 {
+		t.Fatalf("retry state: %d %s", rr.Code, rr.Body.String())
+	}
+
 	// Finish stores output and completes.
 	out := base64.StdEncoding.EncodeToString([]byte(`{"ok":true}`))
 	if rr := do(t, h, http.MethodPost, "/v1/internal/workflow/finish?ns=acme&workflow=MY_WF&id=i1", "tok", []byte(out)); rr.Code != http.StatusOK {

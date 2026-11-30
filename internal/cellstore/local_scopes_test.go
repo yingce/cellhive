@@ -27,14 +27,14 @@ func TestLocalScopesAndPendingTimerMin(t *testing.T) {
 		}
 		switch sc {
 		case withTimer:
-			if _, err := c.DB.ExecContext(ctx, `CREATE TABLE timers(token TEXT PRIMARY KEY, due_ms INTEGER, kind TEXT, scope TEXT, occurrence TEXT)`); err != nil {
+			if _, err := c.DB.ExecContext(ctx, `CREATE TABLE _cf_timers(token TEXT PRIMARY KEY, due_ms INTEGER, kind TEXT, scope TEXT, occurrence TEXT)`); err != nil {
 				t.Fatalf("timers table: %v", err)
 			}
-			if _, err := c.DB.ExecContext(ctx, `INSERT INTO timers(token,due_ms,kind,scope,occurrence) VALUES('t',1234,'kv-expire','demo/__kv__/with','kv-expire')`); err != nil {
+			if _, err := c.DB.ExecContext(ctx, `INSERT INTO _cf_timers(token,due_ms,kind,scope,occurrence) VALUES('t',1234,'kv-expire','demo/__kv__/with','kv-expire')`); err != nil {
 				t.Fatalf("insert: %v", err)
 			}
 		case empty:
-			if _, err := c.DB.ExecContext(ctx, `CREATE TABLE timers(token TEXT PRIMARY KEY, due_ms INTEGER, kind TEXT, scope TEXT, occurrence TEXT)`); err != nil {
+			if _, err := c.DB.ExecContext(ctx, `CREATE TABLE _cf_timers(token TEXT PRIMARY KEY, due_ms INTEGER, kind TEXT, scope TEXT, occurrence TEXT)`); err != nil {
 				t.Fatalf("timers table: %v", err)
 			}
 		}

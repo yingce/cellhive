@@ -383,12 +383,12 @@ func (s *Server) handleWorkflowAttempt(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		attempts, lastErr, ok, err := s.Workflows.GetAttempt(r.Context(), ns, name, id, step)
+		attempt, err := s.Workflows.GetAttempt(r.Context(), ns, name, id, step)
 		if err != nil {
 			writeWorkflowError(w, "workflow_attempt_failed", err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"found": ok, "attempts": attempts, "error": lastErr})
+		writeJSON(w, http.StatusOK, attempt)
 	case http.MethodPut:
 		attempts := 0
 		if v := q.Get("attempts"); v != "" {
@@ -631,9 +631,21 @@ func (s *Server) handleWorkflowSleep(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_wake", "wake_at_ms is required")
 		return
 	}
+	var attempts int
+	if q.Has("attempts") {
+		var err error
+		attempts, err = strconv.Atoi(q.Get("attempts"))
+		if err != nil || attempts < 1 || q.Get("name") == "" || wakeAt < 1 {
+			writeErr(w, http.StatusBadRequest, "bad_retry", "retry requires a step, positive attempt count and deadline")
+			return
+		}
+	}
 	// Timer scope: the workflow definition's cell; occurrence = instance id.
 	sc := workflow.Scope(ns, name)
 	if err := s.capturedWorkflow(r.Context(), ns, name, func() error {
+		if attempts > 0 {
+			return s.Workflows.ParkRetry(r.Context(), ns, name, id, q.Get("run"), q.Get("name"), wakeAt, attempts, q.Get("error"))
+		}
 		return s.Workflows.ParkSleep(r.Context(), ns, name, id, q.Get("run"), wakeAt)
 	}); err != nil {
 		writeWorkflowError(w, "timer_upsert_failed", err)

@@ -14,6 +14,12 @@ import (
 func TestSchedulingOutboxAtomicRetryAndCancel(t *testing.T) {
 	ctx := t.Context()
 	st := newStore(t)
+	for _, name := range []string{"_cf_timers", "_cf_timer_retry", "_cf_fired", "_cf_timers_due", "_cf_timers_kind_occurrence", "_cf_timers_due_token", "_cf_fired_expires", "_cf_schedule_outbox", "_cf_schedule_outbox_timers_INSERT", "_cf_schedule_outbox_timer_retry_UPDATE"} {
+		var n int
+		if err := st.cell.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE name=?`, name).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("schema object %s: count=%d err=%v", name, n, err)
+		}
+	}
 	read := func() scheduleoutbox.Snapshot {
 		t.Helper()
 		s, err := scheduleoutbox.Read(ctx, st.cell.DB, scheduleoutbox.Timer)
@@ -133,12 +139,12 @@ func TestSchedulingOutboxMigrationProjectsExistingTimer(t *testing.T) {
 	_, err := st.cell.Tx(ctx, func(tx *sql.Tx) error {
 		for _, table := range []string{"timers", "timer_retry"} {
 			for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
-				if _, err := tx.ExecContext(ctx, "DROP TRIGGER schedule_outbox_"+table+"_"+op); err != nil {
+				if _, err := tx.ExecContext(ctx, "DROP TRIGGER _cf_schedule_outbox_"+table+"_"+op); err != nil {
 					return err
 				}
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `DROP TABLE schedule_outbox`); err != nil {
+		if _, err := tx.ExecContext(ctx, `DROP TABLE _cf_schedule_outbox`); err != nil {
 			return err
 		}
 		return InsertTx(ctx, tx, tm)

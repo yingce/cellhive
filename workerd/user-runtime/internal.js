@@ -3,7 +3,7 @@ import { bindingStub, WorkflowBridgeTarget } from "bindings.js";
 import { authorized as verifyInternal, internalHeaders } from "jwt.js";
 import { budgetErrorBody, checkedWorkerGet, workerLimits } from "budget.js";
 import { BINDING_INIT_SOURCE, ByteLRU, cacheSource, sourceCache, jsonWeight, quotaSource, invocationSource } from "lifecycle.js";
-import { exportLogRecords, traceIds } from "telemetry.js";
+import { exportLogRecords, exportSpans, traceIds } from "telemetry.js";
 import { decode, encode } from "rpc-codec.js";
 export { KV, D1Database, R2Bucket, QueueProducer, ServiceBinding, AI, Hyperdrive , DurableObjectNamespace, WorkflowBinding, Vectorize } from "bindings.js";
 export { TenantTail } from "log-tail.js";
@@ -190,8 +190,32 @@ function freshTraceparent() {
   return `00-${hex(16)}-${hex(8)}-01`;
 }
 
+// The batch has its own root identity. Distinct messages may originate from
+// different requests, including several messages from the same request.
+function queueConsumerSpan(record, traceId, spanId, status, finishedMs) {
+  const links = [];
+  for (const producer of record.producer_links || []) {
+    const match = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(producer.traceparent);
+    if (!match || /^0+$/.test(match[1]) || /^0+$/.test(match[2])) continue;
+    links.push({
+      trace_id: match[1], span_id: match[2], flags: parseInt(match[3], 16),
+      attributes: {"messaging.message.id": producer.message_id, "cellhive.producer_request_id": producer.request_id},
+    });
+  }
+  return {
+    name: "queue.consume", kind: "consumer", trace_id: traceId, span_id: spanId,
+    start_unix_nano: record.started_ms * 1e6, end_unix_nano: finishedMs * 1e6,
+    attributes: {
+      "cellhive.namespace": record.namespace, "cellhive.worker": record.worker,
+      "messaging.destination.name": record.resource, "cellhive.outcome": status,
+    },
+    status_code: status === "failed" ? 2 : 0,
+    links,
+  };
+}
+
 async function finishInvocation(env, record, execution) {
-  if (!record._logging_enabled) return;
+  if (!record._logging_enabled && record.kind !== "queue") return;
   const value=execution.value||{};
   const error=execution.error || (value.ok===false?value.error:"") || "";
   const retry=(value.retry||[]).length>0;
@@ -201,6 +225,10 @@ async function finishInvocation(env, record, execution) {
   const finishedMs=Date.now();
   const status=error?"failed":retry?"retry":"success";
   const [traceId,spanId]=traceIds(record.traceparent);
+  if (record.kind === "queue" && traceId && spanId) {
+    await exportSpans(env, [queueConsumerSpan(record, traceId, spanId, status, finishedMs)]);
+  }
+  if (!record._logging_enabled) return;
   const diagnostics=errorDiagnostics(stackErrorName(execution.error_stack || value.error_stack),execution.error_stack || value.error_stack);
   const stage=execution.failure_stage || "handler";
   const result=stage==="worker_load"?"not_started":stage==="dispatch"?"unknown":stage==="handler_response"?"returned":error?"threw":"returned";

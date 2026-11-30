@@ -25,6 +25,7 @@ import (
 	"cellhive/internal/cell"
 	"cellhive/internal/pagedvfs"
 	"cellhive/internal/telemetry"
+	sqlite3 "github.com/mattn/go-sqlite3"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -45,7 +46,10 @@ func WithInteractiveHydration(ctx context.Context) context.Context {
 
 // Store opens cells under a data directory.
 type Store struct {
-	DataDir string
+	// Maintenance is startup-only: opens existing cells without bootstrap and
+	// permits legacy metadata solely for the offline migration coordinator.
+	Maintenance bool
+	DataDir     string
 
 	// Hydrate, when set, is called once before a cell is opened for the first
 	// time on this host if its SQLite file does not yet exist. It should
@@ -58,6 +62,14 @@ type Store struct {
 	// It must only query durable metadata, never reenter Cell or capture.Ensure.
 	// A nil hook preserves standalone Store behavior.
 	LocalDurable func(ctx context.Context, sc cell.Scope) (uint64, error)
+
+	// RecoverVerified is an opt-in full-image activation path for host cells.
+	// It runs inside the opening gate BEFORE SQLite is opened and must recover
+	// accepted spool/follower evidence, verify the existing fenced LTX chain,
+	// then publish the image. It must not reenter Store for this scope. Native DO
+	// and sparse paged activation are not routed through this callback.
+	RecoverVerified func(context.Context, cell.Scope, string) (cell.LTXPosition, error)
+	NativeSchema    bool // create/require format 2; never upgrade an existing file in place
 
 	// Paged, when set, takes precedence over Hydrate for a cold cell: it returns
 	// a page source for the cell's pinned replication cut, in which case the
@@ -340,11 +352,13 @@ func (s *Store) Cell(ctx context.Context, sc cell.Scope) (*Cell, error) {
 		return nil, ErrNamespaceDeleting
 	}
 
-	if c, ok := s.cells[p]; ok && !c.Closed() {
+	var exhausted *Cell
+	if c, ok := s.cells[p]; ok && !c.Closed() && !c.captureEnded.Load() {
 		s.touchLocked(p)
 		s.mu.Unlock()
 		return c, nil
 	} else if ok {
+		exhausted = c
 		delete(s.cells, p)
 		if e := s.byPath[p]; e != nil {
 			s.lru.Remove(e)
@@ -362,6 +376,12 @@ func (s *Store) Cell(ctx context.Context, sc cell.Scope) (*Cell, error) {
 		s.cond.Broadcast()
 		s.mu.Unlock()
 	}()
+	// Close the exhausted handle under this scope's opening gate, before recovery replaces its files.
+	if exhausted != nil {
+		if err := exhausted.Close(); err != nil {
+			return nil, err
+		}
+	}
 	// Directory creation is part of opening, so namespace deletion must drain it.
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
@@ -393,10 +413,52 @@ func (s *Store) Cell(ctx context.Context, sc cell.Scope) (*Cell, error) {
 	if markerExists && markerValid && !markerClean {
 		return nil, fmt.Errorf("%w: dirty paged cache %s (crash before clean close)", ErrPagedCacheUnusable, p)
 	}
+	var recoveredPosition cell.LTXPosition
+	recovered := s.RecoverVerified != nil && sc.IsReservedClass()
+	if recovered {
+		if markerExists || s.Paged != nil || pagedvfs.IsPaged(p) {
+			return nil, fmt.Errorf("%w: verified full-image recovery cannot reuse a paged cache", ErrPagedCacheUnusable)
+		}
+		if !missing && s.NativeSchema {
+			if err := RequireNativeImage(ctx, p); err != nil {
+				// A damaged cache can still be rebuilt from verified replication.
+				// A recognizable old database must stay available for conversion.
+				var sqliteErr sqlite3.Error
+				if !errors.As(err, &sqliteErr) || (sqliteErr.Code != sqlite3.ErrNotADB && sqliteErr.Code != sqlite3.ErrCorrupt) {
+					return nil, err
+				}
+			}
+		}
+		hctx, cancel := s.hydrateContext(ctx)
+		release, err := s.hydrateSlot(hctx, interactive)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		recoveredPosition, err = s.RecoverVerified(hctx, sc, p)
+		release()
+		cancel()
+		var emptyBootstrap bool
+		if !missing && s.NativeSchema && sc.Class == "__kv__" && errors.Is(err, ErrLocalWithoutChain) {
+			err = checkEmptyNativeKV(ctx, p)
+			emptyBootstrap = err == nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("cellstore: verified recovery %s: %w", sc, err)
+		}
+		_, statErr = os.Stat(p)
+		missing = errors.Is(statErr, os.ErrNotExist)
+		if statErr != nil && !missing {
+			return nil, statErr
+		}
+		if (missing || emptyBootstrap) != (recoveredPosition.TXID == 0) || (recoveredPosition.TXID != 0 && recoveredPosition.Epoch == 0) {
+			return nil, errors.New("cellstore: verified recovery image/position mismatch")
+		}
+	}
 	// A sparse paged cache is not a database: it must be served by the paged VFS,
 	// never by the base VFS. Treat it like a cold cell and re-register it.
 	cold := missing || markerExists
-	if !cold && !pagedvfs.IsPaged(p) && s.LocalDurable != nil {
+	if !recovered && !cold && !pagedvfs.IsPaged(p) && s.LocalDurable != nil {
 		if err := s.validateLocal(ctx, sc, p, interactive); err != nil {
 			return nil, err
 		}
@@ -474,7 +536,7 @@ func (s *Store) Cell(ctx context.Context, sc cell.Scope) (*Cell, error) {
 		// Without a source we cannot prove its cut covers the local cache.
 		return nil, fmt.Errorf("%w: paged source unavailable for existing cache %s", ErrPagedCacheUnusable, p)
 	}
-	if missing && s.Hydrate != nil {
+	if !recovered && missing && s.Hydrate != nil {
 		hctx, cancel := s.hydrateContext(ctx)
 		slotCtx, slotSpan := telemetry.Tracer().Start(hctx, "cell.restore_slot_wait")
 		release, rerr := s.hydrateSlot(slotCtx, interactive)
@@ -498,7 +560,7 @@ func (s *Store) Cell(ctx context.Context, sc cell.Scope) (*Cell, error) {
 		}
 	}
 	sqliteCtx, sqliteSpan := telemetry.Tracer().Start(ctx, "cell.open_sqlite")
-	c, err := openCell(sqliteCtx, sc, p, paged)
+	c, err := openCellModeFormat(sqliteCtx, sc, p, paged, s.Maintenance, s.NativeSchema && sc.IsReservedClass())
 	if err != nil {
 		sqliteSpan.RecordError(err)
 	}
@@ -525,6 +587,16 @@ func (s *Store) Cell(ctx context.Context, sc cell.Scope) (*Cell, error) {
 			}
 			return nil, err
 		}
+	}
+	c.recoveredPosition = recoveredPosition
+	if c.nativeFormat && recoveredPosition.TXID != 0 {
+		if err := c.EnableCommitObservation(ctx); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		// The observer cannot account for frames predating its installation.
+		info, err := os.Stat(c.WALPath())
+		c.pristineRecovery = errors.Is(err, os.ErrNotExist) || (err == nil && info.Size() == 0)
 	}
 	if paged {
 		c.paged = true
@@ -1095,14 +1167,22 @@ func PendingTimerMin(ctx context.Context, path string) (min int64, has bool, err
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	var name string
-	if qerr := db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name='timers'`).Scan(&name); qerr != nil {
+	format, ferr := DetectSchemaFormat(ctx, db)
+	if ferr != nil {
+		return 0, false, ferr
+	}
+	table := "_cf_timers"
+	if format == SchemaLegacy {
+		table = "timers"
+	}
+	if qerr := db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name); qerr != nil {
 		if errors.Is(qerr, sql.ErrNoRows) {
 			return 0, false, nil
 		}
 		return 0, false, qerr
 	}
 	var m sql.NullInt64
-	if qerr := db.QueryRowContext(ctx, `SELECT MIN(due_ms) FROM timers`).Scan(&m); qerr != nil {
+	if qerr := db.QueryRowContext(ctx, `SELECT MIN(due_ms) FROM `+table).Scan(&m); qerr != nil {
 		return 0, false, qerr
 	}
 	if !m.Valid {
@@ -1130,12 +1210,20 @@ func (s *Store) Open(ctx context.Context, sc cell.Scope) (*Cell, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openCell(ctx, sc, p, false)
+	return openCellModeFormat(ctx, sc, p, false, s.Maintenance, s.NativeSchema && sc.IsReservedClass())
 }
 
 // openCell opens and migrates a cell database at an explicit path. paged opens
 // the main database through the paged VFS (ADR-160), which faults pages on use.
 func openCell(ctx context.Context, sc cell.Scope, p string, paged bool) (*Cell, error) {
+	return openCellMode(ctx, sc, p, paged, false)
+}
+
+func openCellMode(ctx context.Context, sc cell.Scope, p string, paged, maintenance bool) (*Cell, error) {
+	return openCellModeFormat(ctx, sc, p, paged, maintenance, false)
+}
+
+func openCellModeFormat(ctx context.Context, sc cell.Scope, p string, paged, maintenance, native bool) (*Cell, error) {
 	// A path registered with the paged VFS must always open through it, however
 	// the caller reached us: reading a sparse file with the base VFS would
 	// return zeros.
@@ -1147,6 +1235,35 @@ func openCell(ctx context.Context, sc cell.Scope, p string, paged bool) (*Cell, 
 	} else if exists && !paged {
 		return nil, fmt.Errorf("%w: %s", ErrPagedCacheUnusable, p)
 	}
+	_, statErr := os.Stat(p)
+	fresh := errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !fresh {
+		return nil, statErr
+	}
+	if maintenance && fresh {
+		return nil, fmt.Errorf("cellstore: maintenance requires existing database")
+	}
+	// Probe before OpenDSN enables WAL or performs any bootstrap writes.
+	if !fresh {
+		probeDSN := (&url.URL{Scheme: "file", OmitHost: true, Path: p, RawQuery: "mode=ro"}).String()
+		if paged {
+			// Page faults populate the sparse cache, so the VFS needs an RW fd;
+			// query_only still forbids SQL writes and no WAL setup is requested.
+			probeDSN = (&url.URL{Scheme: "file", OmitHost: true, Path: p, RawQuery: "mode=rw&_query_only=1&vfs=" + pagedvfs.VFSName}).String()
+		}
+		probe, err := sql.Open(driverForScope(sc), probeDSN)
+		if err != nil {
+			return nil, err
+		}
+		format, err := DetectSchemaFormat(ctx, probe)
+		_ = probe.Close()
+		if err != nil {
+			return nil, err
+		}
+		if (format == SchemaLegacy && !maintenance) || (native && format != SchemaNative) {
+			return nil, ErrMigrationRequired
+		}
+	}
 	dsn := OpenDSN(p)
 	if paged {
 		dsn += "&vfs=" + pagedvfs.VFSName
@@ -1155,19 +1272,33 @@ func openCell(ctx context.Context, sc cell.Scope, p string, paged bool) (*Cell, 
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(3) // writer + read-lock + headroom for checkpoint/Conn
-	if err := migrate(ctx, db); err != nil {
+	db.SetMaxOpenConns(1) // every main write uses one observed physical connection
+	db.SetMaxIdleConns(1)
+	format, err := prepareCellSchema(ctx, db, fresh, maintenance, native)
+	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	c := &Cell{DB: db, Scope: sc, Path: p, paged: paged}
-	if err := c.loadTxID(ctx); err != nil {
+	c := &Cell{DB: db, Scope: sc, Path: p, paged: paged, legacy: format == SchemaLegacy, maintenance: maintenance, nativeFormat: format == SchemaNative}
+	if !c.nativeFormat {
+		if err := c.loadTxID(ctx); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	if !c.legacy {
+		c.kvUpsert, err = db.PrepareContext(ctx, kvUpsertSQL)
+	}
+	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	if c.kvUpsert, err = db.PrepareContext(ctx, kvUpsertSQL); err != nil {
-		_ = db.Close()
-		return nil, err
+	if sc.Class == "__kv__" && !maintenance {
+		c.kvReaders, err = c.openQueryOnlyDB(3)
+		if err != nil {
+			_ = c.Close()
+			return nil, err
+		}
 	}
 	return c, nil
 }
@@ -1175,11 +1306,18 @@ func openCell(ctx context.Context, sc cell.Scope, p string, paged bool) (*Cell, 
 // loadTxID reads the persisted txid into the in-memory mirror. Callers hold
 // writeMu (or run before the Cell is shared).
 func (c *Cell) loadTxID(ctx context.Context) error {
+	if c.nativeFormat {
+		return ErrNativeProgress
+	}
 	if c.txidOK {
 		return nil
 	}
 	var text string
-	if err := c.DB.QueryRowContext(ctx, `SELECT v FROM cell_meta WHERE k='txid'`).Scan(&text); err != nil {
+	meta, err := metadataTable(ctx, c.DB)
+	if err != nil {
+		return err
+	}
+	if err := c.DB.QueryRowContext(ctx, `SELECT v FROM `+meta+` WHERE k='txid'`).Scan(&text); err != nil {
 		return err
 	}
 	n, err := strconv.ParseUint(text, 10, 64)
@@ -1190,26 +1328,44 @@ func (c *Cell) loadTxID(ctx context.Context) error {
 	return nil
 }
 
-const kvUpsertSQL = `INSERT INTO kv(key, value, meta, updated_ms, expires_ms) VALUES(?,?,?,?,?)
+const kvUpsertSQL = `INSERT INTO _cf_kv(key, value, meta, updated_ms, expires_ms) VALUES(?,?,?,?,?)
 	ON CONFLICT(key) DO UPDATE SET value=excluded.value, meta=excluded.meta, updated_ms=excluded.updated_ms, expires_ms=excluded.expires_ms`
 
 func migrate(ctx context.Context, db *sql.DB) error {
+	return migrateFormat(ctx, db, false)
+}
+
+func migrateFormat(ctx context.Context, db *sql.DB, native bool) error {
 	const schema = `
-CREATE TABLE IF NOT EXISTS kv (
+CREATE TABLE IF NOT EXISTS _cf_kv (
   key   TEXT PRIMARY KEY,
   value BLOB NOT NULL,
   meta  BLOB,
   updated_ms INTEGER NOT NULL,
   expires_ms INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS cell_meta (
+`
+	if native {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, schema+nativeExpiryIndexSQL); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	const metadata = `CREATE TABLE IF NOT EXISTS _cf_cell_meta (
   k TEXT PRIMARY KEY,
   v TEXT NOT NULL
 );
-INSERT OR IGNORE INTO cell_meta(k, v) VALUES ('txid', '1');
-INSERT OR IGNORE INTO cell_meta(k, v) VALUES ('created_ms', CAST(strftime('%s','now') AS TEXT) || '000');
+INSERT OR IGNORE INTO _cf_cell_meta(k, v) VALUES ('created_ms', CAST(strftime('%s','now') AS TEXT) || '000');
 `
-	if _, err := db.ExecContext(ctx, schema); err != nil {
+	if _, err := db.ExecContext(ctx, schema+metadata); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO _cf_cell_meta(k,v) VALUES('txid','1'),('_cf_schema_format','1')`); err != nil {
 		return err
 	}
 	return ensureKVExpires(ctx, db)
@@ -1224,7 +1380,7 @@ INSERT OR IGNORE INTO cell_meta(k, v) VALUES ('created_ms', CAST(strftime('%s','
 // Without it, NextExpiry/DeleteExpired (the TTL sweeper) scan the whole table
 // (ADR-157 regression fix).
 func ensureKVExpires(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(kv)`)
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(_cf_kv)`)
 	if err != nil {
 		return err
 	}
@@ -1248,35 +1404,18 @@ func ensureKVExpires(ctx context.Context, db *sql.DB) error {
 	}
 	rows.Close()
 	if !hasExpires {
-		if _, err := db.ExecContext(ctx, `ALTER TABLE kv ADD COLUMN expires_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE _cf_kv ADD COLUMN expires_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
 	}
-	_, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS kv_expires ON kv(expires_ms) WHERE expires_ms > 0`)
+	_, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS _cf_kv_expires ON _cf_kv(expires_ms) WHERE expires_ms > 0`)
 	return err
 }
 
 // OpenAt opens an existing SQLite database file directly (e.g. a restored
 // snapshot). The scope is advisory and may be left zero.
 func OpenAt(ctx context.Context, path string) (*Cell, error) {
-	db, err := Open(path)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	if err := migrate(ctx, db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	// OpenAt callers use one connection and are primarily restore readers. Keep
-	// their occasional writes on the direct SQL path; a database-level prepared
-	// statement plus MaxOpenConns(1) can otherwise wait for a second connection.
-	c := &Cell{DB: db, Path: path}
-	if err := c.loadTxID(ctx); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return c, nil
+	return openCell(ctx, cell.Scope{}, path, false)
 }
 
 // Cell is a single cell's SQLite database handle.
@@ -1300,11 +1439,25 @@ type Cell struct {
 	// read-back. The mirror is safe because exactly one process owns a cell at a
 	// time and writeMu serializes the transactions within it; it is reloaded from
 	// cell_meta on open, so a restart or a takeover continues the sequence.
-	writeMu  sync.Mutex
-	txid     uint64
-	txidOK   bool
-	kvUpsert *sql.Stmt
+	writeMu           sync.Mutex
+	txid              uint64
+	txidOK            bool
+	ticketSerial      uint64           // activation-local request identity, never an LTX TXID
+	recoveredPosition cell.LTXPosition // verified during admission, immutable
+	commitObservation *commitObservation
+	nativeCapture     bool // opt-in only after stable native baseline is staged
+	captureEnded      atomic.Bool
+	pristineRecovery  bool
+	nativeFormat      bool
+	ticketMu          sync.Mutex
+	unprovedTickets   map[uint64]*ticketProof
+	kvUpsert          *sql.Stmt
+	kvReadMu          sync.RWMutex // drain active KV reads before closing or unregistering a paged file
+	kvReaders         *sql.DB      // immutable for this resident handle; connections open on demand
+	legacy            bool
+	maintenance       bool
 
+	readDB   *sql.DB // separate query-only pool; never an unobserved main writer
 	readConn *sql.Conn
 	readTx   *sql.Tx
 
@@ -1340,14 +1493,25 @@ func (c *Cell) Close() error {
 			pagedTxID, pagedTxKnown = txid, true
 		}
 	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed.Load() {
+		return nil
+	}
 	c.closed.Store(true)
+	c.kvReadMu.Lock()
+	defer c.kvReadMu.Unlock()
 	c.Ephemeral.Clear()
 	_ = c.ReleaseReadLock(context.Background())
 	if c.kvUpsert != nil {
 		_ = c.kvUpsert.Close()
 		c.kvUpsert = nil
 	}
-	err := c.DB.Close()
+	var readerErr error
+	if c.kvReaders != nil {
+		readerErr = c.kvReaders.Close()
+	}
+	err := errors.Join(readerErr, c.DB.Close())
 	if c.hydrateStop != nil {
 		c.hydrateStop()
 		c.hydrateStop = nil
@@ -1367,6 +1531,21 @@ func (c *Cell) Close() error {
 	return err
 }
 
+func (c *Cell) openQueryOnlyDB(maxConnections int) (*sql.DB, error) {
+	query := "mode=ro&_query_only=1"
+	if c.paged {
+		// Page faults need a writable cache fd even for query-only SQL.
+		query = "mode=rw&_query_only=1&vfs=" + pagedvfs.VFSName
+	}
+	db, err := sql.Open(driverForScope(c.Scope), (&url.URL{Scheme: "file", OmitHost: true, Path: c.Path, RawQuery: query}).String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(maxConnections)
+	db.SetMaxIdleConns(maxConnections)
+	return db, nil
+}
+
 // AcquireReadLock opens a long-running read transaction on a dedicated
 // connection. It pins the WAL read mark, so an automatic PASSIVE checkpoint can
 // backfill but never reset the WAL under the capture. Idempotent.
@@ -1374,22 +1553,31 @@ func (c *Cell) AcquireReadLock(ctx context.Context) error {
 	if c.readTx != nil {
 		return nil
 	}
-	conn, err := c.DB.Conn(ctx)
+	readDB, err := c.openQueryOnlyDB(1)
 	if err != nil {
 		return err
 	}
-	tx, err := conn.BeginTx(ctx, nil)
+	conn, err := readDB.Conn(ctx)
+	if err != nil {
+		_ = readDB.Close()
+		return err
+	}
+	// The cell owns this WAL pin until rotation or close. The caller context
+	// still bounds connection acquisition and the first read below.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		_ = conn.Close()
+		_ = readDB.Close()
 		return err
 	}
 	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT count(1) FROM kv`).Scan(&n); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(1) FROM sqlite_schema`).Scan(&n); err != nil {
 		_ = tx.Rollback()
 		_ = conn.Close()
+		_ = readDB.Close()
 		return err
 	}
-	c.readConn, c.readTx = conn, tx
+	c.readDB, c.readConn, c.readTx = readDB, conn, tx
 	return nil
 }
 
@@ -1400,7 +1588,8 @@ func (c *Cell) ReleaseReadLock(_ context.Context) error {
 	}
 	err := c.readTx.Rollback()
 	_ = c.readConn.Close()
-	c.readTx, c.readConn = nil, nil
+	_ = c.readDB.Close()
+	c.readDB, c.readTx, c.readConn = nil, nil, nil
 	return err
 }
 
@@ -1409,6 +1598,9 @@ func (c *Cell) ReleaseReadLock(_ context.Context) error {
 // lock. The capture must re-baseline afterwards (the WAL salt rotates) and emit
 // a full snapshot, which is what makes the truncation safe.
 func (c *Cell) CheckpointTruncate(ctx context.Context) error {
+	if c.commitObservation != nil {
+		return errors.New("cellstore: observed WAL rotation requires a proved baseline and new observer lifecycle")
+	}
 	// Release the read lock if the caller is holding one; do not re-acquire it,
 	// so a quiesced caller can truncate without pinning a connection. A short
 	// busy timeout bounds the stall if another connection holds a read mark.
@@ -1457,6 +1649,9 @@ func (c *Cell) Put(ctx context.Context, key string, value, meta []byte) error {
 func (c *Cell) Tx(ctx context.Context, fn func(tx *sql.Tx) error) (uint64, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.legacy {
+		return 0, ErrMigrationRequired
+	}
 	tx, err := c.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -1465,11 +1660,21 @@ func (c *Cell) Tx(ctx context.Context, fn func(tx *sql.Tx) error) (uint64, error
 	if err := fn(tx); err != nil {
 		return 0, err
 	}
+	if c.nativeCapture || c.nativeFormat {
+		if c.ticketSerial == math.MaxUint64 {
+			return 0, ErrInvalidCaptureTicket
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		c.ticketSerial++
+		return c.ticketSerial, nil
+	}
 	if err := c.loadTxID(ctx); err != nil {
 		return 0, err
 	}
 	next := c.txid + 1
-	if _, err := tx.ExecContext(ctx, `UPDATE cell_meta SET v=? WHERE k='txid'`, strconv.FormatUint(next, 10)); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE _cf_cell_meta SET v=? WHERE k='txid'`, strconv.FormatUint(next, 10)); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1561,7 +1766,7 @@ func (c *Cell) PutTxIf(ctx context.Context, key string, value, meta []byte, expi
 	txid, err := c.Tx(ctx, func(tx *sql.Tx) error {
 		var exists bool
 		if err := tx.QueryRowContext(ctx,
-			`SELECT EXISTS(SELECT 1 FROM kv WHERE key=? AND (expires_ms=0 OR expires_ms>?))`,
+			`SELECT EXISTS(SELECT 1 FROM _cf_kv WHERE key=? AND (expires_ms=0 OR expires_ms>?))`,
 			key, now).Scan(&exists); err != nil {
 			return err
 		}
@@ -1615,7 +1820,7 @@ func (c *Cell) IncrTxIn(ctx context.Context, tx *sql.Tx, key string, delta, expi
 func (c *Cell) incrTxIn(ctx context.Context, tx *sql.Tx, key string, delta, expiresMs int64, meta []byte, nowMs int64, next *int64) error {
 	var cur []byte
 	serr := tx.QueryRowContext(ctx,
-		`SELECT value FROM kv WHERE key=? AND (expires_ms=0 OR expires_ms>?)`, key, nowMs).Scan(&cur)
+		`SELECT value FROM _cf_kv WHERE key=? AND (expires_ms=0 OR expires_ms>?)`, key, nowMs).Scan(&cur)
 	switch {
 	case errors.Is(serr, sql.ErrNoRows):
 		*next = delta
@@ -1635,7 +1840,7 @@ func (c *Cell) incrTxIn(ctx context.Context, tx *sql.Tx, key string, delta, expi
 	// new metadata explicitly.
 	if meta == nil {
 		var existing []byte
-		if qerr := tx.QueryRowContext(ctx, `SELECT meta FROM kv WHERE key=?`, key).Scan(&existing); qerr == nil && len(existing) > 0 {
+		if qerr := tx.QueryRowContext(ctx, `SELECT meta FROM _cf_kv WHERE key=?`, key).Scan(&existing); qerr == nil && len(existing) > 0 {
 			meta = existing
 		}
 	}
@@ -1649,10 +1854,19 @@ func (c *Cell) incrTxIn(ctx context.Context, tx *sql.Tx, key string, delta, expi
 	return werr
 }
 
+func (c *Cell) kvReadDB() *sql.DB {
+	if c.kvReaders != nil {
+		return c.kvReaders
+	}
+	return c.DB
+}
+
 // Get reads a key. Missing -> ErrNotFound.
 func (c *Cell) Get(ctx context.Context, key string) (value, meta []byte, err error) {
-	err = c.DB.QueryRowContext(ctx,
-		`SELECT value, meta FROM kv WHERE key=? AND (expires_ms=0 OR expires_ms>?)`,
+	c.kvReadMu.RLock()
+	defer c.kvReadMu.RUnlock()
+	err = c.kvReadDB().QueryRowContext(ctx,
+		`SELECT value, meta FROM _cf_kv WHERE key=? AND (expires_ms=0 OR expires_ms>?)`,
 		key, time.Now().UnixMilli()).Scan(&value, &meta)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, ErrNotFound
@@ -1671,11 +1885,13 @@ type KVResult struct {
 // GetMany reads keys through one SQLite connection and read transaction. The
 // returned slice preserves input order and duplicates.
 func (c *Cell) GetMany(ctx context.Context, keys []string) ([]KVResult, error) {
+	c.kvReadMu.RLock()
+	defer c.kvReadMu.RUnlock()
 	out := make([]KVResult, len(keys))
 	if len(keys) == 0 {
 		return out, nil
 	}
-	conn, err := c.DB.Conn(ctx)
+	conn, err := c.kvReadDB().Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1685,7 +1901,7 @@ func (c *Cell) GetMany(ctx context.Context, keys []string) ([]KVResult, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `SELECT value, meta FROM kv WHERE key=? AND (expires_ms=0 OR expires_ms>?)`)
+	stmt, err := tx.PrepareContext(ctx, `SELECT value, meta FROM _cf_kv WHERE key=? AND (expires_ms=0 OR expires_ms>?)`)
 	if err != nil {
 		return nil, err
 	}
@@ -1710,7 +1926,7 @@ func (c *Cell) GetMany(ctx context.Context, keys []string) ([]KVResult, error) {
 // Delete removes a key and advances the txid in one transaction.
 func (c *Cell) Delete(ctx context.Context, key string) error {
 	_, err := c.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM kv WHERE key=?`, key)
+		_, err := tx.ExecContext(ctx, `DELETE FROM _cf_kv WHERE key=?`, key)
 		return err
 	})
 	return err
@@ -1735,6 +1951,8 @@ func prefixUpperBound(prefix string) (string, bool) {
 // in ascending order (bounded KV-list primitive). limit <= 0 defaults to 100 and
 // is capped at 1000.
 func (c *Cell) List(ctx context.Context, prefix, after string, limit int) ([]string, error) {
+	c.kvReadMu.RLock()
+	defer c.kvReadMu.RUnlock()
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
@@ -1742,7 +1960,7 @@ func (c *Cell) List(ctx context.Context, prefix, after string, limit int) ([]str
 	if after != "" {
 		lo = after + "\x00"
 	}
-	q := `SELECT key FROM kv WHERE key >= ? AND (expires_ms=0 OR expires_ms>?)`
+	q := `SELECT key FROM _cf_kv WHERE key >= ? AND (expires_ms=0 OR expires_ms>?)`
 	args := []any{lo, time.Now().UnixMilli()}
 	if hi, ok := prefixUpperBound(prefix); ok {
 		q += ` AND key < ?`
@@ -1750,7 +1968,7 @@ func (c *Cell) List(ctx context.Context, prefix, after string, limit int) ([]str
 	}
 	q += ` ORDER BY key ASC LIMIT ?`
 	args = append(args, limit)
-	rows, err := c.DB.QueryContext(ctx, q, args...)
+	rows, err := c.kvReadDB().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1768,6 +1986,8 @@ func (c *Cell) List(ctx context.Context, prefix, after string, limit int) ([]str
 
 // ListMeta is List with per-key metadata and expiry (for KV list with metadata).
 func (c *Cell) ListMeta(ctx context.Context, prefix, after string, limit int) ([]KVEntry, error) {
+	c.kvReadMu.RLock()
+	defer c.kvReadMu.RUnlock()
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
@@ -1775,7 +1995,7 @@ func (c *Cell) ListMeta(ctx context.Context, prefix, after string, limit int) ([
 	if after != "" {
 		lo = after + "\x00"
 	}
-	q := `SELECT key, meta, expires_ms FROM kv WHERE key >= ? AND (expires_ms=0 OR expires_ms>?)`
+	q := `SELECT key, meta, expires_ms FROM _cf_kv WHERE key >= ? AND (expires_ms=0 OR expires_ms>?)`
 	args := []any{lo, time.Now().UnixMilli()}
 	if hi, ok := prefixUpperBound(prefix); ok {
 		q += ` AND key < ?`
@@ -1783,7 +2003,7 @@ func (c *Cell) ListMeta(ctx context.Context, prefix, after string, limit int) ([
 	}
 	q += ` ORDER BY key ASC LIMIT ?`
 	args = append(args, limit)
-	rows, err := c.DB.QueryContext(ctx, q, args...)
+	rows, err := c.kvReadDB().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1810,7 +2030,7 @@ type KVEntry struct {
 // when none is set.
 func (c *Cell) NextExpiry(ctx context.Context) (int64, error) {
 	var next sql.NullInt64
-	if err := c.DB.QueryRowContext(ctx, `SELECT MIN(expires_ms) FROM kv WHERE expires_ms>0`).Scan(&next); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT MIN(expires_ms) FROM _cf_kv WHERE expires_ms>0`).Scan(&next); err != nil {
 		return 0, err
 	}
 	if !next.Valid {
@@ -1828,7 +2048,7 @@ func (c *Cell) DeleteExpired(ctx context.Context, nowMs int64) (int, int64, erro
 		return 0, 0, err
 	}
 	var due int
-	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM kv WHERE expires_ms>0 AND expires_ms<=?`, nowMs).Scan(&due); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM _cf_kv WHERE expires_ms>0 AND expires_ms<=?`, nowMs).Scan(&due); err != nil {
 		return 0, 0, err
 	}
 	if due == 0 {
@@ -1838,7 +2058,7 @@ func (c *Cell) DeleteExpired(ctx context.Context, nowMs int64) (int, int64, erro
 		return 0, next, nil
 	}
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
-		_, derr := tx.ExecContext(ctx, `DELETE FROM kv WHERE expires_ms>0 AND expires_ms<=?`, nowMs)
+		_, derr := tx.ExecContext(ctx, `DELETE FROM _cf_kv WHERE expires_ms>0 AND expires_ms<=?`, nowMs)
 		return derr
 	})
 	if err != nil {
@@ -1850,7 +2070,7 @@ func (c *Cell) DeleteExpired(ctx context.Context, nowMs int64) (int, int64, erro
 
 // Scan iterates keys with the given prefix (operator use; not for hot paths).
 func (c *Cell) Scan(ctx context.Context, prefix string, fn func(key string, value, meta []byte) error) error {
-	rows, err := c.DB.QueryContext(ctx, `SELECT key, value, meta FROM kv WHERE key LIKE ? ORDER BY key`, prefix+"%")
+	rows, err := c.DB.QueryContext(ctx, `SELECT key, value, meta FROM _cf_kv WHERE key LIKE ? ORDER BY key`, prefix+"%")
 	if err != nil {
 		return err
 	}
@@ -1874,6 +2094,9 @@ func (c *Cell) Scan(ctx context.Context, prefix string, fn func(key string, valu
 func (c *Cell) TxID(ctx context.Context) (uint64, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.nativeCapture || c.nativeFormat {
+		return 0, ErrNativeProgress
+	}
 	if err := c.loadTxID(ctx); err != nil {
 		return 0, err
 	}
@@ -1963,6 +2186,16 @@ func (c *Cell) SnapshotStreamPages(ctx context.Context, partBytes int, fn Snapsh
 // have checkpointed (SnapshotStreamPages) or accept that snapshotStream's own
 // caller did (SnapshotStream).
 func (c *Cell) snapshotStream(ctx context.Context, partBytes int, fn SnapshotPartFunc) (uint64, uint32, uint32, error) {
+	if c.nativeFormat {
+		return c.snapshotStreamAt(ctx, partBytes, 1, fn)
+	}
+	if err := c.loadTxID(ctx); err != nil {
+		return 0, 0, 0, err
+	}
+	return c.snapshotStreamAt(ctx, partBytes, c.txid, fn)
+}
+
+func (c *Cell) snapshotStreamAt(ctx context.Context, partBytes int, watermark uint64, fn SnapshotPartFunc) (uint64, uint32, uint32, error) {
 	const defaultPartBytes = 8 << 20
 	if fn == nil {
 		return 0, 0, 0, fmt.Errorf("cellstore: nil snapshot part callback")
@@ -1978,10 +2211,6 @@ func (c *Cell) snapshotStream(ctx context.Context, partBytes int, fn SnapshotPar
 		}
 		removePagedMarker(c.Path)
 	}
-	if err := c.loadTxID(ctx); err != nil {
-		return 0, 0, 0, err
-	}
-	watermark := c.txid
 	f, err := os.Open(c.Path)
 	if err != nil {
 		return 0, 0, 0, err

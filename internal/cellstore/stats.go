@@ -97,12 +97,12 @@ func (c *Cell) KVStats(ctx context.Context, opts KVStatsOptions) (KVStats, error
 	}
 	st := KVStats{DiskStats: ds, Exact: opts.Exact}
 	if err := c.DB.QueryRowContext(ctx,
-		`SELECT count(1) FROM sqlite_master WHERE type='index' AND name='kv_expires'`).Scan(&st.ExpiresIndexed); err != nil {
+		`SELECT count(1) FROM sqlite_master WHERE type='index' AND name IN ('_cf_kv_expires','_cf_native_kv_expires')`).Scan(&st.ExpiresIndexed); err != nil {
 		return st, err
 	}
 	now := time.Now().UnixMilli()
 	lo, hi, scoped := kvRange(opts.Prefix)
-	q := `SELECT COUNT(1) FROM kv WHERE expires_ms>0 AND expires_ms<=?`
+	q := `SELECT COUNT(1) FROM _cf_kv WHERE expires_ms>0 AND expires_ms<=?`
 	args := []any{now}
 	if scoped {
 		q += ` AND key >= ?`
@@ -115,7 +115,7 @@ func (c *Cell) KVStats(ctx context.Context, opts KVStatsOptions) (KVStats, error
 	if err := c.DB.QueryRowContext(ctx, q, args...).Scan(&st.Expired); err != nil {
 		return st, err
 	}
-	nq := `SELECT MIN(expires_ms) FROM kv WHERE expires_ms>0`
+	nq := `SELECT MIN(expires_ms) FROM _cf_kv WHERE expires_ms>0`
 	nargs := []any{}
 	if scoped {
 		nq += ` AND key >= ?`
@@ -133,7 +133,7 @@ func (c *Cell) KVStats(ctx context.Context, opts KVStatsOptions) (KVStats, error
 		st.NextExpiryMs = next.Int64
 	}
 	if opts.Exact {
-		kq := `SELECT COUNT(1) FROM kv`
+		kq := `SELECT COUNT(1) FROM _cf_kv`
 		kargs := []any{}
 		if scoped {
 			kq += ` WHERE key >= ?`
@@ -159,7 +159,7 @@ func (c *Cell) KVStats(ctx context.Context, opts KVStatsOptions) (KVStats, error
 	} else {
 		est := 0
 		if err := c.DB.QueryRowContext(ctx,
-			`SELECT COALESCE(SUM(ncell),0) FROM dbstat WHERE name='kv' AND pagetype='leaf'`).Scan(&est); err == nil {
+			`SELECT COALESCE(SUM(ncell),0) FROM dbstat WHERE name='_cf_kv' AND pagetype='leaf'`).Scan(&est); err == nil {
 			st.RowsEstimate = est
 		} else {
 			st.EstimateNote = joinNote(st.EstimateNote, "dbstat_unavailable")

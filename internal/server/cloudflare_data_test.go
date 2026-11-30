@@ -224,7 +224,7 @@ func TestCloudflareMultiSQL(t *testing.T) {
 	}
 }
 
-func TestCloudflareWranglerMigrationDetectsChangedFile(t *testing.T) {
+func TestCloudflareWranglerMigrationSkipsChangedFile(t *testing.T) {
 	s := newScopeServer(t)
 	s.Cfg.AdminToken = "admin-tok"
 	h := s.AdminHandler()
@@ -247,7 +247,7 @@ func TestCloudflareWranglerMigrationDetectsChangedFile(t *testing.T) {
 		t.Fatalf("retry = %d: %s", rr.Code, rr.Body.String())
 	}
 	changed := "CREATE TABLE migrated(v TEXT, extra TEXT);\nINSERT INTO \"d1_migrations\" (name) values ('0001_init.sql');"
-	if rr := call(changed); rr.Code == 200 || !strings.Contains(rr.Body.String(), "content changed") {
+	if rr := call(changed); rr.Code != 200 {
 		t.Fatalf("changed migration = %d: %s", rr.Code, rr.Body.String())
 	}
 	custom := "CREATE TABLE other(v TEXT);\nINSERT INTO \"custom_migrations\" (name) values ('0001_init.sql');"

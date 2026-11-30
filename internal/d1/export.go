@@ -74,7 +74,7 @@ func (s *Store) ExportSQL(ctx context.Context, ns, db string, tables []string, s
 		wanted[table] = true
 	}
 	type object struct{ name, kind, table, ddl string }
-	rows, err := tx.QueryContext(ctx, `SELECT name, type, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	rows, err := tx.QueryContext(ctx, `SELECT name, type, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +86,7 @@ func (s *Store) ExportSQL(ctx context.Context, ns, db string, tables []string, s
 			rows.Close()
 			return nil, err
 		}
-		if o.name == "cell_meta" || o.table == "cell_meta" || o.name == "kv" || o.table == "kv" || strings.HasPrefix(o.name, "__cellhive_") || strings.HasPrefix(o.table, "__cellhive_") {
+		if strings.HasPrefix(strings.ToLower(o.name), "sqlite_") || cellstore.ReservedD1Name(o.name) || cellstore.ReservedD1Name(o.table) {
 			continue
 		}
 		if o.kind == "table" {
@@ -155,7 +155,7 @@ func (s *Store) ExportSQL(ctx context.Context, ns, db string, tables []string, s
 		if len(names) == 0 {
 			continue
 		}
-		dataRows, err := tx.QueryContext(ctx, "SELECT "+strings.Join(names, ",")+" FROM "+quoted)
+		dataRows, err := tx.QueryContext(cellstore.TenantSQL(ctx), "SELECT "+strings.Join(names, ",")+" FROM "+quoted)
 		if err != nil {
 			return nil, err
 		}

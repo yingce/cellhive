@@ -586,7 +586,8 @@ func TestRuntimeRejectsUserEnvOverBudget(t *testing.T) {
 func TestRenderSubstitutesConfig(t *testing.T) {
 	dir := t.TempDir()
 	path, err := Render(dir, Config{
-		CellURL: "http://cell:7001", CellToken: testJWTKey("internal"), BindingSigningKey: testJWTKey("scope"),
+		LogCaptureURLs: []string{"http://tail-host.invalid"},
+		CellURL:        "http://cell:7001", CellToken: testJWTKey("internal"), BindingSigningKey: testJWTKey("scope"),
 		InternalPort: 18088, PublicPort: 18081,
 		PlatformJS: "../../workerd/user-runtime", FacadesJS: "../../workerd/platform/facades.js",
 	})
@@ -597,12 +598,13 @@ func TestRenderSubstitutesConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	for _, leaked := range []string{"http://cell:7001", testJWTKey("internal"), testJWTKey("scope")} {
+	for _, leaked := range []string{"http://tail-host.invalid", "http://cell:7001", testJWTKey("internal"), testJWTKey("scope")} {
 		if strings.Contains(string(data), leaked) {
 			t.Fatalf("capnp leaks %q:\n%s", leaked, data)
 		}
 	}
 	for _, want := range []string{
+		`(name = "LOG_CAPTURE_URLS", fromEnvironment = "CELLHIVE_HOST_LOG_CAPTURE_URLS")`,
 		`(name = "CELL_URL", fromEnvironment = "CELLHIVE_HOST_CELL_URL")`,
 		`(name = "CELL_TOKEN", fromEnvironment = "CELLHIVE_HOST_CELL_TOKEN")`,
 		":18088", ":18081", `embed "internal.js"`, `embed "budget.js"`,
@@ -2945,6 +2947,7 @@ type workflowAgentStub struct {
 	events   [][]byte
 	waits    map[string]int64
 	attempts map[string]int
+	retryAt  map[string]int64
 	state    string // reported by /v1/internal/workflow/state (default running)
 }
 
@@ -2974,13 +2977,14 @@ func (a *workflowAgentStub) handler(bundle string) http.HandlerFunc {
 			name := r.URL.Query().Get("name")
 			switch r.Method {
 			case http.MethodGet:
-				_ = json.NewEncoder(w).Encode(map[string]any{"found": a.attempts[name] > 0, "attempts": a.attempts[name]})
+				_ = json.NewEncoder(w).Encode(map[string]any{"found": a.attempts[name] > 0, "attempts": a.attempts[name], "retry_at_ms": a.retryAt[name]})
 			case http.MethodPut:
 				n, _ := strconv.Atoi(r.URL.Query().Get("attempts"))
 				a.attempts[name] = n
 				_, _ = w.Write([]byte(`{"ok":true}`))
 			case http.MethodDelete:
 				delete(a.attempts, name)
+				delete(a.retryAt, name)
 				_, _ = w.Write([]byte(`{"ok":true}`))
 			}
 		case "/v1/internal/workflow/state":
@@ -3020,7 +3024,16 @@ func (a *workflowAgentStub) handler(bundle string) http.HandlerFunc {
 			}
 		case "/v1/internal/workflow/sleep":
 			a.mu.Lock()
-			a.slept[r.URL.Query().Get("name")] = 1
+			q := r.URL.Query()
+			name := q.Get("name")
+			if q.Has("attempts") {
+				if a.retryAt == nil {
+					a.retryAt = map[string]int64{}
+				}
+				a.attempts[name], _ = strconv.Atoi(q.Get("attempts"))
+				a.retryAt[name], _ = strconv.ParseInt(q.Get("wake_at_ms"), 10, 64)
+			}
+			a.slept[name] = 1
 			a.mu.Unlock()
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		case "/v1/internal/workflow/finish":
@@ -5166,7 +5179,8 @@ export default { async fetch() { return new Response("t"); } };
 // round trip is visible.
 func runFastPathLatency(t *testing.T, serviceNative, doDirect string) (doFirstMs, doSteadyMs, svcMs float64) {
 	t.Helper()
-	const hopDelay = 3 * time.Millisecond
+	const hopDelay = 20 * time.Millisecond
+	var routerHops, serviceHops atomic.Int32
 	proj := map[string]any{"apps": []any{map[string]any{
 		"namespace": "acme",
 		"routes":    []any{map[string]any{"host": "app.test", "worker": "web"}},
@@ -5194,6 +5208,7 @@ func runFastPathLatency(t *testing.T, serviceNative, doDirect string) (doFirstMs
 			}
 		case "/v1/do/invoke":
 			if verifyTestDOTicket(r.Header.Get("Authorization")) != nil {
+				routerHops.Add(1)
 				time.Sleep(hopDelay) // router hop cost
 				w.Header().Set("x-cellhive-do-owner", strings.TrimPrefix(stub.URL, "http://"))
 				w.Header().Set("x-cellhive-do-owner-ticket", testDOTicket())
@@ -5201,6 +5216,7 @@ func runFastPathLatency(t *testing.T, serviceNative, doDirect string) (doFirstMs
 			}
 			_, _ = w.Write([]byte("h"))
 		case "/v1/service/run":
+			serviceHops.Add(1)
 			time.Sleep(hopDelay) // cell-agent + user-runtime JSON hop cost
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": "hi-x"})
 		default:
@@ -5258,6 +5274,17 @@ func runFastPathLatency(t *testing.T, serviceNative, doDirect string) (doFirstMs
 	}
 	if len(out.Do) < 2 || len(out.Svc) == 0 {
 		t.Fatalf("bad latency payload %q", body)
+	}
+	wantRouterHops := 1
+	if doDirect == "0" {
+		wantRouterHops = len(out.Do)
+	}
+	wantServiceHops := 0
+	if serviceNative == "0" {
+		wantServiceHops = len(out.Svc)
+	}
+	if int(routerHops.Load()) != wantRouterHops || int(serviceHops.Load()) != wantServiceHops {
+		t.Fatalf("router hops=%d want %d, service hops=%d want %d", routerHops.Load(), wantRouterHops, serviceHops.Load(), wantServiceHops)
 	}
 	p50 := func(xs []float64) float64 {
 		c := append([]float64(nil), xs...)

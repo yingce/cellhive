@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -47,6 +48,34 @@ func (s *Server) handleDORecoverScope(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "owner_moved", "DO ownership changed before recovery")
 		return
 	}
+	// Capture commits can be acknowledged on the cell-agent's local spool.
+	// A newly admitted facet reads its baseline from the bucket, including
+	// when the DO runtime changes but the capture owner remains live.
+	if err := s.Uploader.FlushLocalOnly(r.Context(), sc); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "recovery_failed", err.Error())
+		return
+	}
+	captureOwner, _, ownerErr := s.Owner.Resolve(r.Context(), sc)
+	if ownerErr != nil && !errors.Is(ownerErr, owner.ErrUnowned) {
+		writeErr(w, http.StatusServiceUnavailable, "capture_owner", ownerErr.Error())
+		return
+	}
+	if ownerErr == nil && captureOwner.Node != s.Cfg.NodeID {
+		live, err := s.Owner.LiveRoute(r.Context(), sc, captureOwner, time.Now())
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "capture_owner", err.Error())
+			return
+		}
+		if live {
+			body, err := json.Marshal(req)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "recovery_failed", err.Error())
+				return
+			}
+			s.forwardNonOwner(w, r, sc, body, false)
+			return
+		}
+	}
 	if pointer, _, perr := s.getDORecoveryPointer(r.Context(), sc); perr == nil {
 		if pointer.DOOwnerScope != req.OwnerScope || pointer.DOOwnerEpoch > req.OwnerEpoch {
 			writeErr(w, http.StatusConflict, "recovery_owner_mismatch", "DO recovery pointer belongs to another owner generation")
@@ -63,13 +92,8 @@ func (s *Server) handleDORecoverScope(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "recovery_pointer", perr.Error())
 		return
 	}
-	captureOwner, _, err := s.Owner.Resolve(r.Context(), sc)
-	if errors.Is(err, owner.ErrUnowned) {
+	if errors.Is(ownerErr, owner.ErrUnowned) {
 		writeJSON(w, http.StatusOK, map[string]any{"recovered": 0})
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, "capture_owner", err.Error())
 		return
 	}
 	rec, _, err := s.NodeLog.Get(r.Context(), captureOwner.Node, captureOwner.Session)

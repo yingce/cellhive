@@ -206,7 +206,7 @@ func TestIdempotencyMigratesLiveMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := c.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `CREATE TABLE messages(id TEXT PRIMARY KEY,body BLOB NOT NULL,content_type TEXT NOT NULL,visible_at_ms INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,lease_until_ms INTEGER NOT NULL DEFAULT 0,idempotency_key TEXT,idempotency_fingerprint TEXT,metadata TEXT,created_ms INTEGER NOT NULL); CREATE UNIQUE INDEX messages_idem ON messages(idempotency_key); INSERT INTO messages(id,body,content_type,visible_at_ms,idempotency_key,created_ms) VALUES('legacy',?,'text',?,'key',?)`, []byte("body"), now, now)
+		_, err := tx.ExecContext(ctx, `CREATE TABLE _cf_messages(id TEXT PRIMARY KEY,body BLOB NOT NULL,content_type TEXT NOT NULL,visible_at_ms INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,lease_until_ms INTEGER NOT NULL DEFAULT 0,idempotency_key TEXT,idempotency_fingerprint TEXT,metadata TEXT,created_ms INTEGER NOT NULL); CREATE UNIQUE INDEX _cf_messages_idem ON _cf_messages(idempotency_key); INSERT INTO _cf_messages(id,body,content_type,visible_at_ms,idempotency_key,created_ms) VALUES('legacy',?,'text',?,'key',?)`, []byte("body"), now, now)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -414,7 +414,7 @@ func TestClaimQueryUsesOrderIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows, err := c.DB.QueryContext(ctx, `EXPLAIN QUERY PLAN
-		SELECT id FROM messages
+		SELECT id FROM _cf_messages
 		WHERE visible_at_ms <= ? AND lease_until_ms <= ?
 		ORDER BY visible_at_ms, id LIMIT ?`, 1, 1, 10)
 	if err != nil {
@@ -434,8 +434,8 @@ func TestClaimQueryUsesOrderIndex(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(plan.String(), "messages_claim") {
-		t.Fatalf("claim query does not use messages_claim:\n%s", plan.String())
+	if !strings.Contains(plan.String(), "_cf_messages_claim") {
+		t.Fatalf("claim query does not use _cf_messages_claim:\n%s", plan.String())
 	}
 	if strings.Contains(plan.String(), "TEMP B-TREE") {
 		t.Fatalf("claim query still sorts:\n%s", plan.String())

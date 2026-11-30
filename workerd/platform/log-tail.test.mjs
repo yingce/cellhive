@@ -78,3 +78,19 @@ test('scheduled dispatch records carry started/finished and the invocation reque
   assert.equal(records[0].finished_ms >= 201, true);
   assert.equal(records[0].eventTimestamp, 245);
 });
+
+test('managed fetch distinguishes a caught throw from a returned HTTP 500', () => {
+  const c = harness();
+  const event = {entrypoint: 'CellHiveManagedFetch', outcome: 'ok', event: {response: {status: 500}}};
+  const marker = {message: ['__cellhive_fetch_throw_v1__', 'private-key', 'TypeError', 'failed', 'tenant.js:1:2'], timestamp: 42};
+  const caught = c.restoreFetchException({...event, logs: [marker]}, 'private-key');
+  assert.equal(caught.logs.length, 0);
+  assert.equal(caught.outcome, 'exception');
+  assert.equal(caught.exceptions.length, 1);
+  assert.equal(caught.exceptions[0].message, 'failed');
+  assert.equal(caught.exceptions[0].stack, 'tenant.js:1:2');
+  assert.equal(caught.exceptions[0].timestamp, 42);
+  assert.equal(c.restoreFetchException(event, 'private-key'), event);
+  const spoofed = {...event, logs: [marker]};
+  assert.equal(c.restoreFetchException(spoofed, 'wrong-key'), spoofed);
+});

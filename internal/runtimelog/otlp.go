@@ -68,6 +68,12 @@ func encodeRecords(records [][]byte, service string) (*collectlogs.ExportLogsSer
 			SpanID     string         `json:"span_id"`
 			Attributes map[string]any `json:"attributes"`
 			Span       struct {
+				Links []struct {
+					TraceID    string         `json:"trace_id"`
+					SpanID     string         `json:"span_id"`
+					Flags      uint32         `json:"flags"`
+					Attributes map[string]any `json:"attributes"`
+				} `json:"links"`
 				TraceID    string         `json:"trace_id"`
 				SpanID     string         `json:"span_id"`
 				ParentID   string         `json:"parent_span_id"`
@@ -114,7 +120,15 @@ func encodeRecords(records [][]byte, service string) (*collectlogs.ExportLogsSer
 			case "consumer":
 				kind = trace.Span_SPAN_KIND_CONSUMER
 			}
-			st.Spans = append(st.Spans, &trace.Span{TraceId: tid, SpanId: sid, ParentSpanId: id(p.ParentID, 8), Name: p.Name, Kind: kind, StartTimeUnixNano: p.Start, EndTimeUnixNano: p.End, Attributes: attributes(p.Attributes), Status: &trace.Status{Code: trace.Status_StatusCode(p.Code), Message: p.Message}, Flags: 1})
+			var links []*trace.Span_Link
+			for _, l := range p.Links {
+				tid, sid := id(l.TraceID, 16), id(l.SpanID, 8)
+				if tid == nil || sid == nil {
+					continue
+				}
+				links = append(links, &trace.Span_Link{TraceId: tid, SpanId: sid, Flags: l.Flags, Attributes: attributes(l.Attributes)})
+			}
+			st.Spans = append(st.Spans, &trace.Span{Links: links, TraceId: tid, SpanId: sid, ParentSpanId: id(p.ParentID, 8), Name: p.Name, Kind: kind, StartTimeUnixNano: p.Start, EndTimeUnixNano: p.End, Attributes: attributes(p.Attributes), Status: &trace.Status{Code: trace.Status_StatusCode(p.Code), Message: p.Message}, Flags: 1})
 		case "runtime": // Local process diagnostics are not tenant logs.
 		default:
 			invalid++

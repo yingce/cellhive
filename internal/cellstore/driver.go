@@ -8,6 +8,7 @@ import (
 	sqlite3 "github.com/mattn/go-sqlite3"
 
 	"cellhive/internal/cell"
+	"cellhive/internal/cellstore/commitproof"
 	"cellhive/internal/pagedvfs"
 )
 
@@ -29,6 +30,10 @@ var registerOnce sync.Once
 // cannot express via the DSN (wal_autocheckpoint) are applied in ConnectHook.
 func RegisterDriver() {
 	registerOnce.Do(func() {
+		// SQLite auto-extensions apply only to connections opened after registration.
+		if err := commitproof.Register(); err != nil {
+			panic(err)
+		}
 		sql.Register(DriverName, &sqlite3.SQLiteDriver{
 			ConnectHook: func(c *sqlite3.SQLiteConn) error {
 				// cellstore does its own checkpoints (capture reads the WAL);
@@ -49,7 +54,7 @@ func RegisterDriver() {
 				return nil
 			},
 		})
-		sql.Register(D1DriverName, &sqlite3.SQLiteDriver{ConnectHook: d1ConnectHook})
+		sql.Register(D1DriverName, &d1Driver{SQLiteDriver: sqlite3.SQLiteDriver{ConnectHook: d1ConnectHook}})
 	})
 }
 
@@ -69,21 +74,23 @@ func d1ConnectHook(c *sqlite3.SQLiteConn) error {
 	} {
 		c.SetLimit(id, value)
 	}
-	c.RegisterAuthorizer(func(op int, arg1, arg2, _ string) int {
-		switch op {
-		case sqlite3.SQLITE_CREATE_TEMP_INDEX, sqlite3.SQLITE_CREATE_TEMP_TABLE,
-			sqlite3.SQLITE_CREATE_TEMP_TRIGGER, sqlite3.SQLITE_CREATE_TEMP_VIEW,
-			sqlite3.SQLITE_DROP_TEMP_INDEX, sqlite3.SQLITE_DROP_TEMP_TABLE,
-			sqlite3.SQLITE_DROP_TEMP_TRIGGER, sqlite3.SQLITE_DROP_TEMP_VIEW:
-			return sqlite3.SQLITE_DENY
-		case sqlite3.SQLITE_FUNCTION:
-			if arg1 == "load_extension" || arg2 == "load_extension" {
-				return sqlite3.SQLITE_DENY
-			}
-		}
-		return sqlite3.SQLITE_OK
-	})
+	c.RegisterAuthorizer(d1Authorizer)
 	return nil
+}
+
+func d1Authorizer(op int, arg1, arg2, _ string) int {
+	switch op {
+	case sqlite3.SQLITE_CREATE_TEMP_INDEX, sqlite3.SQLITE_CREATE_TEMP_TABLE,
+		sqlite3.SQLITE_CREATE_TEMP_TRIGGER, sqlite3.SQLITE_CREATE_TEMP_VIEW,
+		sqlite3.SQLITE_DROP_TEMP_INDEX, sqlite3.SQLITE_DROP_TEMP_TABLE,
+		sqlite3.SQLITE_DROP_TEMP_TRIGGER, sqlite3.SQLITE_DROP_TEMP_VIEW:
+		return sqlite3.SQLITE_DENY
+	case sqlite3.SQLITE_FUNCTION:
+		if arg1 == "load_extension" || arg2 == "load_extension" {
+			return sqlite3.SQLITE_DENY
+		}
+	}
+	return sqlite3.SQLITE_OK
 }
 
 func driverForScope(sc cell.Scope) string {

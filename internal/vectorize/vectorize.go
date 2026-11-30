@@ -6,7 +6,7 @@
 // packed "flat" scan when no ANN model is installed. This replaced the previous
 // hand-written Go exact-KNN scan (ADR-158) and the modernc.org/sqlite driver.
 //
-// Source of truth: the `vectors` table keeps id/namespace/metadata plus a copy
+// Source of truth: the `_cf_vectors` table keeps id/namespace/metadata plus a copy
 // of the float32 embedding. The vec1 shadow index is derived data and can be
 // rebuilt from it at any time.
 package vectorize
@@ -161,7 +161,7 @@ func Scope(ns, index string) cell.Scope {
 }
 
 const schema = `
-CREATE TABLE IF NOT EXISTS vectors (
+CREATE TABLE IF NOT EXISTS _cf_vectors (
   id         TEXT PRIMARY KEY,
   rid        INTEGER NOT NULL UNIQUE,
   ns         TEXT NOT NULL DEFAULT '',
@@ -170,12 +170,12 @@ CREATE TABLE IF NOT EXISTS vectors (
   created_ms INTEGER NOT NULL,
   updated_ms INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS vectors_ns ON vectors(ns);
-CREATE TABLE IF NOT EXISTS meta (
+CREATE INDEX IF NOT EXISTS _cf_vectors_ns ON _cf_vectors(ns);
+CREATE TABLE IF NOT EXISTS _cf_meta (
   k TEXT PRIMARY KEY,
   v TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS metadata_indexes (
+CREATE TABLE IF NOT EXISTS _cf_metadata_indexes (
   property   TEXT PRIMARY KEY,
   type       TEXT NOT NULL,
   created_ms INTEGER NOT NULL
@@ -183,7 +183,7 @@ CREATE TABLE IF NOT EXISTS metadata_indexes (
 `
 
 // VecTable is the vec1 virtual table name inside an index cell.
-const VecTable = "vec"
+const VecTable = "_cf_vec"
 
 // cell opens the index cell and makes sure its schema, vec1 index and stored
 // ANN model are in place. It needs no config: the stored config is authoritative
@@ -234,31 +234,28 @@ func (s *Store) cellCfg(ctx context.Context, ns, index string, cfg Config) (*cel
 	return c, nil
 }
 
-// ensureIndex creates/migrates the index schema, makes sure the vec1 index is
+// ensureIndex initializes the current index schema, makes sure the vec1 index is
 // configured, validates the config (when supplied) and re-applies a stored ANN
 // model whose rebuild did not land.
 func ensureIndex(ctx context.Context, tx *sql.Tx, cfg *Config) error {
-	if _, err := tx.ExecContext(ctx, schema); err != nil {
+	var legacy int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE lower(name) IN ('vectors','meta','metadata_indexes','vec')`).Scan(&legacy); err != nil {
 		return err
 	}
-	migrated, err := migrateLegacy(ctx, tx)
-	if err != nil {
+	if legacy != 0 {
+		return errors.New("vectorize: legacy schema requires offline maintenance migration")
+	}
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`CREATE VIRTUAL TABLE IF NOT EXISTS `+VecTable+` USING vec1(embedding, ns)`); err != nil {
 		return err
 	}
-	for _, m := range migrated {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO `+VecTable+`(rowid, embedding, ns) VALUES(?,?,?)`, m.rid, m.raw, m.ns); err != nil {
-			return err
-		}
-	}
 
 	stored := map[string]string{}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT k, v FROM meta WHERE k IN ('dimensions','metric','index_configured','ann_model','ann_rev','index_rev')`)
+		`SELECT k, v FROM _cf_meta WHERE k IN ('dimensions','metric','index_configured','ann_model','ann_rev','index_rev')`)
 	if err != nil {
 		return err
 	}
@@ -335,94 +332,6 @@ func vec1Distance(metric string) string {
 	return "l2"
 }
 
-type legacyRow struct {
-	rid int64
-	ns  string
-	raw []byte
-}
-
-// migrateLegacy converts the ADR-158 `vectors` layout (vec BLOB + norm) into the
-// ADR-159 layout, returning the rows the caller must insert into the vec1 vtab.
-func migrateLegacy(ctx context.Context, tx *sql.Tx) ([]legacyRow, error) {
-	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(vectors)`)
-	if err != nil {
-		return nil, err
-	}
-	cols := map[string]bool{}
-	for rows.Next() {
-		var cid int
-		var name, typ string
-		var notnull, pk int
-		var dflt any
-		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		cols[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-	if !cols["vec"] || cols["raw"] {
-		return nil, nil // nothing to migrate
-	}
-	if _, err := tx.ExecContext(ctx, `ALTER TABLE vectors RENAME TO vectors_old158`); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, schema); err != nil {
-		return nil, err
-	}
-	old, err := tx.QueryContext(ctx, `SELECT id, ns, vec, metadata, created_ms, updated_ms FROM vectors_old158`)
-	if err != nil {
-		return nil, err
-	}
-	type in struct {
-		id, ns   string
-		raw      []byte
-		metadata sql.NullString
-		created  int64
-		updated  int64
-	}
-	var loaded []in
-	var nextRid int64 = 1
-	for old.Next() {
-		var r in
-		if err := old.Scan(&r.id, &r.ns, &r.raw, &r.metadata, &r.created, &r.updated); err != nil {
-			old.Close()
-			return nil, err
-		}
-		loaded = append(loaded, r)
-	}
-	if err := old.Err(); err != nil {
-		old.Close()
-		return nil, err
-	}
-	old.Close()
-	var out []legacyRow
-	for _, r := range loaded {
-		var meta any
-		if r.metadata.Valid && r.metadata.String != "" {
-			meta = r.metadata.String
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO vectors(id, rid, ns, metadata, raw, created_ms, updated_ms)
-			VALUES(?,?,?,?,?,?,?)`, r.id, nextRid, r.ns, meta, r.raw, r.created, r.updated); err != nil {
-			return nil, err
-		}
-		out = append(out, legacyRow{rid: nextRid, ns: r.ns, raw: r.raw})
-		nextRid++
-	}
-	if err := metaSet(ctx, tx, "next_rid", fmt.Sprintf("%d", nextRid)); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, `DROP TABLE vectors_old158`); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 // Vector is one embedding plus optional metadata and namespace.
 type Vector struct {
 	ID        string          `json:"id"`
@@ -495,14 +404,14 @@ func (s *Store) Upsert(ctx context.Context, ns, index string, cfg Config, vector
 		}
 		for _, p := range prepared {
 			var rid int64
-			err := tx.QueryRowContext(ctx, `SELECT rid FROM vectors WHERE id=?`, p.id).Scan(&rid)
+			err := tx.QueryRowContext(ctx, `SELECT rid FROM _cf_vectors WHERE id=?`, p.id).Scan(&rid)
 			switch {
 			case err == nil:
 				if insertOnly {
 					continue
 				}
 				if _, err := tx.ExecContext(ctx, `
-					UPDATE vectors SET ns=?, metadata=?, raw=?, updated_ms=? WHERE id=?`,
+					UPDATE _cf_vectors SET ns=?, metadata=?, raw=?, updated_ms=? WHERE id=?`,
 					p.namespace, p.metadata, p.raw, now, p.id); err != nil {
 					return err
 				}
@@ -519,7 +428,7 @@ func (s *Store) Upsert(ctx context.Context, ns, index string, cfg Config, vector
 				rid = nextRid
 				nextRid++
 				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO vectors(id, rid, ns, metadata, raw, created_ms, updated_ms)
+					INSERT INTO _cf_vectors(id, rid, ns, metadata, raw, created_ms, updated_ms)
 					VALUES(?,?,?,?,?,?,?)`, p.id, rid, p.namespace, p.metadata, p.raw, now, now); err != nil {
 					return err
 				}
@@ -562,7 +471,7 @@ func (s *Store) GetByIds(ctx context.Context, ns, index string, ids []string) ([
 		var raw []byte
 		var meta sql.NullString
 		err := c.DB.QueryRowContext(ctx,
-			`SELECT id, ns, metadata, raw FROM vectors WHERE id=?`, id).
+			`SELECT id, ns, metadata, raw FROM _cf_vectors WHERE id=?`, id).
 			Scan(&v.ID, &nsv, &meta, &raw)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
@@ -597,7 +506,7 @@ func (s *Store) DeleteByIds(ctx context.Context, ns, index string, ids []string)
 	if _, err := c.Tx(ctx, func(tx *sql.Tx) error {
 		for _, id := range ids {
 			var rid int64
-			err := tx.QueryRowContext(ctx, `SELECT rid FROM vectors WHERE id=?`, id).Scan(&rid)
+			err := tx.QueryRowContext(ctx, `SELECT rid FROM _cf_vectors WHERE id=?`, id).Scan(&rid)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
@@ -607,7 +516,7 @@ func (s *Store) DeleteByIds(ctx context.Context, ns, index string, ids []string)
 			if _, err := tx.ExecContext(ctx, `DELETE FROM `+VecTable+` WHERE rowid=?`, rid); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM vectors WHERE id=?`, id); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM _cf_vectors WHERE id=?`, id); err != nil {
 				return err
 			}
 			mut.Count++
@@ -671,13 +580,13 @@ func newMutationID() string {
 
 func metaSet(ctx context.Context, tx *sql.Tx, k, v string) error {
 	_, err := tx.ExecContext(ctx,
-		`INSERT INTO meta(k, v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v)
+		`INSERT INTO _cf_meta(k, v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v)
 	return err
 }
 
 func metaNextRid(ctx context.Context, tx *sql.Tx) (int64, error) {
 	var s string
-	err := tx.QueryRowContext(ctx, `SELECT v FROM meta WHERE k='next_rid'`).Scan(&s)
+	err := tx.QueryRowContext(ctx, `SELECT v FROM _cf_meta WHERE k='next_rid'`).Scan(&s)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 1, nil
 	}
@@ -753,7 +662,7 @@ func (s *Store) BuildANN(ctx context.Context, ns, index string, cfg Config, opts
 		return ANNInfo{}, err
 	}
 	var count int
-	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM vectors`).Scan(&count); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM _cf_vectors`).Scan(&count); err != nil {
 		return ANNInfo{}, err
 	}
 	if count == 0 {
@@ -771,7 +680,7 @@ func (s *Store) BuildANN(ctx context.Context, ns, index string, cfg Config, opts
 		cfg.vec1Distance(), opts.Buckets, opts.Quantizer, opts.CodeSize, nthread)
 	var model []byte
 	if err := c.DB.QueryRowContext(ctx,
-		`SELECT vec1_train(raw, ?) FROM vectors`, train).Scan(&model); err != nil {
+		`SELECT vec1_train(raw, ?) FROM _cf_vectors`, train).Scan(&model); err != nil {
 		return ANNInfo{}, fmt.Errorf("vectorize: vec1_train: %w", err)
 	}
 	rev := fmt.Sprintf("%d", s.now().UnixNano())
@@ -818,7 +727,7 @@ func (s *Store) DropANN(ctx context.Context, ns, index string, cfg Config) error
 			return err
 		}
 		for _, k := range []string{"ann_model", "ann_buckets", "ann_quantizer", "ann_codesize", "ann_nprobe", "ann_rev"} {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE k=?`, k); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM _cf_meta WHERE k=?`, k); err != nil {
 				return err
 			}
 		}
@@ -833,7 +742,7 @@ func (s *Store) DropANN(ctx context.Context, ns, index string, cfg Config) error
 func (s *Store) annInfo(ctx context.Context, c *cellstore.Cell) (*ANNInfo, error) {
 	info := ANNInfo{}
 	rows, err := c.DB.QueryContext(ctx,
-		`SELECT k, v FROM meta WHERE k IN ('ann_buckets','ann_quantizer','ann_codesize','ann_nprobe','ann_model')`)
+		`SELECT k, v FROM _cf_meta WHERE k IN ('ann_buckets','ann_quantizer','ann_codesize','ann_nprobe','ann_model')`)
 	if err != nil {
 		return nil, err
 	}
@@ -910,7 +819,7 @@ func (s *Store) Query(ctx context.Context, ns, index string, cfg Config, q Query
 	// An empty index has no fixed vector size yet, so vec1 rejects any query
 	// ("expected 0"): short-circuit to an empty result (Cheap: PK point read).
 	var one int
-	if err := c.DB.QueryRowContext(ctx, `SELECT 1 FROM vectors LIMIT 1`).Scan(&one); errors.Is(err, sql.ErrNoRows) {
+	if err := c.DB.QueryRowContext(ctx, `SELECT 1 FROM _cf_vectors LIMIT 1`).Scan(&one); errors.Is(err, sql.ErrNoRows) {
 		return QueryResult{Matches: []Match{}}, nil
 	} else if err != nil {
 		return QueryResult{}, err
@@ -993,7 +902,7 @@ func (s *Store) QueryByID(ctx context.Context, ns, index string, cfg Config, id 
 		return QueryResult{}, err
 	}
 	var raw []byte
-	err = c.DB.QueryRowContext(ctx, `SELECT raw FROM vectors WHERE id=?`, id).Scan(&raw)
+	err = c.DB.QueryRowContext(ctx, `SELECT raw FROM _cf_vectors WHERE id=?`, id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return QueryResult{Matches: []Match{}}, nil
 	}
@@ -1040,7 +949,7 @@ func (s *Store) loadRows(ctx context.Context, c *cellstore.Cell, rids []int64) (
 			args = append(args, rid)
 		}
 		rows, err := c.DB.QueryContext(ctx,
-			`SELECT rid, id, ns, metadata, raw FROM vectors WHERE rid IN (`+placeholders+`)`, args...)
+			`SELECT rid, id, ns, metadata, raw FROM _cf_vectors WHERE rid IN (`+placeholders+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -1069,7 +978,7 @@ func (s *Store) loadRows(ctx context.Context, c *cellstore.Cell, rids []int64) (
 // nprobe reads the configured probe setting (0.05 default, matching vec1).
 func (s *Store) nprobe(ctx context.Context, c *cellstore.Cell) float64 {
 	var v string
-	if err := c.DB.QueryRowContext(ctx, `SELECT v FROM meta WHERE k='ann_nprobe'`).Scan(&v); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT v FROM _cf_meta WHERE k='ann_nprobe'`).Scan(&v); err != nil {
 		return 0.05
 	}
 	var f float64
@@ -1119,13 +1028,13 @@ func (s *Store) Describe(ctx context.Context, ns, index string, cfg Config) (Des
 
 func (s *Store) describeWith(ctx context.Context, c *cellstore.Cell, cfg Config) (Describe, error) {
 	d := Describe{Dimensions: cfg.Dimensions, Metric: cfg.Metric, Description: cfg.Description}
-	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM vectors`).Scan(&d.VectorCount); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM _cf_vectors`).Scan(&d.VectorCount); err != nil {
 		return Describe{}, err
 	}
-	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(DISTINCT ns) FROM vectors`).Scan(&d.Namespaces); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(DISTINCT ns) FROM _cf_vectors`).Scan(&d.Namespaces); err != nil {
 		return Describe{}, err
 	}
-	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM metadata_indexes`).Scan(&d.MetadataIndexes); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM _cf_metadata_indexes`).Scan(&d.MetadataIndexes); err != nil {
 		return Describe{}, err
 	}
 	ann, err := s.annInfo(ctx, c)
@@ -1134,9 +1043,9 @@ func (s *Store) describeWith(ctx context.Context, c *cellstore.Cell, cfg Config)
 	}
 	d.ANN = ann
 	var mut, at, created string
-	_ = c.DB.QueryRowContext(ctx, `SELECT v FROM meta WHERE k='last_mutation'`).Scan(&mut)
-	_ = c.DB.QueryRowContext(ctx, `SELECT v FROM meta WHERE k='last_mutation_ms'`).Scan(&at)
-	_ = c.DB.QueryRowContext(ctx, `SELECT v FROM meta WHERE k='created_ms'`).Scan(&created)
+	_ = c.DB.QueryRowContext(ctx, `SELECT v FROM _cf_meta WHERE k='last_mutation'`).Scan(&mut)
+	_ = c.DB.QueryRowContext(ctx, `SELECT v FROM _cf_meta WHERE k='last_mutation_ms'`).Scan(&at)
+	_ = c.DB.QueryRowContext(ctx, `SELECT v FROM _cf_meta WHERE k='created_ms'`).Scan(&created)
 	d.ProcessedUpToMutation = mut
 	if ms, err := parseInt64(at); err == nil && ms > 0 {
 		d.ProcessedUpToDatetime = time.UnixMilli(ms).UTC().Format(time.RFC3339)
@@ -1164,7 +1073,7 @@ func (s *Store) ListVectors(ctx context.Context, ns, index string, count int, cu
 		return ListResult{}, err
 	}
 	rows, err := c.DB.QueryContext(ctx,
-		`SELECT id FROM vectors WHERE id > ? ORDER BY id ASC LIMIT ?`, cursor, count+1)
+		`SELECT id FROM _cf_vectors WHERE id > ? ORDER BY id ASC LIMIT ?`, cursor, count+1)
 	if err != nil {
 		return ListResult{}, err
 	}
@@ -1219,10 +1128,10 @@ func (s *Store) Stats(ctx context.Context, ns, index string, cfg Config) (Stats,
 		return Stats{}, err
 	}
 	st := Stats{DiskStats: ds, Dimensions: cfg.Dimensions, Metric: cfg.Metric, Description: cfg.Description}
-	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM vectors`).Scan(&st.VectorCount); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM _cf_vectors`).Scan(&st.VectorCount); err != nil {
 		return Stats{}, err
 	}
-	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(DISTINCT ns) FROM vectors`).Scan(&st.Namespaces); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT COUNT(DISTINCT ns) FROM _cf_vectors`).Scan(&st.Namespaces); err != nil {
 		return Stats{}, err
 	}
 	mi, err := s.listMetadataIndexes(ctx, c)
@@ -1259,11 +1168,11 @@ func (s *Store) CreateMetadataIndex(ctx context.Context, ns, index, property, ty
 	now := s.now().UnixMilli()
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
 		var n int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM metadata_indexes`).Scan(&n); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM _cf_metadata_indexes`).Scan(&n); err != nil {
 			return err
 		}
 		var exists int
-		eerr := tx.QueryRowContext(ctx, `SELECT 1 FROM metadata_indexes WHERE property=?`, property).Scan(&exists)
+		eerr := tx.QueryRowContext(ctx, `SELECT 1 FROM _cf_metadata_indexes WHERE property=?`, property).Scan(&exists)
 		if eerr != nil && !errors.Is(eerr, sql.ErrNoRows) {
 			return eerr
 		}
@@ -1274,7 +1183,7 @@ func (s *Store) CreateMetadataIndex(ctx context.Context, ns, index, property, ty
 			return ErrTooManyMeta
 		}
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO metadata_indexes(property, type, created_ms) VALUES(?,?,?)`, property, typ, now)
+			`INSERT INTO _cf_metadata_indexes(property, type, created_ms) VALUES(?,?,?)`, property, typ, now)
 		return err
 	})
 	return err
@@ -1287,7 +1196,7 @@ func (s *Store) DeleteMetadataIndex(ctx context.Context, ns, index, property str
 		return err
 	}
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM metadata_indexes WHERE property=?`, property)
+		_, err := tx.ExecContext(ctx, `DELETE FROM _cf_metadata_indexes WHERE property=?`, property)
 		return err
 	})
 	return err
@@ -1304,7 +1213,7 @@ func (s *Store) ListMetadataIndexes(ctx context.Context, ns, index string) ([]Me
 
 func (s *Store) listMetadataIndexes(ctx context.Context, c *cellstore.Cell) ([]MetadataIndex, error) {
 	rows, err := c.DB.QueryContext(ctx,
-		`SELECT property, type, created_ms FROM metadata_indexes ORDER BY property`)
+		`SELECT property, type, created_ms FROM _cf_metadata_indexes ORDER BY property`)
 	if err != nil {
 		return nil, err
 	}

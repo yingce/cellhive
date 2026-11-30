@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 )
@@ -96,5 +97,40 @@ func TestNativeReadBudgetCancellation(t *testing.T) {
 	cancel()
 	if _, err := acquireNativeRead(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+type rangedRestoreBucket struct {
+	rangeOnlyProofBucket
+}
+
+func (*rangedRestoreBucket) OpenReader(context.Context, string) (io.ReadCloser, int64, string, error) {
+	return nil, 0, "", bucket.ErrNotSupported
+}
+
+func (*rangedRestoreBucket) Get(context.Context, string) ([]byte, string, error) {
+	return nil, "", errors.New("unexpected whole-object read during restore")
+}
+
+func TestRestoreFileUsesVersionedRangesWhenStreamingUnavailable(t *testing.T) {
+	fs, err := bucket.NewFSBucket(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := New(fs)
+	sc := cell.Scope{Namespace: "test", Class: "ranged", ID: "s"}
+	if _, _, err := m.Append(t.Context(), sc, 2, nativeBlob(t, 1, 19, 'x')); err != nil {
+		t.Fatal(err)
+	}
+	b := &rangedRestoreBucket{rangeOnlyProofBucket{FSBucket: fs}}
+	m = New(b)
+	dest := filepath.Join(t.TempDir(), "restore.db")
+	cut, err := m.RestoreFile(t.Context(), sc, 2, dest, nil)
+	if err != nil || cut != 19 || b.requests.Load() == 0 || b.largest.Load() > 64<<10 {
+		t.Fatalf("cut=%d requests=%d max=%d err=%v", cut, b.requests.Load(), b.largest.Load(), err)
+	}
+	b.changed = true
+	if _, err := m.RestoreFile(t.Context(), sc, 2, dest, nil); err == nil {
+		t.Fatal("changed object version accepted")
 	}
 }

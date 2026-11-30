@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -2308,14 +2309,15 @@ func (s *Server) writePeerTail(w http.ResponseWriter, r *http.Request, open bool
 		return
 	}
 	type wireFragment struct {
-		Sequence uint64   `json:"sequence"`
-		Scope    string   `json:"scope"`
-		Epoch    uint64   `json:"epoch"`
-		Segments []string `json:"segments"`
+		BucketCovered bool     `json:"bucket_covered,omitempty"`
+		Sequence      uint64   `json:"sequence"`
+		Scope         string   `json:"scope"`
+		Epoch         uint64   `json:"epoch"`
+		Segments      []string `json:"segments"`
 	}
 	out := make([]wireFragment, 0, len(fragments))
 	for _, fragment := range fragments {
-		wire := wireFragment{Sequence: fragment.Sequence, Scope: fragment.Scope, Epoch: fragment.Epoch}
+		wire := wireFragment{BucketCovered: fragment.BucketCovered, Sequence: fragment.Sequence, Scope: fragment.Scope, Epoch: fragment.Epoch}
 		for _, segment := range fragment.Segments {
 			wire.Segments = append(wire.Segments, base64.StdEncoding.EncodeToString(segment))
 		}
@@ -2912,7 +2914,7 @@ func (s *Server) handleKVIncr(w http.ResponseWriter, r *http.Request) {
 		txid, err = c.Tx(r.Context(), func(tx *sql.Tx) error {
 			var exists bool
 			if qerr := tx.QueryRowContext(r.Context(),
-				`SELECT EXISTS(SELECT 1 FROM kv WHERE key=? AND (expires_ms=0 OR expires_ms>?))`,
+				`SELECT EXISTS(SELECT 1 FROM _cf_kv WHERE key=? AND (expires_ms=0 OR expires_ms>?))`,
 				key, time.Now().UnixMilli()).Scan(&exists); qerr != nil {
 				return qerr
 			}
@@ -2922,11 +2924,23 @@ func (s *Server) handleKVIncr(w http.ResponseWriter, r *http.Request) {
 			return c.IncrTxIn(r.Context(), tx, key, by, expiresMs, meta, &next)
 		})
 		if errors.Is(err, cellstore.ErrConditionFailed) {
+			if s.Capture != nil && s.Capture.NativeCuts {
+				if proofErr := s.CaptureWait(r.Context(), scope); proofErr != nil {
+					s.captureErr(w, proofErr, "incr_failed")
+					return
+				}
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"applied": false})
 			return
 		}
 		if err == nil {
-			err = s.captureWaitTxID(r.Context(), scope, txid)
+			if s.Capture != nil && s.Capture.NativeCuts {
+				var position cell.LTXPosition
+				position, err = s.captureWaitPosition(r.Context(), scope)
+				txid = position.TXID
+			} else {
+				err = s.captureWaitTxID(r.Context(), scope, txid)
+			}
 		}
 	} else {
 		txid, err = s.capturedWriteTxID(r.Context(), scope, func() (uint64, error) {
@@ -3289,11 +3303,9 @@ func (s *Server) handleCommitBinary(w http.ResponseWriter, r *http.Request) {
 		if len(followers) == 0 {
 			followers = s.liveFollowers(r.Context(), 2)
 		}
-		if len(followers) > 0 {
-			base, _ := strconv.ParseUint(r.URL.Query().Get("base"), 10, 64)
-			s.commitPipelined(w, r, sc, epoch, seg, followers, base)
-			return
-		}
+		base, _ := strconv.ParseUint(r.URL.Query().Get("base"), 10, 64)
+		s.commitPipelined(w, r, sc, epoch, seg, followers, base)
+		return
 	}
 	s.commitSegment(w, r, sc, epoch, seg, followers, true)
 }
@@ -3315,29 +3327,29 @@ func (s *Server) commitPipelined(w http.ResponseWriter, r *http.Request, sc cell
 	if base == 0 {
 		base = header.MinTXID
 	}
-	if !s.openFleetSession(r.Context(), epoch, followers) {
-		res, err := s.commitSegmentCore(r.Context(), sc, epoch, seg, followers, true, false)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "bucket_failed", err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"mode": res.Mode, "key": res.Key, "etag": res.Etag})
-		return
-	}
-	if doID, ok := r.Context().Value(doCommitIdentityKey{}).(doCommitIdentity); ok {
-		if err := s.ensureDOCommitPointer(r.Context(), sc, doID); err != nil {
-			res, berr := s.commitSegmentCore(r.Context(), sc, epoch, seg, followers, true, true)
-			if berr != nil {
-				writeErr(w, http.StatusInternalServerError, "bucket_failed", berr.Error())
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"mode": res.Mode, "key": res.Key, "etag": res.Etag})
-			return
-		}
-	}
 	ctx := r.Context()
 	key := sc.String() + "@" + strconv.FormatUint(epoch, 10)
-	future, err := s.ordered.Do(ctx, key, base, header.MinTXID, header.MaxTXID, func() (<-chan peer.CommitAck, error) {
+	var fallback commitResult
+	digest := sha256.Sum256(seg)
+	future, err := s.ordered.Do(ctx, key, base, header.MinTXID, header.MaxTXID, digest, func() (<-chan peer.CommitAck, error) {
+		// Choosing the proof is part of the ordered handoff. Otherwise a later
+		// fleet frame could race an earlier frame still publishing its spool ID.
+		fleet := len(followers) > 0 && s.openFleetSession(ctx, epoch, followers)
+		requireBucket := false
+		if doID, ok := ctx.Value(doCommitIdentityKey{}).(doCommitIdentity); fleet && ok {
+			requireBucket = s.ensureDOCommitPointer(ctx, sc, doID) != nil
+		}
+		if requireBucket && s.Cfg.Durability == "fleet" {
+			return nil, errFollowerRequired
+		}
+		if !fleet || requireBucket {
+			var err error
+			fallback, err = s.commitSegmentCore(ctx, sc, epoch, seg, followers, true, requireBucket)
+			return nil, err
+		}
+		if err := s.flushFleetPredecessors(ctx, sc); err != nil {
+			return nil, err
+		}
 		return s.PeerShipper.ShipNowAsync(ctx, followers, sc, epoch, seg)
 	})
 	if err != nil {
@@ -3345,11 +3357,32 @@ func (s *Server) commitPipelined(w http.ResponseWriter, r *http.Request, sc cell
 		writeErr(w, http.StatusServiceUnavailable, "commit_failed", err.Error())
 		return
 	}
+	confirm := func() bool {
+		if err := s.ordered.confirm(ctx, key, header.MinTXID, digest); err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "commit_failed", err.Error())
+			return false
+		}
+		return true
+	}
+	if fallback.Mode != "" {
+		if !confirm() {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"mode": fallback.Mode, "key": fallback.Key, "etag": fallback.Etag, "acked_by": fallback.AckedBy})
+		return
+	}
 	select {
-	case ack := <-future:
+	case ack, ok := <-future:
+		if !ok || (ack.Err == nil && ack.AckedBy == "") {
+			writeErr(w, http.StatusServiceUnavailable, "follower_required", errFollowerRequired.Error())
+			return
+		}
 		if ack.Err != nil {
 			s.Log.Warn("pipelined commit ack failed", "err", ack.Err, "start", header.MinTXID)
-			writeErr(w, http.StatusInternalServerError, "commit_failed", ack.Err.Error())
+			writeErr(w, http.StatusServiceUnavailable, "commit_failed", ack.Err.Error())
+			return
+		}
+		if !confirm() {
 			return
 		}
 		if s.Uploader != nil {
@@ -3358,7 +3391,7 @@ func (s *Server) commitPipelined(w http.ResponseWriter, r *http.Request, sc cell
 		s.commits.Add(1)
 		writeJSON(w, http.StatusOK, map[string]any{"mode": "fleet", "acked_by": ack.AckedBy})
 	case <-ctx.Done():
-		s.Log.Warn("pipelined commit ctx done", "start", header.MinTXID)
+		writeErr(w, http.StatusServiceUnavailable, "commit_failed", ctx.Err().Error())
 		return
 	}
 }
@@ -3436,7 +3469,7 @@ func (s *Server) commitSegmentBatchCore(ctx context.Context, sc cell.Scope, epoc
 	followers := s.liveFollowers(ctx, 2)
 	if s.Cfg.Durability != "bucket" && s.PeerMgr != nil && len(followers) > 0 {
 		if !s.openFleetSession(ctx, epoch, followers) {
-			s.Log.Warn("fleet recovery ensemble unavailable; snapshot waits for the bucket", "epoch", epoch)
+			s.Log.Warn("fleet recovery ensemble unavailable for snapshot batch", "epoch", epoch)
 		} else {
 			sem := make(chan struct{}, maxSnapshotParallel)
 			errCh := make(chan error, len(segments))
@@ -3468,6 +3501,9 @@ func (s *Server) commitSegmentBatchCore(ctx context.Context, sc cell.Scope, epoc
 			}
 			return nil
 		}
+	}
+	if s.Cfg.Durability == "fleet" {
+		return errFollowerRequired
 	}
 	// Bucket posture: group parts into bounded objects and wait for each.
 	var group [][]byte
@@ -3516,47 +3552,57 @@ func (s *Server) CaptureWrite(ctx context.Context, sc cell.Scope, fn func() erro
 // durable proof covering it (RPO=0). With no capture configured it is a plain
 // local write (dev/no-replication mode).
 func (s *Server) capturedWrite(ctx context.Context, scope cell.Scope, write func() error) error {
+	_, err := s.capturedWriteProof(ctx, scope, write)
+	return err
+}
+
+func (s *Server) capturedWriteProof(ctx context.Context, scope cell.Scope, write func() error) (cell.LTXPosition, error) {
 	// A failed durability wait may still leave a committed outbox revision.
 	// The relay proves it durable before publication; notifications grant nothing.
 	if s.scheduleOutboxActive.Load() {
 		defer s.NudgeScheduleOutbox(scope)
 	}
-	return s.capturedWriteWithoutScheduleNotification(ctx, scope, write)
+	return s.capturedWriteProofWithoutScheduleNotification(ctx, scope, write)
 }
 
 // capturedWriteWithoutScheduleNotification preserves the durability gate for
 // relay ACKs, which do not create new scheduling work. Business writes must use
 // capturedWrite so a committed revision is notified even if its proof fails.
 func (s *Server) capturedWriteWithoutScheduleNotification(ctx context.Context, scope cell.Scope, write func() error) error {
+	_, err := s.capturedWriteProofWithoutScheduleNotification(ctx, scope, write)
+	return err
+}
+
+func (s *Server) capturedWriteProofWithoutScheduleNotification(ctx context.Context, scope cell.Scope, write func() error) (cell.LTXPosition, error) {
 	if !s.ackAllowed(time.Now()) {
-		return owner.ErrNotOwner
+		return cell.LTXPosition{}, owner.ErrNotOwner
 	}
 	if s.Capture == nil {
-		return write()
+		return cell.LTXPosition{}, write()
 	}
 	if err := s.ensureControlSchema(ctx, scope); err != nil {
-		return err
+		return cell.LTXPosition{}, err
 	}
 	if _, err := s.Capture.Ensure(ctx, scope); err != nil {
-		return err
+		return cell.LTXPosition{}, err
 	}
 	if err := write(); err != nil {
-		return err
+		return cell.LTXPosition{}, err
 	}
 	c, err := s.Store.Cell(ctx, scope)
 	if err != nil {
-		return err
+		return cell.LTXPosition{}, err
 	}
-	txid, err := c.TxID(ctx)
+	ticket, err := c.CaptureTicket(ctx)
 	if err != nil {
-		return err
+		return cell.LTXPosition{}, err
 	}
 	ctx, span := telemetry.Tracer().Start(ctx, "cell.durability_proof",
 		trace.WithSpanKind(trace.SpanKindInternal),
 		trace.WithAttributes(telemetry.ScopeAttrs(scope.Namespace, scope.Class, scope.ID, scope.String())...))
-	span.SetAttributes(attribute.String("cell.txid", strconv.FormatUint(txid, 10)))
 	proofStart := time.Now()
-	werr := s.Capture.Wait(ctx, scope, txid)
+	position, werr := s.Capture.WaitTicket(ctx, scope, ticket)
+	span.SetAttributes(attribute.String("cell.txid", strconv.FormatUint(position.TXID, 10)))
 	s.recordProof(scope.Namespace, time.Since(proofStart))
 	if werr == nil && !s.ackAllowed(time.Now()) {
 		// The proof arrived, but this node lost its lease while waiting. A peer
@@ -3564,13 +3610,31 @@ func (s *Server) capturedWriteWithoutScheduleNotification(ctx context.Context, s
 		werr = owner.ErrNotOwner
 	}
 	telemetry.End(span, werr)
-	return werr
+	if werr != nil {
+		return cell.LTXPosition{}, werr
+	}
+	return position, nil
 }
 
 // capturedWriteTxID is the exact-ticket form of capturedWrite. The write
 // returns the transaction it committed, so the output gate cannot accidentally
 // wait for a later concurrent transaction in the same cell.
 func (s *Server) capturedWriteTxID(ctx context.Context, scope cell.Scope, write func() (uint64, error)) (uint64, error) {
+	if s.Capture != nil && s.Capture.NativeCuts {
+		conditionFailed := false
+		position, err := s.capturedWriteProof(ctx, scope, func() error {
+			_, err := write()
+			if errors.Is(err, cellstore.ErrConditionFailed) {
+				conditionFailed = true
+				return nil
+			}
+			return err
+		})
+		if err == nil && conditionFailed {
+			return position.TXID, cellstore.ErrConditionFailed
+		}
+		return position.TXID, err
+	}
 	if !s.ackAllowed(time.Now()) {
 		return 0, owner.ErrNotOwner
 	}
@@ -3597,6 +3661,9 @@ func (s *Server) capturedWriteTxID(ctx context.Context, scope cell.Scope, write 
 }
 
 func (s *Server) captureWaitTxID(ctx context.Context, scope cell.Scope, txid uint64) error {
+	if s.Capture != nil && s.Capture.NativeCuts {
+		return s.CaptureWait(ctx, scope)
+	}
 	if !s.ackAllowed(time.Now()) {
 		if s.Lease != nil {
 			s.Log.Warn("capture ack fenced", "scope", scope.String(), "txid", txid, "lease_healthy", s.Lease.Healthy(time.Now()), "legacy_peer", s.Lease.LegacyPeerVisible(time.Now()))
@@ -3683,18 +3750,30 @@ func (s *Server) ensureControlSchema(ctx context.Context, scope cell.Scope) erro
 // It is the second half of capturedWrite for callers that ran their own
 // conditional transaction.
 func (s *Server) CaptureWait(ctx context.Context, scope cell.Scope) error {
+	_, err := s.captureWaitPosition(ctx, scope)
+	return err
+}
+
+func (s *Server) captureWaitPosition(ctx context.Context, scope cell.Scope) (cell.LTXPosition, error) {
 	if s.Capture == nil {
-		return nil
+		return cell.LTXPosition{}, nil
 	}
 	c, err := s.Store.Cell(ctx, scope)
 	if err != nil {
-		return err
+		return cell.LTXPosition{}, err
 	}
-	txid, err := c.TxID(ctx)
+	ticket, err := c.CaptureTicket(ctx)
 	if err != nil {
-		return err
+		return cell.LTXPosition{}, err
 	}
-	return s.captureWaitTxID(ctx, scope, txid)
+	position, err := s.Capture.WaitTicket(ctx, scope, ticket)
+	if err != nil {
+		return cell.LTXPosition{}, err
+	}
+	if !s.ackAllowed(time.Now()) {
+		return cell.LTXPosition{}, owner.ErrNotOwner
+	}
+	return position, nil
 }
 
 // captureErr writes the standard error for a capture-gated store call.
@@ -3718,6 +3797,8 @@ func (s *Server) captureErr(w http.ResponseWriter, err error, code string) {
 	writeErr(w, http.StatusServiceUnavailable, code, err.Error())
 }
 
+var errFollowerRequired = errors.New("fleet commit requires a durable acknowledgement from another node")
+
 // commitResult reports how a segment was proven durable.
 type commitResult struct {
 	Mode    string
@@ -3728,8 +3809,9 @@ type commitResult struct {
 
 // commitSegmentCore replicates one segment with the configured durability
 // posture and returns its proof. Fleet (peer fsync) is preferred; the bucket
-// upload is asynchronous/batched. With no eligible peer the segment is fsynced
-// to the local spool and acknowledged; the object joins the same flush as a
+// upload is asynchronous/batched. With no eligible peer, fleet fails. In auto
+// mode the segment is fsynced to the local spool and acknowledged.
+// The object joins the same flush as a
 // follower-acked upload. A spool that cannot persist the segment still waits
 // for its own upload. Shared by the HTTP commit handlers and the cellstore
 // capture committer.
@@ -3790,11 +3872,11 @@ func (s *Server) commitSegmentCore(ctx context.Context, sc cell.Scope, epoch uin
 		sessionOK := s.openFleetSession(ctx, epoch, followers)
 		sessionTime = time.Since(stage)
 		if !sessionOK {
-			s.Log.Warn("fleet recovery ensemble unavailable; writes wait for the bucket", "epoch", epoch)
+			s.Log.Warn("fleet recovery ensemble unavailable", "epoch", epoch)
 		} else {
 			if doID, ok := ctx.Value(doCommitIdentityKey{}).(doCommitIdentity); ok {
 				if err := s.ensureDOCommitPointer(ctx, sc, doID); err != nil {
-					s.Log.Warn("DO follower recovery coordinate unavailable; write waits for bucket", "scope", sc.String(), "err", err)
+					s.Log.Warn("DO follower recovery coordinate unavailable", "scope", sc.String(), "err", err)
 					reason = "do_coordinate_unavailable"
 					requireBucket = true
 				} else if err := s.validateDOCommit(ctx, doID); err != nil {
@@ -3802,6 +3884,9 @@ func (s *Server) commitSegmentCore(ctx context.Context, sc cell.Scope, epoch uin
 				}
 			}
 			if !requireBucket {
+				if err := s.flushFleetPredecessors(ctx, sc); err != nil {
+					return commitResult{}, err
+				}
 				stage = time.Now()
 				var ackedBy string
 				var rerr error
@@ -3812,7 +3897,7 @@ func (s *Server) commitSegmentCore(ctx context.Context, sc cell.Scope, epoch uin
 				}
 				replicateTime = time.Since(stage)
 				reason = "replication_failed"
-				if rerr == nil {
+				if rerr == nil && ackedBy != "" {
 					reason = "peer_ack"
 					if s.Uploader != nil {
 						enqueueStart := time.Now()
@@ -3832,52 +3917,29 @@ func (s *Server) commitSegmentCore(ctx context.Context, sc cell.Scope, epoch uin
 		}
 	}
 
-	// Bucket posture. Both wait modes submit a block per (scope,epoch).
 	if tryFleet && s.Cfg.Durability == "fleet" {
-		s.Log.Warn("fleet durability requested but no eligible peer; write is spooled for a later bucket batch")
+		return commitResult{}, fmt.Errorf("%w: %s", errFollowerRequired, reason)
 	}
 	// Explicit bucket proof must wait for the object PUT; local spool fsync
 	// is not enough for x-cellhive-bucket-proof / RequireBucket callers.
-	wait := requireBucket || s.Cfg.BucketWait || s.Cfg.Durability == "fleet"
-	switch {
-	case !wait:
-		if s.Uploader != nil {
-			s.Uploader.Enqueue(context.Background(), sc, epoch, seg)
-			s.commits.Add(1)
-			s.recordCommit("bucket-async")
-			return commitResult{Mode: "bucket-async"}, nil
-		}
-	default:
-		if s.Uploader != nil {
-			bucketStart := time.Now()
-			if requireBucket {
-				err := s.Uploader.EnqueueWait(ctx, sc, epoch, seg)
-				bucketTime = time.Since(bucketStart)
-				if err != nil {
-					return commitResult{}, err
-				}
-				s.commits.Add(1)
-				s.recordCommit("bucket-batch")
-				return commitResult{Mode: "bucket-batch"}, nil
-			}
-			// One machine and a two-machine fallback both keep the segment on
-			// the local spool and share the async flush. Serial requests would
-			// otherwise each wait for their own object.
+	if s.Uploader != nil {
+		bucketStart := time.Now()
+		if !requireBucket {
 			if err := s.Uploader.EnqueueSpool(ctx, sc, epoch, seg); err == nil {
 				bucketTime = time.Since(bucketStart)
 				s.commits.Add(1)
 				s.recordCommit("bucket-spool")
 				return commitResult{Mode: "bucket-spool"}, nil
 			}
-			err := s.Uploader.EnqueueWait(ctx, sc, epoch, seg)
-			bucketTime = time.Since(bucketStart)
-			if err != nil {
-				return commitResult{}, err
-			}
-			s.commits.Add(1)
-			s.recordCommit("bucket-batch")
-			return commitResult{Mode: "bucket-batch"}, nil
 		}
+		err := s.Uploader.EnqueueWait(ctx, sc, epoch, seg)
+		bucketTime = time.Since(bucketStart)
+		if err != nil {
+			return commitResult{}, err
+		}
+		s.commits.Add(1)
+		s.recordCommit("bucket-batch")
+		return commitResult{Mode: "bucket-batch"}, nil
 	}
 
 	bucketStart := time.Now()
@@ -3889,6 +3951,17 @@ func (s *Server) commitSegmentCore(ctx context.Context, sc cell.Scope, epoch uin
 	s.commits.Add(1)
 	s.recordCommit("bucket")
 	return commitResult{Mode: "bucket", Key: key, Etag: etag}, nil
+}
+
+// A follower can only recover a continuation when its predecessor and the
+// control data needed to route to it survive the loss of the owner's disk.
+func (s *Server) flushFleetPredecessors(ctx context.Context, sc cell.Scope) error {
+	if sc != control.Scope() {
+		if err := s.Uploader.FlushLocalOnly(ctx, control.Scope()); err != nil {
+			return err
+		}
+	}
+	return s.Uploader.FlushLocalOnly(ctx, sc)
 }
 
 // openFleetSession establishes the immutable recovery coordinates before any
@@ -3949,7 +4022,7 @@ func (s *Server) sessionMatchesLocked(ctx context.Context, followers []string) b
 	refs := make(map[string]cell.PeerIdentity, len(followers))
 	for _, addr := range followers {
 		for _, l := range s.Lease.SampleCached(ctx, s.followerSampleTTL()) {
-			if l.PeerURL == addr && l.Live(time.Now()) && l.Instance != "" {
+			if l.Node != s.Cfg.NodeID && l.PeerURL == addr && l.Live(time.Now()) && l.Instance != "" {
 				refs[addr] = cell.PeerIdentity{Node: l.Node, Instance: l.Instance}
 				break
 			}
@@ -3982,7 +4055,7 @@ func (s *Server) openFleetSessionSlow(ctx context.Context, epoch uint64, followe
 	refs := make(map[string]cell.PeerIdentity, len(followers))
 	for _, addr := range followers {
 		for _, l := range s.Lease.SampleCached(ctx, s.followerSampleTTL()) {
-			if l.PeerURL == addr && l.Live(time.Now()) && l.Instance != "" {
+			if l.Node != s.Cfg.NodeID && l.PeerURL == addr && l.Live(time.Now()) && l.Instance != "" {
 				refs[addr] = cell.PeerIdentity{Node: l.Node, Instance: l.Instance}
 				break
 			}
@@ -4028,6 +4101,10 @@ func slicesEqual(a, b []string) bool {
 // commitSegment is the HTTP wrapper around commitSegmentCore.
 func (s *Server) commitSegment(w http.ResponseWriter, r *http.Request, sc cell.Scope, epoch uint64, seg []byte, followers []string, prebatched bool) {
 	res, err := s.commitSegmentCore(r.Context(), sc, epoch, seg, followers, prebatched, r.Header.Get("x-cellhive-bucket-proof") == "1")
+	if errors.Is(err, errFollowerRequired) {
+		writeErr(w, http.StatusServiceUnavailable, "follower_required", err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "bucket_failed", err.Error())
 		return

@@ -223,7 +223,7 @@ func BenchmarkRawUpsert(b *testing.B) {
 	}
 	defer c.Close()
 	value := bytes.Repeat([]byte("x"), 64)
-	const upsert = `INSERT INTO kv(key,value,meta,updated_ms) VALUES('hot',?,?,0)
+	const upsert = `INSERT INTO _cf_kv(key,value,meta,updated_ms) VALUES('hot',?,?,0)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value,meta=excluded.meta`
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
@@ -255,7 +255,7 @@ func BenchmarkRawUpsertPrepared(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer c.Close()
-	stmt, err := c.DB.PrepareContext(ctx, `INSERT INTO kv(key,value,meta,updated_ms) VALUES('hot',?,?,0)
+	stmt, err := c.DB.PrepareContext(ctx, `INSERT INTO _cf_kv(key,value,meta,updated_ms) VALUES('hot',?,?,0)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value,meta=excluded.meta`)
 	if err != nil {
 		b.Fatal(err)

@@ -50,7 +50,7 @@ func TestQueueSchemaReadIsDurableAndReopenIsReadOnly(t *testing.T) {
 	// Simulate an older schema whose source index has not yet been added.
 	if err := s.CaptureWrite(t.Context(), sc, func() error {
 		_, err := c.Tx(t.Context(), func(tx *sql.Tx) error {
-			_, err := tx.Exec("DROP INDEX messages_source")
+			_, err := tx.Exec("DROP INDEX _cf_messages_source")
 			return err
 		})
 		return err
@@ -75,7 +75,7 @@ func TestQueueSchemaReadIsDurableAndReopenIsReadOnly(t *testing.T) {
 	}
 	recovered := restoreDB(t, rep, sc, 1)
 	var indexCount int
-	if err := recovered.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='messages_source'").Scan(&indexCount); err != nil || indexCount != 1 {
+	if err := recovered.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='_cf_messages_source'").Scan(&indexCount); err != nil || indexCount != 1 {
 		t.Fatalf("schema upgrade not recoverable: count=%d err=%v", indexCount, err)
 	}
 }

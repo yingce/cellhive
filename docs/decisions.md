@@ -1,4 +1,16 @@
 # 决策记录（ADR）
+### Workflow 步骤重试截止时间
+
+可重试的步骤失败时，在同一事务内写入失败次数、错误、绝对重试时间和唤醒 timer，并释放当前运行租约。提前派发时沿用原截止时间，只有到期后才再次调用步骤。旧记录缺少截止时间时保留已有次数并沿用旧行为。
+
+### 2026-11-27 宿主 cell 移除 SQLite 事务水位
+
+冷激活先证明该 scope 已确认的上传，再流式校验并物化 LTX 链。无链的本地 KV 仅在只读检查确认它只有原生 bootstrap schema 且无条目时，允许原地作为初始空库重新打开。普通提交、请求确认与 checkpoint 的证明仍须校验 WAL；空闲轮询不得为同一提交反复读取 WAL 内容。离线 KV 转换需识别可选的完整 TTL 定时器及 outbox，并保存原有记录。
+
+生产启用 capture 时，普通宿主 cell 的新库与离线转换产物均无平台水位表。现有 TTL 索引使用受保护的名称 `_cf_native_kv_expires` 来识别格式。写后屏障使用激活范围内的票号与真实 WAL commit 边界，复制位置由原生 LTX 表示。冷恢复先回收已确认的复制证据，在所有权校验下恢复完整镜像。当前实现使用完整恢复，不支持分页原地续用。显式关闭 native capture 或关闭持久复制的配置沿用兼容路径。停写转换和新目标导入见 operations.md，本地实施、未部署。
+
+SQLite 宿主格式切换补充：离线准备阶段从排空后的源恢复链生成迁移清单；对独立的完整目标副本追加原 epoch、旧水位加一的完整快照，经目标冷恢复比对后一次切流。保留已有 LTX、非宿主数据和原环境。工具随仓库运维脚本执行。
+
 ### ADR-311 celld LTX 物理布局与完整快照发布（2026-11-08）
 
 本 ADR supersedes earlier snapshot-sidecar and legacy-layout clauses in ADR-272/307/308/309 and the historical implementation notes below; those entries remain historical records only.
@@ -690,7 +702,7 @@ R2 每个虚拟 bucket 在 `r2usage/` 保留独立的估算总数与按对象键
 
 ## ADR-233 Queue 生产者上下文按消息持久化，消费批次用 OTel links 关联（2026-10-19）
 
-一个 Queue 批次可能包含来自不同请求、不同 trace 的消息，不能把整个消费调用指定为其中一个生产者的子 span。入队时从可信绑定调用的当前请求上下文读取 `x-request-id` 和 W3C `traceparent`，随每条消息持久化；批量入队、重试、DLQ 转移保留各自原始上下文，同一幂等键返回原消息及其原上下文。每次消费尝试继续生成独立 `invocation_id=request_id` 和 traceparent；调用记录保存按消息 ID 对应的生产者 links，OTLP 调用日志带可查询的 links 属性，消费 span 用标准 OTel links 指向有效的生产者 span context。未带合法 traceparent 的消息不产生 trace link；跨消息批次不臆造单一父调用。外部 Queue API 的请求头可提供自己的上下文，租户的 CF 形状 Queue binding 不暴露平台密钥或额外参数。
+一个 Queue 批次可能包含来自不同请求、不同 trace 的消息，不能把整个消费调用指定为其中一个生产者的子 span。入队时从可信绑定调用的当前请求上下文读取 `x-request-id` 和 W3C `traceparent`，随每条消息持久化；批量入队、重试、DLQ 转移保留各自原始上下文，同一幂等键返回原消息及其原上下文。每次消费尝试继续生成独立 `invocation_id=request_id` 和 traceparent；调用记录保存按消息 ID 对应的生产者 links，OTLP 调用日志带可查询的 links 属性，user-runtime 在消费尝试结束时导出根 span `queue.consume`，与本次调用日志使用相同的 trace ID 和 span ID。runtime spool 和内部 span 接口都保留标准 OTel links，逐条指向有效的生产者 span context。未带合法 traceparent 的消息不产生 trace link；跨消息批次不臆造单一父调用。外部 Queue API 的请求头可提供自己的上下文，租户的 CF 形状 Queue binding 不暴露平台密钥或额外参数。
 
 ## ADR-232 捕获快照失败须拒绝写入，失败实例须重新建立证明（2026-10-19）
 
@@ -2120,7 +2132,7 @@ DO 的 workerd SQLite 仍由 do-runtime 持有，supervisor 把每个文件的 L
 ## ADR-106 快速路径开关 + A/B 延迟量化 ✅
 
 - **开关（运维 kill-switch，默认开）**：`CELLHIVE_SERVICE_NATIVE=0` 关闭 service 同实例原生 RPC/本地 fetch（ADR-102/105）；`CELLHIVE_DO_DIRECT=0` 关闭 DO 调用方直连 owner（ADR-103/105）。都只影响快路径，关闭后回退到原 HTTP 路径（便于灰度/回滚/对照）。
-- **量化测试**：`TestUserRuntimeFastPathLatency`（真 workerd，同一构建跑开关开/关）：worker 内用 `performance.now()` 量每次调用；stub 在"router/service 跳"上注入 **3ms** 延迟以模拟一跳。
+- **量化测试**：`TestUserRuntimeFastPathLatency`（真 workerd，同一构建跑开关开/关）：worker 内用 `performance.now()` 量每次调用；stub 在"router/service 跳"上注入延迟以模拟一跳。下列历史数据使用 3ms；当前验收使用 20ms 减小共享测试机调度噪声的影响，并逐项断言实际经过的路由和服务跳数。
   - **关闭**：DO 首调/稳态 ≈ 4.00/3.00ms（每次都付跳），service RPC ≈ 4.00ms。
   - **开启**：DO 首调 4.00ms（首次经 router 学习）、**稳态 0.00ms**；service RPC **0.00ms**。
   - → 每次 DO 调用**省 ~3ms**、每次 service RPC **省 ~4ms**（= 注入的一跳 + 基线）。
@@ -3272,10 +3284,10 @@ DO 的 workerd SQLite 仍由 do-runtime 持有，supervisor 把每个文件的 L
 
 ## ADR-197 D1 SQL migration 的原子应用（2026-10-15）✅实现
 
-- **决策**：`cellhive d1 migrations apply` 的每个 SQL 文件通过 `/v1/d1/migrations` 以单次请求执行；服务端在同一 cell SQLite 事务里检查文件名、执行 SQL 并写入与 Wrangler 4.133.0 相同形状的 `d1_migrations`。重复请求返回 `applied:false`，失败整文件回滚。`list` 只读，CLI 对比目录显示待执行文件，`--applied` 显示表记录。原生 CLI 与 Wrangler 4.133.0 的标准迁移语句都经过同一原子路径，另存 SHA-256；原生 CLI 每次重查所有文件，因此可拒绝同名内容变更。端点沿用 D1 scoped token、owner 转发和持久化输出门。
+- **决策**：`cellhive d1 migrations apply` 的每个 SQL 文件通过 `/v1/d1/migrations` 以单次请求执行；服务端在同一 cell SQLite 事务里检查文件名、执行 SQL 并写入与 Wrangler 4.133.0 相同形状的 `d1_migrations`。重复请求返回 `applied:false`，失败整文件回滚。`list` 只读，CLI 对比目录显示待执行文件，`--applied` 显示表记录。原生 CLI 与 Wrangler 4.133.0 的标准迁移语句都经过同一原子路径，按所选迁移表中的文件名去重；修改已执行的 SQL 需使用新文件名。端点沿用 D1 scoped token、owner 转发和持久化输出门。
 - **原版协议**：管理员兼容层接受 Wrangler 4.133.0 的 D1 `/query` 与 `/import`（init→短期随机 upload URL→ingest）；上传受 8 MiB 与 MD5 校验，实际执行按 SHA-256 在同一事务内去重。KV key、R2 object 管理员端点重用 scoped binding 数据路径，资源必须先登记。原生 CellHive CLI 提供对应数据面命令；本地模式保持 Miniflare 所有，不映射到生产库。
-- **自定义迁移表**：Wrangler `migrations_table` 的建表、读取和写入按请求中的表名处理；原生 CLI 用 `--table` 指定同一表。表名作为 SQLite 标识符转义，哈希按表名和文件名隔离，SQL 首尾空白归一化以匹配 Wrangler；既有默认表的哈希记录仍可读取。
-- **边界**：Wrangler CLI 会跳过已应用文件，改写同名本地文件后重跑不会把 SQL 发给服务端，因此无法由服务端检测该本地改动；旧版无哈希记录的迁移也无法追溯。复杂 R2 存储策略与大于 8 MiB 的 D1 文件导入仍需单独验收。D1 文件上传 session 是单节点内存态（10 分钟、最多 32 个），`init/upload/ingest` 须经同一个管理员实例；若中途节点退出，重跑命令重新上传，SQL 真正应用由 SQLite 摘要表去重。
+- **自定义迁移表**：Wrangler `migrations_table` 的建表、读取和写入按请求中的表名处理；原生 CLI 用 `--table` 指定同一表。表名作为 SQLite 标识符转义，每张迁移表独立记录已执行文件。离线转换清理旧的私有迁移哈希表，保留已有迁移记录和文件导入记录。
+- **边界**：Wrangler CLI 会跳过已应用文件，改写同名本地文件后重跑不会把 SQL 发给服务端，因此无法由服务端检测该本地改动。复杂 R2 存储策略与大于 8 MiB 的 D1 文件导入仍需单独验收。D1 文件上传 session 是单节点内存态（10 分钟、最多 32 个），`init/upload/ingest` 须经同一个管理员实例；若中途节点退出，重跑命令重新上传，SQL 真正应用由 SQLite 摘要表去重。
 
 ## ADR-198 Wrangler 常用管理命令补齐（2026-10-15）✅实现
 
@@ -4340,7 +4352,7 @@ timer/Queue 通过与业务事务同提交的 schedule_outbox revision 记录待
 
 本地 overlay 启动持久 Redis，单参数同时启用协调与共享调度；基础 Compose 默认仍为 object。Redis 不发布宿主端口，使用 AOF appendfsync always 与 noeviction。既有本机实例停写、完整备份后离线迁移，保留原桶和卷。仅本地已部署，生产未切换；见 [本地部署记录](reports/2026-11-24-local-redis-compose.md)。
 
-同日本机进一步启用双 agent fleet：独立数据卷、共享远程桶及 Redis、显式 fleet durability 和各自可互访的 peer URL。提供 `docker-compose.fleet.yml` overlay；保留协议规定的无 peer 时本地 spool 行为。同机验证不作为跨机高可用证明。
+同日本机进一步启用双 agent fleet：独立数据卷、共享远程桶及 Redis、显式 fleet durability 和各自可互访的 peer URL。提供 `docker-compose.fleet.yml` overlay；保留协议规定的无 peer 时本地 spool 行为。2026-11-28 本地修订：普通 fleet 写必须获得其他节点的 fsync，缺少证明时写入失败。auto 回退和 bucket 模式沿用原有本地 spool 确认。显式对象证明、原生快照和超大事务继续走独立写桶路径。取得 follower 证明前先将当前 cell 和平台控制 cell 已确认的本地独占前缀写入桶，确保接管时可连续恢复。同机验证不作为跨机高可用证明。
 
 ### 2026-11-24 GZ Redis fleet 发布
 
@@ -4422,3 +4434,12 @@ Redis review 后续优化与 invocation 日志诊断已随源码 `8fa81f58` 部�
 本地实现及测试证据、R2 agent 端既有聚合读取和 FS/COS 元数据边界见 [验收记录](reports/2026-11-25-platform-js-memory-trace-fixes.md)。
 
 2026-11-25 HTTP fetch 诊断边界修订（本地，未部署）：动态用户处理器抛错在 RPC 前捕获脱敏原始 name/message/frame，以 user_function/threw 标识；绑定包装器自身失败标识 platform；响应处理失败保留 response_processing/returned，无法区分租户响应流错误与生命周期故障时责任为 unknown。内部诊断响应头在正常租户响应和公网出口两端剥离，不能由租户返回头伪造。worker_load / 未捕获 RPC 异常没有责任证据时保留 unknown。HTTP 请求日志三种出口补齐实际选定 script_version；具体约定见 docs/observability.md。
+
+2026-11-28 本地修订：`CELLHIVE_CELL_WAL_CHECKPOINT` 默认阈值由 64 MiB 调为 1 MiB。原生写入在已证明当前 WAL 边界后才允许截断。较短的 WAL 减少连续小事务重复校验历史帧的开销，也会增加 checkpoint 的频率。显式阈值和关闭选项继续生效。
+
+2026-11-28 本地修订：移除 `CELLHIVE_BUCKET_WAIT` 和入队即确认的模式。普通 bucket 写及 auto 回退在本地 spool fsync 成功后确认，spool 无法持久化时须等对象 PUT。后台仍按时间、段数或字节数合批上传。普通 fleet 写等待 follower fsync，显式写桶仍等待对象 PUT。
+
+2026-11-28 本地修订。原生 capture 停止后，下一次打开该 cell 必须重放已确认的写入并验证恢复链。同一 epoch 的已验证镜像在写连接尚未观察到改动时可直接续写。已有恢复链需要重建基线时，支持文件流式提交的路径可以超过首次建库的快照大小上限。磁盘回收须在驱逐门内重新验证镜像仍处于恢复水位，并确认桶已覆盖该水位。普通 fleet 流水线只接受内容和范围均一致的重发，收到连续的持久化确认后才向调用方返回成功。
+
+2026-11-29 follower 本地复制日志回收（未部署）。每 30 秒检查活跃会话，文件达到 64 MiB 时在后台验证对象桶中的恢复链。只回收从文件开头连续、所属 scope/epoch 已有耐久证明的完整记录；保留逻辑序号和字节位置。用 fsync、原子替换和目录 fsync 一起发布检查点及剩余日志。单活跃会话达到 512 MiB 时拒绝超额追加，让严格 fleet 写等待可用副本。故障恢复识别 follower 持久化的前缀检查点，旧恢复端遇到该标记将失败封闭，需先升级恢复端再启用新版 follower。两种业务 spool 的确认条件保持不变。
+回收还会对照同 scope/epoch 的不可变 LTX 内容；批量上传的范围用原来的 LTX 合并算法重建并逐字节比对。桶不可访问、内容冲突、无法重建完整上传批次时保留对应前缀。检查运行在后台，包含对象列举和读取，会产生对象存储请求及读取流量。

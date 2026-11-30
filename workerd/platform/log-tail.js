@@ -168,6 +168,22 @@ function eventRecords(events, props) {
   });
 }
 
+// Managed fetch catches the tenant throw to return its HTTP diagnostics. The
+// marker belongs to this invocation and is consumed before either export.
+function restoreFetchException(item, tailKey) {
+  if (!tailKey || item.entrypoint !== "CellHiveManagedFetch") return item;
+  const marker = item.logs?.find(({message}) => Array.isArray(message) &&
+    message[0] === "__cellhive_fetch_throw_v1__" && message[1] === tailKey);
+  if (!marker) return item;
+  const [, , name, message, frame] = marker.message;
+  return {
+    ...item,
+    outcome: item.outcome === "ok" ? "exception" : item.outcome,
+    exceptions: [...(item.exceptions || []), {name, message, timestamp: marker.timestamp, ...(frame ? {stack: frame} : {})}],
+    logs: item.logs.filter(line => line !== marker),
+  };
+}
+
 function exportTailRecords(env, props, records) {
   for (const event of eventRecords(records, props)) {
     const request = event.event?.request;
@@ -284,7 +300,7 @@ export class TenantTail extends WorkerEntrypoint {
     if (!props.namespace || !props.worker) return;
     const receivedAt = Date.now();
     const kept = (events || []).filter((item) => !platformLifecycleEvent(item)).map((item) => ({
-      ...item,
+      ...restoreFetchException(item, props.tailKey),
       ...(Number.isSafeInteger(item.finished_ms) && item.finished_ms > 0 ? {} : { finished_ms: receivedAt }),
     }));
     if (this.env.FILE_LOG_TOKEN) {

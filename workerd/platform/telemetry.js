@@ -133,6 +133,10 @@ export async function flushSpans(env) {
   if (buffer.length === 0) return;
   const spans = buffer;
   buffer = [];
+  await exportSpans(env, spans);
+}
+
+export async function exportSpans(env, spans) {
   if (env.FILE_LOG_TOKEN) {
     for (const span of spans) {
       const record = JSON.stringify({kind:"span", span});

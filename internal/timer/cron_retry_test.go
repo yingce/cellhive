@@ -70,7 +70,7 @@ func TestCronMemoryBackoffAndCeiling(t *testing.T) {
 			}
 			var occurrence string
 			var attempt int
-			if err = st.cell.DB.QueryRow(`SELECT occurrence, attempt FROM timers JOIN timer_retry USING(token)`).Scan(&occurrence, &attempt); err != nil {
+			if err = st.cell.DB.QueryRow(`SELECT occurrence, attempt FROM _cf_timers JOIN _cf_timer_retry USING(token)`).Scan(&occurrence, &attempt); err != nil {
 				t.Fatal(err)
 			}
 			if occurrence != "" || attempt != -1 {
@@ -158,7 +158,7 @@ func TestCronNextOccurrenceWins(t *testing.T) {
 func TestCronLegacyRetryIsNotReplayed(t *testing.T) {
 	st := newStore(t)
 	tm := cronSeed(t, st)
-	if _, err := st.cell.DB.Exec(`INSERT INTO timer_retry VALUES(?,3,5000)`, tm.Token); err != nil {
+	if _, err := st.cell.DB.Exec(`INSERT INTO _cf_timer_retry VALUES(?,3,5000)`, tm.Token); err != nil {
 		t.Fatal(err)
 	}
 	d := &cronRecorder{}

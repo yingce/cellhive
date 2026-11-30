@@ -263,7 +263,7 @@ func TestWriterUsesInMemoryTicketsWithoutTxIDPage(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	defer db.Close()
-	if _, err := db.DB.ExecContext(ctx, `INSERT INTO kv(key,value,meta,updated_ms) VALUES('hot',X'00',NULL,0)`); err != nil {
+	if _, err := db.DB.ExecContext(ctx, `INSERT INTO _cf_kv(key,value,meta,updated_ms) VALUES('hot',X'00',NULL,0)`); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	writer := NewWriter(db, 0)
@@ -740,7 +740,7 @@ func TestRebaselineSnapshotReflectsCommittedWrites(t *testing.T) {
 	}
 	defer restored.Close()
 	var count int
-	if err := restored.DB.QueryRowContext(ctx, "SELECT count(1) FROM kv").Scan(&count); err != nil {
+	if err := restored.DB.QueryRowContext(ctx, "SELECT count(1) FROM _cf_kv").Scan(&count); err != nil {
 		t.Fatalf("count: %v", err)
 	}
 	if count != 20 {

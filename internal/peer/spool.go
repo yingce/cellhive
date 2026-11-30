@@ -32,10 +32,11 @@ var ErrSessionSealed = errors.New("peer: follower session sealed")
 
 // SessionFragment is one durable, monotonically sequenced follower batch.
 type SessionFragment struct {
-	Sequence uint64
-	Scope    string
-	Epoch    uint64
-	Segments [][]byte
+	BucketCovered bool
+	Sequence      uint64
+	Scope         string
+	Epoch         uint64
+	Segments      [][]byte
 }
 
 // Spool is a follower's durable local copy of replicated segments.
@@ -111,7 +112,10 @@ func (s *Spool) sessionDir(session string) string {
 }
 
 func (s *Spool) sessionMu(session string) *sync.Mutex {
-	v, _ := s.sessionLocks.LoadOrStore(s.sessionDir(session), &sync.Mutex{})
+	return s.sessionDirMu(s.sessionDir(session))
+}
+func (s *Spool) sessionDirMu(dir string) *sync.Mutex {
+	v, _ := s.sessionLocks.LoadOrStore(dir, &sync.Mutex{})
 	return v.(*sync.Mutex)
 }
 
@@ -219,6 +223,9 @@ func (s *Spool) AppendSessionGroup(_ context.Context, session string, appends []
 		seqs[i] = seq
 		records = append(records, encodeSessionRecord(seq, item.Scope.String(), item.Epoch, item.Segments)...)
 	}
+	if state.size+int64(len(records)) > sessionLimit {
+		return nil, fmt.Errorf("spool: active session exceeds %d bytes", sessionLimit)
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
@@ -294,9 +301,15 @@ func scanSessionState(path string) (uint64, int64, error) {
 		return 0, 0, err
 	}
 	defer f.Close()
+	return scanOpenSessionState(f)
+}
+func scanOpenSessionState(f *os.File) (uint64, int64, error) {
+	p, size, err := logStart(f)
+	if err != nil {
+		return 0, 0, err
+	}
+	last := p.seq
 	r := bufio.NewReader(f)
-	var last uint64
-	var size int64
 	for {
 		var hdr [12]byte
 		if _, err := io.ReadFull(r, hdr[:]); errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -492,27 +505,8 @@ func (s *Spool) Head(session string) (uint64, error) {
 		return 0, err
 	}
 	defer f.Close()
-	r := bufio.NewReader(f)
-	var last uint64
-	for {
-		var hdr [12]byte
-		if _, err := io.ReadFull(r, hdr[:]); errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return last, nil
-		} else if err != nil {
-			return 0, err
-		}
-		n := binary.BigEndian.Uint32(hdr[:4])
-		seq := binary.BigEndian.Uint64(hdr[4:])
-		if n < 8 || seq != last+1 {
-			return 0, fmt.Errorf("spool: invalid session head at %d", last)
-		}
-		if _, err := io.CopyN(io.Discard, r, int64(n)-8); errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return last, nil
-		} else if err != nil {
-			return 0, err
-		}
-		last = seq
-	}
+	last, _, err := scanOpenSessionState(f)
+	return last, err
 }
 
 // TailScopePage streams an active session from a byte offset and returns only
@@ -527,7 +521,17 @@ func (s *Spool) TailScopePage(session, scope string, after, final uint64, offset
 		return nil, after, offset, err
 	}
 	defer f.Close()
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+	p, start, err := logStart(f)
+	if err != nil {
+		return nil, after, offset, err
+	}
+	if after < p.seq {
+		return nil, min(final, p.seq), p.offset, nil
+	}
+	if offset < p.offset {
+		return nil, after, offset, fmt.Errorf("spool: stale scope offset")
+	}
+	if _, err := f.Seek(start+(offset-p.offset), io.SeekStart); err != nil {
 		return nil, after, offset, err
 	}
 	r := bufio.NewReader(f)
@@ -627,8 +631,17 @@ func (s *Spool) tailPage(session string, after uint64, maxFragments, maxBytes in
 	}
 	cached, _ := s.sessionLogs.LoadOrStore(dir, &sessionLog{})
 	state := cached.(*sessionLog)
-	var sequence uint64
-	var offset int64
+	p, offset, err := logStart(f)
+	if err != nil {
+		return nil, err
+	}
+	sequence := p.seq
+	if sealed != nil && sequence > final {
+		return nil, fmt.Errorf("spool: prefix checkpoint above seal")
+	}
+	if after < sequence {
+		return []SessionFragment{{Sequence: sequence, BucketCovered: true}}, nil
+	}
 	if c := state.tail; sealed != nil && c != nil && c.after == after && c.final == final &&
 		os.SameFile(c.info, info) && c.info.Size() == info.Size() && c.info.ModTime().Equal(info.ModTime()) {
 		if _, err := f.Seek(c.offset, io.SeekStart); err != nil {

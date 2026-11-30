@@ -45,7 +45,7 @@ func TestPerfGatePutTx(t *testing.T) {
 		if _, err := c.Tx(ctx, func(tx *sql.Tx) error {
 			for j := 0; j < perBatch; j++ {
 				if _, err := tx.ExecContext(ctx,
-					`INSERT INTO kv(key,value,meta,updated_ms) VALUES(?,?,?,0)
+					`INSERT INTO _cf_kv(key,value,meta,updated_ms) VALUES(?,?,?,0)
 					 ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
 					fmt.Sprintf("b%d-%d", b, j), []byte("v"), nil); err != nil {
 					return err

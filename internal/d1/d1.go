@@ -181,7 +181,7 @@ func (s *Store) Exec(ctx context.Context, ns, db, sqlText string, params []any) 
 	start := time.Now()
 	var n, id int64
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
-		res, e := tx.ExecContext(ctx, sqlText, normalizeParams(params)...)
+		res, e := tx.ExecContext(cellstore.TenantSQL(ctx), sqlText, normalizeParams(params)...)
 		if e != nil {
 			return e
 		}
@@ -397,7 +397,7 @@ func (s *Store) ListMigrations(ctx context.Context, ns, db string) ([]Migration,
 }
 
 func migrationTable(table string) (string, error) {
-	if table == "" || len(table) > 128 || strings.ContainsRune(table, 0) || strings.HasPrefix(strings.ToLower(table), "sqlite_") {
+	if table == "" || len(table) > 128 || strings.ContainsRune(table, 0) || strings.HasPrefix(strings.ToLower(table), "sqlite_") || cellstore.ReservedD1Name(table) {
 		return "", fmt.Errorf("d1: invalid migrations table")
 	}
 	return `"` + strings.ReplaceAll(table, `"`, `""`) + `"`, nil
@@ -420,7 +420,7 @@ func (s *Store) ListMigrationsTable(ctx context.Context, ns, db, table string) (
 	if present == 0 {
 		return out, nil
 	}
-	rows, err := c.DB.QueryContext(ctx, `SELECT name, unixepoch(applied_at) FROM `+quoted+` ORDER BY id`)
+	rows, err := c.DB.QueryContext(cellstore.TenantSQL(ctx), `SELECT name, unixepoch(applied_at) FROM `+quoted+` ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -455,51 +455,21 @@ func (s *Store) ApplyMigrationTable(ctx context.Context, ns, db, table, name, sq
 		return false, err
 	}
 	applied := false
-	// Wrangler strips surrounding whitespace before sending the migration SQL.
-	// Normalize that difference so Wrangler and the native CLI identify the
-	// same file by the same digest.
-	digest := sha256.Sum256([]byte(strings.TrimSpace(sqlText)))
-	hash := hex.EncodeToString(digest[:])
-	legacyDigest := sha256.Sum256([]byte(sqlText))
-	legacyHash := hex.EncodeToString(legacyDigest[:])
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+quoted+` (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS __cellhive_migration_hashes_v2 (table_name TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(table_name, name))`); err != nil {
+		if _, err := tx.ExecContext(cellstore.TenantSQL(ctx), `CREATE TABLE IF NOT EXISTS `+quoted+` (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)`); err != nil {
 			return err
 		}
 		var exists int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+quoted+` WHERE name=?`, name).Scan(&exists); err != nil {
+		if err := tx.QueryRowContext(cellstore.TenantSQL(ctx), `SELECT count(*) FROM `+quoted+` WHERE name=?`, name).Scan(&exists); err != nil {
 			return err
 		}
 		if exists != 0 {
-			var stored string
-			err := tx.QueryRowContext(ctx, `SELECT sha256 FROM __cellhive_migration_hashes_v2 WHERE table_name=? AND name=?`, table, name).Scan(&stored)
-			if err != nil && err != sql.ErrNoRows {
-				return err
-			}
-			if err == sql.ErrNoRows && table == "d1_migrations" {
-				var legacy int
-				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='__cellhive_migration_hashes'`).Scan(&legacy); err != nil {
-					return err
-				}
-				if legacy != 0 {
-					err = tx.QueryRowContext(ctx, `SELECT sha256 FROM __cellhive_migration_hashes WHERE name=?`, name).Scan(&stored)
-				}
-			}
-			if err == nil && stored != hash && stored != legacyHash {
-				return fmt.Errorf("d1: migration %q content changed after apply", name)
-			}
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, sqlText); err != nil {
+		if _, err := tx.ExecContext(cellstore.TenantSQL(ctx), sqlText); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO `+quoted+`(name) VALUES(?)`, name); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO __cellhive_migration_hashes_v2(table_name, name, sha256) VALUES(?, ?, ?)`, table, name, hash); err != nil {
+		if _, err := tx.ExecContext(cellstore.TenantSQL(ctx), `INSERT INTO `+quoted+`(name) VALUES(?)`, name); err != nil {
 			return err
 		}
 		applied = true
@@ -524,20 +494,20 @@ func (s *Store) Import(ctx context.Context, ns, db, digest, sqlText string) (boo
 	}
 	applied := false
 	_, err = c.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS __cellhive_d1_imports (digest TEXT PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)`); err != nil {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS _cf_d1_imports (digest TEXT PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)`); err != nil {
 			return err
 		}
 		var exists int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM __cellhive_d1_imports WHERE digest=?`, digest).Scan(&exists); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM _cf_d1_imports WHERE digest=?`, digest).Scan(&exists); err != nil {
 			return err
 		}
 		if exists != 0 {
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, sqlText); err != nil {
+		if _, err := tx.ExecContext(cellstore.TenantSQL(ctx), sqlText); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO __cellhive_d1_imports(digest) VALUES(?)`, digest); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO _cf_d1_imports(digest) VALUES(?)`, digest); err != nil {
 			return err
 		}
 		applied = true
@@ -547,6 +517,7 @@ func (s *Store) Import(ctx context.Context, ns, db, digest, sqlText string) (boo
 }
 
 func runOne(ctx context.Context, db *sql.DB, tx *sql.Tx, sqlText string, params []any) (Result, error) {
+	ctx = cellstore.TenantSQL(ctx)
 	start := time.Now()
 	if sqlText = strings.TrimSpace(sqlText); sqlText == "" {
 		return Result{}, fmt.Errorf("d1: empty statement")

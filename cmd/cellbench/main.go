@@ -125,7 +125,7 @@ func buildPair(dir string, shared *bucket.FSBucket) (*server.Server, string, str
 	uploadCtx, cancelUpload := context.WithCancel(context.Background())
 	up.Start(uploadCtx)
 	ownerSrv := server.New(server.Deps{
-		Cfg:      config.Config{RootKey: "0123456789abcdef0123456789abcdef", NodeID: "owner", BucketWait: true, SessionID: "s-owner", TokenPeer: creds.Peer, TokenInternal: creds.Internal, TokenDispatch: creds.Dispatch, BucketDir: filepath.Join(dir, "bucket")},
+		Cfg:      config.Config{RootKey: "0123456789abcdef0123456789abcdef", NodeID: "owner", SessionID: "s-owner", TokenPeer: creds.Peer, TokenInternal: creds.Internal, TokenDispatch: creds.Dispatch, BucketDir: filepath.Join(dir, "bucket")},
 		Bucket:   shared,
 		Lease:    lm,
 		Owner:    om,

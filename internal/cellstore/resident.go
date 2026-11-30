@@ -18,7 +18,7 @@ func (s *Store) AcquireResident(ctx context.Context, sc cell.Scope) (*Cell, func
 	}
 	s.mu.Lock()
 	c := s.cells[p]
-	if c != nil && c.Closed() {
+	if c != nil && (c.Closed() || c.captureEnded.Load()) {
 		c = nil
 	}
 	s.mu.Unlock()

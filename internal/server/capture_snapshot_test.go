@@ -19,6 +19,7 @@ import (
 func TestSnapshotStreamForwardsAndPublishes(t *testing.T) {
 	dir := t.TempDir()
 	a, owner, ha := newControlForwardServer(t, dir, "snapshot-a")
+	a.Cfg.Durability = "fleet"
 	b, _, hb := newControlForwardServer(t, dir, "snapshot-b")
 	owner.Advertise = ha.URL
 	sc := cell.Scope{Namespace: "stream", Class: "c", ID: "snapshot"}

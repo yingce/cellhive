@@ -47,6 +47,30 @@ func TestQueuedInstancesDoNotBlockEachOther(t *testing.T) {
 	}
 }
 
+func TestPrefixedWorkflowSchema(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	if _, err := s.Create(ctx, "acme", "wf", "instance", nil); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.cell(ctx, "acme", "wf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"instances", "steps", "events", "step_attempts", "waits", "instances_retention", "events_instance"} {
+		var current, legacy int
+		if err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE name=?`, "_cf_"+name).Scan(&current); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE name=?`, name).Scan(&legacy); err != nil {
+			t.Fatal(err)
+		}
+		if current != 1 || legacy != 0 {
+			t.Fatalf("schema %s: current=%d legacy=%d", name, current, legacy)
+		}
+	}
+}
+
 func TestCreatePersistsDispatchWake(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
@@ -267,7 +291,7 @@ func TestLifecycleAndRestart(t *testing.T) {
 	if _, ok, _ := s.GetStep(ctx, "acme", "wf", in.ID, "a"); ok {
 		t.Fatal("restart did not clear memoized steps")
 	}
-	if _, _, ok, _ := s.GetAttempt(ctx, "acme", "wf", in.ID, "a"); ok {
+	if a, err := s.GetAttempt(ctx, "acme", "wf", in.ID, "a"); err != nil || a.Found {
 		t.Fatal("restart did not clear retry state")
 	}
 	if _, ok, _ := s.GetWait(ctx, "acme", "wf", in.ID, "event"); ok {
@@ -383,7 +407,7 @@ func TestDeleteInstance(t *testing.T) {
 	if _, found, _ := s.GetStep(ctx, "acme", "wf", in.ID, "s1"); found {
 		t.Fatal("step still present after delete")
 	}
-	if _, _, found, _ := s.GetAttempt(ctx, "acme", "wf", in.ID, "s1"); found {
+	if a, err := s.GetAttempt(ctx, "acme", "wf", in.ID, "s1"); err != nil || a.Found {
 		t.Fatal("attempt still present after delete")
 	}
 	if _, found, _ := s.GetWait(ctx, "acme", "wf", in.ID, "e1"); found {
@@ -460,10 +484,10 @@ func TestMigrationFailureNotCached(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cell: %v", err)
 	}
-	// A view named "events" makes CREATE TABLE IF NOT EXISTS a no-op and the
+	// A view named "_cf_events" makes CREATE TABLE IF NOT EXISTS a no-op and the
 	// ALTER fail with a non-duplicate error.
 	if _, err := c.Tx(ctx, func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, `CREATE VIEW events AS SELECT 1 AS x`)
+		_, e := tx.ExecContext(ctx, `CREATE VIEW _cf_events AS SELECT 1 AS x`)
 		return e
 	}); err != nil {
 		t.Fatalf("seed view: %v", err)
@@ -525,5 +549,67 @@ func TestPruneRetentionBatches(t *testing.T) {
 	n, err = s.pruneRetentionBatch(ctx, "acme", "wf", future, 0, 2)
 	if err != nil || n != 1 {
 		t.Fatalf("second batch = %d, %v; want 1", n, err)
+	}
+}
+
+func TestRetryParkCommitsDeadlineAndTimerTogether(t *testing.T) {
+	ctx := t.Context()
+	cs, err := cellstore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	s := New(cs)
+	if _, err := s.Create(ctx, "ns", "wf", "i", nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _, _, ok, err := s.ClaimRun(ctx, "ns", "wf", "i", 60000)
+	if !ok || err != nil {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	c, err := s.cell(ctx, "ns", "wf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.DB.ExecContext(ctx, `CREATE TRIGGER reject_wake BEFORE INSERT ON _cf_timers BEGIN SELECT RAISE(ABORT,'timer failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	due := time.Now().Add(time.Hour).UnixMilli()
+	park := func() error { return s.ParkRetry(ctx, "ns", "wf", "i", token, "charge", due, 1, "transient") }
+	if err := park(); err == nil {
+		t.Fatal("expected timer failure")
+	}
+	if a, err := s.GetAttempt(ctx, "ns", "wf", "i", "charge"); err != nil || a.Found {
+		t.Fatalf("partially committed attempt: %+v %v", a, err)
+	}
+	if _, err := c.DB.ExecContext(ctx, `DROP TRIGGER reject_wake`); err != nil {
+		t.Fatal(err)
+	}
+	if err := park(); err != nil {
+		t.Fatal(err)
+	}
+	dir := cs.DataDir
+	cs.Close()
+	reopened, err := cellstore.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	s = New(reopened)
+	a, err := s.GetAttempt(ctx, "ns", "wf", "i", "charge")
+	if err != nil || !a.Found || a.RetryAtMs != due || a.Attempts != 1 || a.Error != "transient" {
+		t.Fatalf("reopened attempt: %+v %v", a, err)
+	}
+	in, err := s.Get(ctx, "ns", "wf", "i")
+	if err != nil || in.Status != StatusSleeping {
+		t.Fatalf("reopened instance: %+v %v", in, err)
+	}
+	c, err = s.cell(ctx, "ns", "wf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM _cf_timers WHERE kind=? AND occurrence=? AND due_ms=?`, timer.KindWorkflowSleep, "i", due).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("reopened timer: %d %v", count, err)
 	}
 }

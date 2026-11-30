@@ -189,7 +189,7 @@ func TestPagedCellAgentEndToEnd(t *testing.T) {
 	}
 	// A full scan must amortize: one ranged read per window, not per page.
 	var rows int
-	if err := pc.DB.QueryRowContext(ctx, `SELECT count(1) FROM kv`).Scan(&rows); err != nil {
+	if err := pc.DB.QueryRowContext(ctx, `SELECT count(1) FROM _cf_kv`).Scan(&rows); err != nil {
 		t.Fatalf("scan paged cell: %v", err)
 	}
 	if rows != 3000 {

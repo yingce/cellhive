@@ -12,9 +12,9 @@ import (
 	"cellhive/internal/cell"
 )
 
-// TestD1ReadSkipsCapture verifies that a read-only D1 statement does not go
-// through the capture path (no Ensure/owner check), while a mutation does.
-func TestD1ReadSkipsCapture(t *testing.T) {
+// A read can observe locally committed data before its proof. Returning a
+// stable bookmark requires an after-read barrier even when SQL writes no WAL.
+func TestD1ReadProvesBookmark(t *testing.T) {
 	srv, _, _ := captureServer(t)
 	var calls int64
 	srv.Capture.Owner = func(context.Context, cell.Scope) (bool, uint64, error) {
@@ -41,7 +41,7 @@ func TestD1ReadSkipsCapture(t *testing.T) {
 	if code := do("/v1/d1/query?ns=acme&db=DB", "SELECT 1"); code != http.StatusOK {
 		t.Fatalf("read = %d, want 200", code)
 	}
-	if after := atomic.LoadInt64(&calls); after != before {
-		t.Fatalf("read went through capture: Ensure calls %d -> %d", before, after)
+	if after := atomic.LoadInt64(&calls); after <= before {
+		t.Fatalf("read skipped bookmark proof: owner checks %d -> %d", before, after)
 	}
 }

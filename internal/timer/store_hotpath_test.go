@@ -86,7 +86,7 @@ func TestFailedUpsertLeavesNoPhantomWake(t *testing.T) {
 	st := newStore(t)
 	idx := &recordingIndex{}
 	st.Index = idx
-	if _, err := st.cell.DB.ExecContext(ctx, `CREATE TRIGGER fail_timer BEFORE INSERT ON timers
+	if _, err := st.cell.DB.ExecContext(ctx, `CREATE TRIGGER fail_timer BEFORE INSERT ON _cf_timers
 		WHEN NEW.token='boom' BEGIN SELECT RAISE(ABORT,'boom'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestFailedUpsertLeavesNoPhantomWake(t *testing.T) {
 func TestTimerSchemaIndexesAndQueryPlans(t *testing.T) {
 	ctx := context.Background()
 	st := newStore(t)
-	for _, name := range []string{"timers_kind_occurrence", "timers_due_token"} {
+	for _, name := range []string{"_cf_timers_kind_occurrence", "_cf_timers_due_token"} {
 		var n int
 		if err := st.cell.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, name).Scan(&n); err != nil || n != 1 {
 			t.Fatalf("index %s count=%d err=%v", name, n, err)
@@ -131,10 +131,10 @@ func TestTimerSchemaIndexesAndQueryPlans(t *testing.T) {
 		}
 		return strings.Join(out, "\n")
 	}
-	if got := plan(`SELECT MIN(due_ms), COUNT(*) FROM timers WHERE kind=? AND occurrence=?`, string(KindKVExpire), string(KindKVExpire)); !strings.Contains(got, "timers_kind_occurrence") {
+	if got := plan(`SELECT MIN(due_ms), COUNT(*) FROM _cf_timers WHERE kind=? AND occurrence=?`, string(KindKVExpire), string(KindKVExpire)); !strings.Contains(got, "_cf_timers_kind_occurrence") {
 		t.Fatalf("kind/occurrence plan does not use its index:\n%s", got)
 	}
-	if got := plan(`SELECT t.token FROM timers t LEFT JOIN timer_retry r ON r.token=t.token WHERE t.due_ms <= ? ORDER BY t.due_ms ASC, t.token ASC`, 1); !strings.Contains(got, "timers_due") {
+	if got := plan(`SELECT t.token FROM _cf_timers t LEFT JOIN _cf_timer_retry r ON r.token=t.token WHERE t.due_ms <= ? ORDER BY t.due_ms ASC, t.token ASC`, 1); !strings.Contains(got, "_cf_timers_due") {
 		t.Fatalf("due plan does not use a due index:\n%s", got)
 	}
 }

@@ -40,7 +40,7 @@ func (s *Store) Stats(ctx context.Context, ns, name string, opts StatsOptions) (
 	}
 	st := Stats{DiskStats: ds, Exact: opts.Exact}
 	if opts.Exact {
-		rows, err := c.DB.QueryContext(ctx, `SELECT status, COUNT(1) FROM instances GROUP BY status`)
+		rows, err := c.DB.QueryContext(ctx, `SELECT status, COUNT(1) FROM _cf_instances GROUP BY status`)
 		if err != nil {
 			return st, err
 		}
@@ -67,7 +67,7 @@ func (s *Store) Stats(ctx context.Context, ns, name string, opts StatsOptions) (
 	}
 	var est int
 	if err := c.DB.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(ncell),0) FROM dbstat WHERE name='instances' AND pagetype='leaf'`).Scan(&est); err != nil {
+		`SELECT COALESCE(SUM(ncell),0) FROM dbstat WHERE name='_cf_instances' AND pagetype='leaf'`).Scan(&est); err != nil {
 		st.Note = "dbstat_unavailable"
 		return st, nil
 	}

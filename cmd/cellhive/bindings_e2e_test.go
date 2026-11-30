@@ -46,7 +46,7 @@ func TestBindingsScopeAndTriggersE2E(t *testing.T) {
 		NodeID: "node-1", TokenPeer: creds.Peer, TokenInternal: creds.Internal,
 		TokenDispatch: creds.Dispatch, ScopeSecret: creds.Scope, TokenLog: creds.Log,
 		AdminToken: creds.Admin, RootKey: rootKey,
-		BucketDir: dir, Durability: "bucket", BucketWait: true,
+		BucketDir: dir, Durability: "bucket",
 	}
 	om := &owner.Manager{B: b, NodeID: "node-1", Session: "s1", Role: cell.RoleCellAgent, OwnerTTL: time.Minute}
 	if _, err := om.Claim(ctx, control.Scope(), time.Now()); err != nil {

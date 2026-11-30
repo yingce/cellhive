@@ -9,7 +9,7 @@ import (
 	"cellhive/internal/cellstore"
 )
 
-const writerUpsertSQL = `INSERT INTO kv(key, value, meta, updated_ms) VALUES(?,?,?,?)
+const writerUpsertSQL = `INSERT INTO _cf_kv(key, value, meta, updated_ms) VALUES(?,?,?,?)
 	ON CONFLICT(key) DO UPDATE SET value=excluded.value, meta=excluded.meta, updated_ms=excluded.updated_ms`
 
 // Writer serializes SQLite commits and assigns in-memory durability tickets in

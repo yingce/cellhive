@@ -60,6 +60,9 @@ func (c *Cell) SnapshotDetached(ctx context.Context, partBytes int, maxBytes int
 		}
 		defer dstConn.Close()
 		return srcConn.Raw(func(src any) error {
+			if wrapped, ok := src.(*d1Conn); ok {
+				src = wrapped.SQLiteConn
+			}
 			return dstConn.Raw(func(dest any) error {
 				b, err := dest.(*sqlite3.SQLiteConn).Backup("main", src.(*sqlite3.SQLiteConn), "main")
 				if err != nil {

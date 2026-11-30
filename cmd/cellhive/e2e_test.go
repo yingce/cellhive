@@ -94,7 +94,7 @@ func TestCLIEndToEndWithWorkerCode(t *testing.T) {
 		TokenDispatch: creds.Dispatch, ScopeSecret: creds.Scope, TokenLog: creds.Log,
 		AdminToken: creds.Admin, RootKey: rootKey,
 		BindingSigningKey: creds.Binding,
-		BucketDir:         dir, Durability: "bucket", BucketWait: true,
+		BucketDir:         dir, Durability: "bucket",
 	}
 	om := &owner.Manager{B: b, NodeID: "node-1", Session: "s1", Role: cell.RoleCellAgent, OwnerTTL: time.Minute}
 	rep := replica.New(b)

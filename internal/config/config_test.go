@@ -12,7 +12,7 @@ func TestValidateDurability(t *testing.T) {
 	// Local test values: the strict default-secret check is exercised by
 	// TestValidateRejectsInsecureFleetSecrets.
 	base := Config{
-		NodeID: "n", BucketDir: "/tmp/b", LeaseTTL: 10, BucketWait: true,
+		NodeID: "n", BucketDir: "/tmp/b", LeaseTTL: 10,
 		AllowInsecureDefaults: true,
 	}
 
@@ -33,13 +33,6 @@ func TestValidateDurability(t *testing.T) {
 	if err := bad.Validate(); err == nil {
 		t.Fatalf("invalid durability accepted")
 	}
-
-	conflict := base
-	conflict.Durability = "fleet"
-	conflict.BucketWait = false
-	if err := conflict.Validate(); err == nil {
-		t.Fatalf("fleet + no-wait accepted, want error")
-	}
 }
 
 // TestFromEnvAdvertiseDefault pins ADVERTISE to the internal REST port: there is
@@ -56,9 +49,6 @@ func TestFromEnvDurabilityDefaults(t *testing.T) {
 	c := FromEnv()
 	if c.Durability != "auto" {
 		t.Fatalf("default durability = %q, want auto", c.Durability)
-	}
-	if !c.BucketWait {
-		t.Fatalf("default bucket wait = false, want true")
 	}
 }
 
@@ -244,14 +234,18 @@ func TestFromEnvNSRateBare(t *testing.T) {
 // TestLegacyEnvWarnings ensures renamed/removed variables are surfaced instead
 // of being silently ignored (ADR-136/137 migration safety).
 func TestLegacyEnvWarnings(t *testing.T) {
+	for name := range legacyEnv {
+		t.Setenv(name, "")
+	}
 	if got := LegacyEnvWarnings(); len(got) != 0 {
 		t.Fatalf("no legacy vars set, got %v", got)
 	}
 	t.Setenv("CELLHIVE_TOKEN_INTERNAL", "old-token")
 	t.Setenv("CELLHIVE_NS_RPS", "100")
+	t.Setenv("CELLHIVE_BUCKET_WAIT", "false")
 	got := LegacyEnvWarnings()
-	if len(got) != 2 {
-		t.Fatalf("warnings = %v, want 2", got)
+	if len(got) != 3 {
+		t.Fatalf("warnings = %v, want 3", got)
 	}
 	for _, w := range got {
 		if !strings.Contains(w, "no longer used") {

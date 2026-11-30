@@ -32,10 +32,8 @@ type Config struct {
 
 	// Durability is the write-acknowledgement posture:
 	//   "auto"   (default) - fleet when a live follower exists, else bucket
-	//   "fleet"            - require RPO=0 via follower fsync; if no eligible
-	//                        peer, writes wait for the bucket (never silently
-	//                        ack). Named after celld's CELLD_DURABILITY=fleet.
-	//   "bucket"           - RPO=0 via the object store only.
+	//   "fleet"            - require a follower fsync for ordinary writes.
+	//   "bucket"           - skip peers and use the bucket posture.
 	Durability string
 
 	// DoTicketSecret signs short-lived DO owner tickets (ADR-105). Empty falls
@@ -130,12 +128,6 @@ type Config struct {
 	// single-node commit and a commit with no follower, joins that flush.
 	// EnqueueWait remains for a spool that cannot persist the segment.
 	UploadInterval time.Duration
-
-	// BucketWait controls the bucket posture. True (default) fsyncs the local
-	// spool before acking and lets the segment join the upload batch. A spool
-	// that cannot persist the segment waits for that upload. False acks on
-	// enqueue. Forced true when Durability is "fleet".
-	BucketWait bool
 
 	// S3 and native OSS/COS authority providers; empty uses local filesystem.
 	// Unsupported schemes fail startup.
@@ -395,7 +387,8 @@ var legacyEnv = map[string]string{
 	"CELLHIVE_OIDC_AUDIENCE":          "removed: JWT audience is cellhive (ADR-304)",
 	"CELLHIVE_GRPC_ADDR":              "removed: internal traffic is HTTP on CELLHIVE_REST_ADDR (ADR-136)",
 	"CELLHIVE_CELL_AGENTS":            "removed: peer discovery uses the nodes/* lease peer_url",
-	"CELLHIVE_COMMIT_MODE":            "use CELLHIVE_BUCKET_WAIT",
+	"CELLHIVE_COMMIT_MODE":            "use CELLHIVE_DURABILITY",
+	"CELLHIVE_BUCKET_WAIT":            "removed: bucket writes require local spool fsync or object PUT",
 	"CELLHIVE_TOKEN_PEER":             "use CELLHIVE_ROOT_KEY (peer credential is derived)",
 	"CELLHIVE_TOKEN_INTERNAL":         "use CELLHIVE_ROOT_KEY (internal credential is derived)",
 	"CELLHIVE_TOKEN_DISPATCH":         "use CELLHIVE_ROOT_KEY (dispatch credential is derived)",
@@ -567,7 +560,6 @@ func FromEnv() Config {
 		PeerURL:              env("CELLHIVE_PEER_URL", "http://127.0.0.1:7001"),
 		DataDir:              dataDir,
 		Durability:           env("CELLHIVE_DURABILITY", "auto"),
-		BucketWait:           envBool("CELLHIVE_BUCKET_WAIT", true),
 		BucketURL:            env("CELLHIVE_BUCKET", ""),
 		AuthorityMode:        env("CELLHIVE_AUTHORITY_MODE", ""),
 		AuthorityReclaimACK:  env("CELLHIVE_AUTHORITY_RECLAIM_ACK", ""),
@@ -625,7 +617,7 @@ func FromEnv() Config {
 		DoRuntimes:                   splitList(env("CELLHIVE_DO_RUNTIMES", "")),
 		BaseDomain:                   strings.Trim(strings.TrimSpace(env("CELLHIVE_BASE_DOMAIN", "")), "."),
 		AutoCreateApp:                envBool("CELLHIVE_AUTO_CREATE_APP", true),
-		CellWALCheckpointBytes:       int64(envBytes("CELLHIVE_CELL_WAL_CHECKPOINT", 64<<20)),
+		CellWALCheckpointBytes:       int64(envBytes("CELLHIVE_CELL_WAL_CHECKPOINT", 1<<20)),
 		AllowInsecureDefaults:        allowInsecure,
 		DoEagerRestart:               envBool("CELLHIVE_DO_EAGER_RESTART", false),
 		WakeRepairInterval:           envDuration("CELLHIVE_WAKE_REPAIR_INTERVAL", 5*time.Minute),
@@ -857,8 +849,8 @@ func envInt(key string, def int) int {
 	return def
 }
 
-// Validate checks required fields.
-func (c Config) Validate() error {
+// ValidateStorageAuthority checks the bucket and coordination options used by offline readers.
+func (c Config) ValidateStorageAuthority() error {
 	if c.coordinationError != nil {
 		return c.coordinationError
 	}
@@ -894,6 +886,15 @@ func (c Config) Validate() error {
 		return fmt.Errorf("invalid CELLHIVE_AUTHORITY_MODE %q", c.AuthorityMode)
 	}
 
+	return nil
+}
+
+// Validate checks required fields.
+func (c Config) Validate() error {
+	if err := c.ValidateStorageAuthority(); err != nil {
+		return err
+	}
+
 	if c.NodeID == "" {
 		return fmt.Errorf("node id is required")
 	}
@@ -922,9 +923,6 @@ func (c Config) Validate() error {
 	case "auto", "fleet", "bucket":
 	default:
 		return fmt.Errorf("durability must be auto, fleet, or bucket (got %q)", c.Durability)
-	}
-	if c.Durability == "fleet" && !c.BucketWait {
-		return fmt.Errorf("durability=fleet requires RPO=0; CELLHIVE_BUCKET_WAIT=false conflicts")
 	}
 	switch strings.ToLower(strings.TrimSpace(c.OTLPLogs)) {
 	case "", "off", "tail", "all":

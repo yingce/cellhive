@@ -1141,8 +1141,10 @@ const versionCols = `number, bundle_sha, assets_sha, storage_id, session_policy,
 // for queries that join workers (both tables have storage_id).
 const versionColsAliased = `v.number, v.bundle_sha, v.assets_sha, v.storage_id, v.session_policy, v.bindings, v.vars, v.consumers, v.crons, v.assets, v.compat_date, v.compat_flags, v.limits, v.created_ms, v.actor`
 
-func (s *Store) getVersion(ctx context.Context, c *cellstore.Cell, ns, worker string, number int) (Version, bool, error) {
-	row := c.DB.QueryRowContext(ctx,
+func (s *Store) getVersion(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, ns, worker string, number int) (Version, bool, error) {
+	row := q.QueryRowContext(ctx,
 		`SELECT `+versionCols+` FROM versions WHERE ns=? AND worker=? AND number=?`, ns, worker, number)
 	v, err := scanVersion(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1253,7 +1255,7 @@ func (s *Store) Deploy(ctx context.Context, ns, worker string, spec DeploySpec, 
 				if previousFingerprint != "" && previousFingerprint != fingerprint {
 					return ErrIdempotencyConflict
 				}
-				v, ok, err := s.getVersion(ctx, c, ns, worker, prev)
+				v, ok, err := s.getVersion(ctx, t, ns, worker, prev)
 				if err != nil {
 					return err
 				}
@@ -2259,7 +2261,7 @@ func (s *Store) VersionEnv(ctx context.Context, ns, worker string, number int) (
 	if number <= 0 {
 		v, ok, err = s.activeVersion(ctx, c, ns, worker)
 	} else {
-		v, ok, err = s.getVersion(ctx, c, ns, worker, number)
+		v, ok, err = s.getVersion(ctx, c.DB, ns, worker, number)
 	}
 	if err != nil || !ok {
 		return WorkerView{}, false, err

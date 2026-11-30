@@ -54,6 +54,26 @@ test('finished invocation exports one OTLP record and no console payload', async
   assert.ok(h.posts[0].init.body && h.posts[0].init.body.byteLength > 0, 'OTLP protobuf body expected');
 });
 
+test('queue completion exports a root consumer span with each valid producer link', async () => {
+  const h = harness();
+  const traceparent = '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01';
+  const producer = '00-11111111111111111111111111111111-2222222222222222-00';
+  await h.context.finishInvocation({FILE_LOG_TOKEN:'host-token'}, {
+    traceparent, namespace:'app', worker:'w', kind:'queue', resource:'jobs', started_ms:100,
+    producer_links:[{message_id:'m1', request_id:'r1', traceparent:producer},
+      {message_id:'m2', request_id:'r2', traceparent:'invalid'}], _logging_enabled:true,
+  }, {value:{}});
+  const [spanFrame, log] = h.lines.map(line => JSON.parse(line.slice(line.indexOf(' ') + 1)));
+  const span = spanFrame.span;
+  assert.equal(span.name, 'queue.consume');
+  assert.equal(span.kind, 'consumer');
+  assert.equal(span.parent_span_id, undefined);
+  assert.equal(span.trace_id, log.trace_id);
+  assert.equal(span.span_id, log.span_id);
+  assert.deepEqual(span.links, [{trace_id:producer.split('-')[1], span_id:producer.split('-')[2],
+    flags:0, attributes:{'messaging.message.id':'m1', 'cellhive.producer_request_id':'r1'}}]);
+});
+
 test('invocation no longer posts to the removed internal endpoint', () => {
   assert.equal(/\/v1\/internal\/invocations/.test(internalSource), false);
   assert.equal(/persistInvocation/.test(internalSource), false);

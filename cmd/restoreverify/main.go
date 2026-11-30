@@ -4,9 +4,12 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -64,16 +67,11 @@ func main() {
 				fmt.Fprintln(os.Stderr, "apply:", aerr)
 				os.Exit(1)
 			}
-			db, derr := cellstore.OpenAt(context.Background(), *out)
+			integrity, keys, derr := verifyImage(context.Background(), *out)
 			if derr != nil {
-				fmt.Fprintln(os.Stderr, "open restored:", derr)
+				fmt.Fprintln(os.Stderr, "verify restored:", derr)
 				os.Exit(1)
 			}
-			defer db.Close()
-			var integrity string
-			_ = db.DB.QueryRowContext(context.Background(), "PRAGMA integrity_check").Scan(&integrity)
-			var keys int
-			_ = db.DB.QueryRowContext(context.Background(), "SELECT count(1) FROM kv").Scan(&keys)
 			fmt.Printf("{\"mode\":\"l0\",\"segments\":%d,\"page_count\":%d,\"integrity\":%q,\"keys\":%d}\n",
 				len(segs), commit, integrity, keys)
 			return
@@ -92,16 +90,11 @@ func main() {
 			os.Exit(1)
 		}
 		if *pages == "" {
-			db, err := cellstore.OpenAt(context.Background(), *out)
+			integrity, keys, err := verifyImage(context.Background(), *out)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "open restored:", err)
+				fmt.Fprintln(os.Stderr, "verify restored:", err)
 				os.Exit(1)
 			}
-			defer db.Close()
-			var integrity string
-			_ = db.DB.QueryRowContext(context.Background(), "PRAGMA integrity_check").Scan(&integrity)
-			var keys int
-			_ = db.DB.QueryRowContext(context.Background(), "SELECT count(1) FROM kv").Scan(&keys)
 			fmt.Printf("{\"mode\":\"ondemand\",\"page_count\":%d,\"page_size\":%d,\"watermark\":%d,\"filled\":%d,\"integrity\":%q,\"keys\":%d}\n",
 				pf.Commit(), pf.PageSize(), pf.Watermark(), filled, integrity, keys)
 			return
@@ -174,18 +167,46 @@ func main() {
 		fmt.Fprintln(os.Stderr, "apply:", err)
 		os.Exit(1)
 	}
-	db, err := cellstore.OpenAt(ctx, *out)
+	integrity, count, err := verifyImage(ctx, *out)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "open restored:", err)
+		fmt.Fprintln(os.Stderr, "verify restored:", err)
 		os.Exit(1)
+	}
+	fmt.Printf("{\"segments\":%d,\"page_count\":%d,\"integrity\":%q,\"keys\":%d}\n", len(segments), commit, integrity, count)
+}
+
+// verifyImage inspects a restored backup without bootstrapping or migrating it.
+func verifyImage(ctx context.Context, path string) (string, int, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", 0, err
+	}
+	u := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite3", u.String())
+	if err != nil {
+		return "", 0, err
 	}
 	defer db.Close()
 	var integrity string
-	_ = db.DB.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity)
-	// Count keys and report the first/last for sanity.
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil {
+		return "", 0, fmt.Errorf("integrity check: %w", err)
+	}
+	if integrity != "ok" {
+		return "", 0, fmt.Errorf("integrity check: %s", integrity)
+	}
+	format, err := cellstore.DetectSchemaFormat(ctx, db)
+	if err != nil {
+		return "", 0, fmt.Errorf("detect schema: %w", err)
+	}
+	table := "_cf_kv"
+	if format == cellstore.SchemaLegacy {
+		table = "kv"
+	}
 	var count int
-	_ = db.DB.QueryRowContext(ctx, "SELECT count(1) FROM kv").Scan(&count)
-	fmt.Printf("{\"segments\":%d,\"page_count\":%d,\"integrity\":%q,\"keys\":%d}\n", len(segments), commit, integrity, count)
+	if err := db.QueryRowContext(ctx, "SELECT count(1) FROM "+table).Scan(&count); err != nil {
+		return "", 0, fmt.Errorf("count keys: %w", err)
+	}
+	return integrity, count, nil
 }
 
 // parseRanges parses "1-5,10,20-30" into inclusive [start,end] page ranges.

@@ -144,7 +144,7 @@ func TestNativeContinuationConsumesOneTXIDBeforeFirstWrite(t *testing.T) {
 	if status != "ok" {
 		t.Fatalf("restored image: %s", status)
 	}
-	if err := db.QueryRow("SELECT value FROM kv WHERE key=?", "after").Scan(&got); err != nil {
+	if err := db.QueryRow("SELECT value FROM _cf_kv WHERE key=?", "after").Scan(&got); err != nil {
 		t.Fatal(err)
 	}
 	if got != "value" {

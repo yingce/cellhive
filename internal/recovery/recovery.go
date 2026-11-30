@@ -118,6 +118,13 @@ func (m *Manager) collectSealed(ctx context.Context, rec nodelog.Record, nl *nod
 			}
 			batch := recoveryBatch{rep: m.Replica}
 			for _, fragment := range fragments {
+				if fragment.BucketCovered {
+					if len(fragments) != 1 || fragment.Scope != "" || fragment.Epoch != 0 || len(fragment.Segments) != 0 || fragment.Sequence <= after || fragment.Sequence > final {
+						return total, covered, fmt.Errorf("recovery: invalid follower prefix checkpoint")
+					}
+					after = fragment.Sequence
+					continue
+				}
 				want := after + 1
 				if fragment.Sequence != want || fragment.Sequence > final {
 					return total, covered, fmt.Errorf("recovery: follower %s tail gap: got %d want %d", follower, fragment.Sequence, want)

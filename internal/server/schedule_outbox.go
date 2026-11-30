@@ -47,14 +47,14 @@ func (s *Server) FlushScheduleOutbox(ctx context.Context, sc cell.Scope, reconci
 			return true, nil
 		}
 		var table int
-		if err := resident.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='schedule_outbox'`).Scan(&table); err != nil {
+		if err := resident.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='_cf_schedule_outbox'`).Scan(&table); err != nil {
 			return false, err
 		}
 		if table == 0 {
 			return false, nil
 		}
 		var pending int
-		err := resident.DB.QueryRowContext(ctx, `SELECT count(*) FROM schedule_outbox WHERE revision<>acknowledged`).Scan(&pending)
+		err := resident.DB.QueryRowContext(ctx, `SELECT count(*) FROM _cf_schedule_outbox WHERE revision<>acknowledged`).Scan(&pending)
 		return pending > 0, err
 	}()
 	// Release the advisory pin BEFORE resource generation admission: admission
@@ -109,7 +109,7 @@ func (s *Server) FlushScheduleOutbox(ctx context.Context, sc cell.Scope, reconci
 		}
 	}
 	var installed int
-	if err = c.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='schedule_outbox'`).Scan(&installed); err != nil {
+	if err = c.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='_cf_schedule_outbox'`).Scan(&installed); err != nil {
 		return err
 	}
 	if installed == 0 {
@@ -118,7 +118,7 @@ func (s *Server) FlushScheduleOutbox(ctx context.Context, sc cell.Scope, reconci
 	for _, kind := range []scheduleoutbox.Kind{scheduleoutbox.Timer, scheduleoutbox.Queue} {
 		// Only installed kinds are queried: other business tables need not exist.
 		var exists int
-		if err = c.DB.QueryRowContext(ctx, `SELECT count(*) FROM schedule_outbox WHERE kind=?`, kind).Scan(&exists); err != nil {
+		if err = c.DB.QueryRowContext(ctx, `SELECT count(*) FROM _cf_schedule_outbox WHERE kind=?`, kind).Scan(&exists); err != nil {
 			return err
 		}
 		if exists == 0 {
@@ -140,11 +140,11 @@ func (s *Server) FlushScheduleOutbox(ctx context.Context, sc cell.Scope, reconci
 					return err
 				}
 			}
-			txid, e := c.TxID(ctx)
+			ticket, e := c.CaptureTicket(ctx)
 			if e != nil {
 				return e
 			}
-			if e = s.Capture.Wait(ctx, sc, txid); e != nil {
+			if _, e = s.Capture.WaitTicket(ctx, sc, ticket); e != nil {
 				return e
 			}
 		}
@@ -320,14 +320,14 @@ func (s *Server) RunScheduleOutbox(ctx context.Context, publish func(context.Con
 // must not try to open the evicting scope or make a network request.
 func (s *Server) ScheduleOutboxEvictionReady(ctx context.Context, c *cellstore.Cell) bool {
 	var installed int
-	if err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='schedule_outbox'`).Scan(&installed); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='_cf_schedule_outbox'`).Scan(&installed); err != nil {
 		return false
 	}
 	if installed == 0 {
 		return true
 	}
 	var pending int
-	if err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM schedule_outbox WHERE revision<>acknowledged`).Scan(&pending); err != nil {
+	if err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM _cf_schedule_outbox WHERE revision<>acknowledged`).Scan(&pending); err != nil {
 		return false
 	}
 	if pending > 0 {

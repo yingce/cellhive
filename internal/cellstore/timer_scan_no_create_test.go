@@ -39,12 +39,12 @@ func TestPendingTimerMinPreservesColdHydration(t *testing.T) {
 	calls := 0
 	s.Hydrate = func(_ context.Context, _ cell.Scope, dest string) error {
 		calls++
-		db, err := cellstore.Open(dest)
+		c, err := cellstore.OpenAt(ctx, dest)
 		if err != nil {
 			return err
 		}
-		defer db.Close()
-		_, err = db.Exec("CREATE TABLE business_sentinel(value TEXT); INSERT INTO business_sentinel VALUES ('recovered')")
+		defer c.Close()
+		_, err = c.DB.Exec("CREATE TABLE business_sentinel(value TEXT); INSERT INTO business_sentinel VALUES ('recovered')")
 		return err
 	}
 	_, _, _ = cellstore.PendingTimerMin(ctx, path)
@@ -71,7 +71,7 @@ func TestPendingTimerMinReadsExistingJournalModes(t *testing.T) {
 			}
 			defer db.Close()
 			db.SetMaxOpenConns(1)
-			if _, err = db.Exec("PRAGMA wal_autocheckpoint=0; CREATE TABLE timers(due_ms INTEGER); INSERT INTO timers VALUES(4321)"); err != nil {
+			if _, err = db.Exec(timerLegacyMetadata + "PRAGMA wal_autocheckpoint=0; CREATE TABLE timers(due_ms INTEGER); INSERT INTO timers VALUES(4321)"); err != nil {
 				t.Fatal(err)
 			}
 			if mode == "WAL" {
@@ -91,7 +91,7 @@ func TestPendingTimerMinReadsExistingJournalModes(t *testing.T) {
 				t.Fatalf("journal changed: %s", journal)
 			}
 			var tables int
-			if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&tables); err != nil || tables != 1 {
+			if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&tables); err != nil || tables != 3 {
 				t.Fatalf("schema changed tables=%d err=%v", tables, err)
 			}
 		})
@@ -105,7 +105,7 @@ func TestPendingTimerMinReadsRelativePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec("CREATE TABLE timers(due_ms INTEGER); INSERT INTO timers VALUES(4321)"); err != nil {
+	if _, err := db.Exec(timerLegacyMetadata + "CREATE TABLE timers(due_ms INTEGER); INSERT INTO timers VALUES(4321)"); err != nil {
 		t.Fatal(err)
 	}
 	cwd, err := os.Getwd()
@@ -121,3 +121,5 @@ func TestPendingTimerMinReadsRelativePath(t *testing.T) {
 		t.Fatalf("min=%d has=%v err=%v", min, has, err)
 	}
 }
+
+const timerLegacyMetadata = `CREATE TABLE cell_meta(k TEXT PRIMARY KEY,v TEXT NOT NULL); INSERT INTO cell_meta VALUES('txid','1'); CREATE TABLE kv(key TEXT PRIMARY KEY,value BLOB NOT NULL,meta BLOB,updated_ms INTEGER NOT NULL,expires_ms INTEGER NOT NULL DEFAULT 0);`

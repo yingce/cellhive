@@ -19,6 +19,7 @@ import (
 	"cellhive/internal/owner"
 	"cellhive/internal/peer"
 	"cellhive/internal/recovery"
+	"cellhive/internal/upload"
 )
 
 func TestDORecoverScopeWhileCellAgentSessionStaysLive(t *testing.T) {
@@ -85,6 +86,46 @@ func runTestDORecoverScopeWhileCellAgentSessionStaysLive(t *testing.T, backend s
 	bad := fmt.Sprintf(`{"scope":%q,"owner_scope":%q,"owner_node":"old-do","owner_epoch":%d}`, capture.String(), doScope.String(), doOwner.Epoch)
 	if rr := do(t, s.Handler(), http.MethodPost, url, "tok", []byte(bad)); rr.Code != http.StatusConflict {
 		t.Fatalf("stale owner = %d, want 409", rr.Code)
+	}
+}
+
+func TestDORecoverPublishesLocallyAcknowledgedCapture(t *testing.T) {
+	s := newDORecoveryServer(t, "object")
+	s.Recovery = recovery.New(s.Replica, nil)
+	sc := cell.Scope{Namespace: "demo", Class: "Counter", ID: "facet"}
+	shard := owner.DOScope("demo", "worker", "Counter", 0)
+	ctx := t.Context()
+	o, err := s.Owner.ClaimAs(ctx, shard, "do-a", "http://do-a", cell.RoleCellAgent, time.Minute, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, err := upload.OpenSpool(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Uploader = upload.New(s.Replica, nil, 100, 1<<20, time.Hour)
+	s.Uploader.SetSpool(sp)
+	if err := s.Uploader.EnqueueSpool(ctx, sc, 1, nativeTestFile(t, 1, 1, []byte("count=12"))); err != nil {
+		t.Fatal(err)
+	}
+	// The runtime can reach a different agent from the one holding the spool.
+	// Both agents share the authoritative bucket and owner records.
+	ingress, _ := newTestServer(t)
+	ingress.Owner = s.Owner
+	ingress.Cfg.NodeID = "ingress"
+	ingress.Bucket = s.Bucket
+	ingress.Recovery = s.Recovery
+	captureServer := httptest.NewServer(s.Handler())
+	defer captureServer.Close()
+	if _, err := s.Owner.ClaimAs(ctx, sc, s.Cfg.NodeID, captureServer.URL, cell.RoleCellAgent, time.Minute, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"scope":%q,"owner_scope":%q,"owner_node":"do-a","owner_epoch":%d}`, sc.String(), shard.String(), o.Epoch)
+	if rr := do(t, ingress.Handler(), http.MethodPost, "/v1/internal/do/recover-scope", "tok", []byte(body)); rr.Code != http.StatusOK {
+		t.Fatalf("recover = %d %s", rr.Code, rr.Body.String())
+	}
+	if keys, err := s.Replica.ListSegments(ctx, sc, 1); err != nil || len(keys) != 1 {
+		t.Fatalf("published capture = %v, %v", keys, err)
 	}
 }
 

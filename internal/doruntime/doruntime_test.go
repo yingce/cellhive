@@ -469,7 +469,8 @@ func TestRenderResidencyAndDisk(t *testing.T) {
 func TestRenderUsesEnvironmentBindings(t *testing.T) {
 	dir := t.TempDir()
 	path, err := Render(dir, Config{
-		CellURL: "https://platform-secret.invalid", CellToken: testJWTKey("internal"), BindingSigningKey: testJWTKey("scope"),
+		LogCaptureURLs: []string{"http://tail-host.invalid"},
+		CellURL:        "https://platform-secret.invalid", CellToken: testJWTKey("internal"), BindingSigningKey: testJWTKey("scope"),
 		Addr: "*:8788", DiskDir: t.TempDir(), PlatformJS: "../../workerd/do-runtime",
 	})
 	if err != nil {
@@ -480,12 +481,13 @@ func TestRenderUsesEnvironmentBindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(b)
-	for _, leaked := range []string{"https://platform-secret.invalid", testJWTKey("internal"), testJWTKey("scope")} {
+	for _, leaked := range []string{"http://tail-host.invalid", "https://platform-secret.invalid", testJWTKey("internal"), testJWTKey("scope")} {
 		if strings.Contains(s, leaked) {
 			t.Fatalf("capnp leaks %q", leaked)
 		}
 	}
 	for _, want := range []string{
+		`(name = "LOG_CAPTURE_URLS", fromEnvironment = "CELLHIVE_HOST_LOG_CAPTURE_URLS")`,
 		`(name = "CELL_URL", fromEnvironment = "CELLHIVE_HOST_CELL_URL")`,
 		`(name = "CELL_TOKEN", fromEnvironment = "CELLHIVE_HOST_CELL_TOKEN")`,
 		`embed "budget.js"`,

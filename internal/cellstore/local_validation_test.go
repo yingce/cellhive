@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,7 +33,9 @@ func localValidationFixture(t *testing.T, setup string) (*Store, cell.Scope, str
 		t.Fatal(err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`CREATE TABLE evidence(value TEXT); INSERT INTO evidence VALUES('preserve');` + setup); err != nil {
+	setup = strings.ReplaceAll(setup, "cell_meta", "_cf_cell_meta")
+	setup = strings.ReplaceAll(setup, "v TEXT)", "v TEXT NOT NULL)")
+	if _, err := db.Exec(`CREATE TABLE _cf_kv(key TEXT PRIMARY KEY,value BLOB NOT NULL,meta BLOB,updated_ms INTEGER NOT NULL,expires_ms INTEGER NOT NULL DEFAULT 0); CREATE TABLE evidence(value TEXT); INSERT INTO evidence VALUES('preserve');` + setup); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close(); _ = db.Close() })
@@ -173,5 +176,29 @@ func TestLocalValidationNewFileStillHydrates(t *testing.T) {
 	}
 	if !hydrated {
 		t.Fatal("new file skipped hydrate")
+	}
+}
+
+func TestVerifiedRecoveryUsesHydrationSlot(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.NativeSchema = true
+	store.HydrateParallel = 1
+	store.HydrateTimeout = 30 * time.Millisecond
+	store.RecoverVerified = func(context.Context, cell.Scope, string) (cell.LTXPosition, error) {
+		t.Fatal("verified restore started while its slot was occupied")
+		return cell.LTXPosition{}, nil
+	}
+	release, err := store.hydrateSlot(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	_, err = store.Cell(t.Context(), cell.Scope{Namespace: "test", Class: "__kv__", ID: "cold"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting for restore slot: %v", err)
 	}
 }

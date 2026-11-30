@@ -539,8 +539,14 @@ func TestScheduleOutboxCachedOwnedScopeDoesNotReopen(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	store.IdleTTL = time.Nanosecond
-	if n := store.Sweep(ctx); n != 1 {
-		t.Fatalf("evicted=%d", n)
+	// Pending=false is visible at COMMIT, before the publisher goroutine's
+	// deferred scope-pin release. Wait for that release, not another DB query.
+	deadline = time.Now().Add(time.Second)
+	for store.Sweep(ctx) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("completed outbox publication retained scope pin")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	om.Forget(sc, 0)
 	time.Sleep(1500 * time.Millisecond)

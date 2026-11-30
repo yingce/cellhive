@@ -32,7 +32,11 @@ func (c *Cell) AdoptRestoreTXID(ctx context.Context, watermark uint64) error {
 }
 
 func writeRestoreTXID(ctx context.Context, db *sql.DB, watermark uint64) error {
-	_, err := db.ExecContext(ctx, `UPDATE cell_meta SET v=? WHERE k='txid'`, strconv.FormatUint(watermark, 10))
+	meta, err := metadataTable(ctx, db)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `UPDATE `+meta+` SET v=? WHERE k='txid'`, strconv.FormatUint(watermark, 10))
 	return err
 }
 

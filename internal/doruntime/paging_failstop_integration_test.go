@@ -138,7 +138,8 @@ func TestNativeDOPagingFailStopAndIndependentRestore(t *testing.T) {
 	t.Log("acknowledged n=999 captured durably before injected checkpoint failure")
 	armed.Store(true)
 	client := noProxyClient()
-	client.Timeout = 10 * time.Second
+	// A COS-backed checkpoint hydrates remote pages before reaching the injected callback.
+	client.Timeout = 90 * time.Second
 	// 256 row headers per transaction cross the native WAL checkpoint threshold.
 	for i := 0; i < 16; i++ {
 		payload, _ := json.Marshal(spec("/checkpoint-churn"))

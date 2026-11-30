@@ -313,10 +313,11 @@ func (t *HTTPTransport) readTail(ctx context.Context, u, baseURL string) ([]Sess
 	}
 	var wire struct {
 		Fragments []struct {
-			Sequence uint64   `json:"sequence"`
-			Scope    string   `json:"scope"`
-			Epoch    uint64   `json:"epoch"`
-			Segments []string `json:"segments"`
+			BucketCovered bool     `json:"bucket_covered"`
+			Sequence      uint64   `json:"sequence"`
+			Scope         string   `json:"scope"`
+			Epoch         uint64   `json:"epoch"`
+			Segments      []string `json:"segments"`
 		} `json:"fragments"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 96<<20)).Decode(&wire); err != nil {
@@ -324,7 +325,7 @@ func (t *HTTPTransport) readTail(ctx context.Context, u, baseURL string) ([]Sess
 	}
 	out := make([]SessionFragment, 0, len(wire.Fragments))
 	for _, f := range wire.Fragments {
-		fragment := SessionFragment{Sequence: f.Sequence, Scope: f.Scope, Epoch: f.Epoch}
+		fragment := SessionFragment{BucketCovered: f.BucketCovered, Sequence: f.Sequence, Scope: f.Scope, Epoch: f.Epoch}
 		for _, raw := range f.Segments {
 			segment, err := base64.StdEncoding.DecodeString(raw)
 			if err != nil {

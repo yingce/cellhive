@@ -16,6 +16,7 @@ import (
 
 	"cellhive/internal/bucket"
 	"cellhive/internal/cell"
+	"cellhive/internal/cellcapture"
 	"cellhive/internal/cellstore"
 	"cellhive/internal/control"
 	"cellhive/internal/owner"
@@ -79,11 +80,101 @@ func TestCellSQLiteExportImportRoundTrip(t *testing.T) {
 	}
 	defer db.Close()
 	var got []byte
-	if err = db.QueryRowContext(ctx, "SELECT value FROM kv WHERE key='key'").Scan(&got); err != nil {
+	if err = db.QueryRowContext(ctx, "SELECT value FROM _cf_kv WHERE key='key'").Scan(&got); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(got, []byte{0, 1, 255}) {
 		t.Fatalf("restored bytes: %v", got)
+	}
+}
+
+func TestLegacyExportConvertImportNewTargetAndDurableWrite(t *testing.T) {
+	s, _ := newTestServer(t)
+	ctx := t.Context()
+	dir := t.TempDir()
+	legacy, exported, converted := filepath.Join(dir, "legacy.sqlite"), filepath.Join(dir, "exported.sqlite"), filepath.Join(dir, "converted.sqlite")
+	db, err := cellstore.Open(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE kv(key TEXT PRIMARY KEY,value BLOB NOT NULL,meta BLOB,updated_ms INTEGER NOT NULL,expires_ms INTEGER NOT NULL DEFAULT 0);
+		CREATE INDEX kv_expires ON kv(expires_ms) WHERE expires_ms>0;
+		CREATE TABLE cell_meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
+		INSERT INTO cell_meta VALUES('txid','81');
+		INSERT INTO kv VALUES('old',x'00ff',x'7b7d',123,9999999999999);`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, exported); err != nil {
+		t.Fatal(err)
+	}
+	if err := cellstore.ConvertExport(ctx, exported, converted, "__kv__"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(converted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Store.NativeSchema = true
+	s.Store.RecoverVerified = (cellcapture.ImageRecovery{Replica: s.Replica, Replay: func(context.Context, cell.Scope) error { return nil }, Verify: func(context.Context, cell.Scope) error { return nil }}).Recover
+	sc := cell.Scope{Namespace: "acme", Class: "__kv__", ID: "converted-new-target"}
+	for _, want := range []int{200, 409} {
+		rr := httptest.NewRecorder()
+		s.handleCellImport(rr, httptest.NewRequest("POST", "/v1/control/cell/import?scope="+url.QueryEscape(sc.String()), bytes.NewReader(raw)))
+		if rr.Code != want {
+			t.Fatalf("import=%d want=%d: %s", rr.Code, want, rr.Body.String())
+		}
+	}
+	o, err := s.Owner.Claim(ctx, sc, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Capture = &cellcapture.Manager{
+		Store: s.Store, Committer: s.CaptureCommitter(), AutoSnapshot: true, NativeCuts: true,
+		Owner: func(context.Context, cell.Scope) (bool, uint64, error) { return true, o.Epoch, nil },
+	}
+	defer s.Capture.Stop()
+	position, err := s.capturedWriteProof(ctx, sc, func() error {
+		c, err := s.Store.Cell(ctx, sc)
+		if err != nil {
+			return err
+		}
+		var count int
+		if err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM _cf_kv WHERE key='old'`).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("hydrated old row count=%d err=%v", count, err)
+		}
+		return c.Put(ctx, "after-import", []byte("new-value"), nil)
+	})
+	if err != nil || position.TXID < 2 {
+		t.Fatalf("post-import proof=%+v err=%v", position, err)
+	}
+	pf, err := s.Replica.NewPageFetcher(ctx, sc, o.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pf.Close()
+	restored := filepath.Join(t.TempDir(), "restored.sqlite")
+	if _, err := pf.Materialize(ctx, restored, nil); err != nil {
+		t.Fatal(err)
+	}
+	check, err := cellstore.Open(restored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer check.Close()
+	var count int
+	if err := check.QueryRowContext(ctx, `SELECT count(*) FROM _cf_kv WHERE (key='old' AND value=x'00ff' AND meta=x'7b7d' AND updated_ms=123 AND expires_ms=9999999999999) OR (key='after-import' AND value=?)`, []byte("new-value")).Scan(&count); err != nil || count != 2 {
+		rows, _ := check.Query(`SELECT key,hex(value),hex(meta),updated_ms,expires_ms FROM _cf_kv`)
+		if rows != nil {
+			defer rows.Close()
+			for rows.Next() {
+				var k, v, m string
+				var u, e int64
+				_ = rows.Scan(&k, &v, &m, &u, &e)
+				t.Logf("restored row %s %s %s %d %d", k, v, m, u, e)
+			}
+		}
+		t.Fatalf("restored converted+new rows=%d err=%v", count, err)
 	}
 }
 
@@ -119,6 +210,63 @@ func TestCellImportRejectsInvalidSQLiteAndExistingActivation(t *testing.T) {
 	s.handleCellImport(rr, httptest.NewRequest("POST", "/v1/control/cell/import?scope="+url.QueryEscape(sc.String()), bytes.NewReader(raw)))
 	if rr.Code != 409 {
 		t.Fatalf("existing activation: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestPlainSQLiteImportCreatesNewGenericCell(t *testing.T) {
+	s, _ := newTestServer(t)
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "plain.sqlite")
+	db, err := cellstore.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE sample(id INTEGER PRIMARY KEY, value BLOB);
+		CREATE INDEX sample_value ON sample(value);
+		INSERT INTO sample VALUES(1,x'0001ff');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := cell.Scope{Namespace: "acme", Class: "__d1__", ID: "plain-import"}
+	rr := httptest.NewRecorder()
+	s.handleCellImport(rr, httptest.NewRequest("POST", "/v1/control/cell/import?scope="+url.QueryEscape(scope.String()), bytes.NewReader(raw)))
+	if rr.Code != 200 {
+		t.Fatalf("plain import: %d %s", rr.Code, rr.Body.String())
+	}
+	o, _, err := s.Owner.Resolve(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf, err := s.Replica.NewPageFetcher(ctx, scope, o.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pf.Close()
+	restored := filepath.Join(t.TempDir(), "restored.sqlite")
+	if _, err := pf.Materialize(ctx, restored, nil); err != nil {
+		t.Fatal(err)
+	}
+	c, err := cellstore.OpenAt(ctx, restored)
+	if err != nil {
+		t.Fatalf("normal activation of imported image: %v", err)
+	}
+	defer c.Close()
+	var value []byte
+	if err := c.DB.QueryRow("SELECT value FROM sample WHERE id=1").Scan(&value); err != nil || !bytes.Equal(value, []byte{0, 1, 255}) {
+		t.Fatalf("imported data=%v err=%v", value, err)
+	}
+	var indexes int
+	if err := c.DB.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='sample_value'").Scan(&indexes); err != nil || indexes != 1 {
+		t.Fatalf("imported index=%d err=%v", indexes, err)
+	}
+	if err := c.Put(ctx, "after-import", []byte("writable"), nil); err != nil {
+		t.Fatalf("post-import write: %v", err)
 	}
 }
 
@@ -159,7 +307,7 @@ func TestImportedDOCanBeClaimedByRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.Exec("CREATE TABLE sample(v); INSERT INTO sample VALUES(42)"); err != nil {
+	if _, err = db.Exec("CREATE TABLE sample(v); INSERT INTO sample VALUES(42); CREATE TABLE _cf_KV(k BLOB PRIMARY KEY, v BLOB); INSERT INTO _cf_KV VALUES(x'01',x'ff')"); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -218,6 +366,14 @@ func TestImportedDOCanBeClaimedByRuntime(t *testing.T) {
 	var value int
 	if err := restoredDB.QueryRow("SELECT v FROM sample").Scan(&value); err != nil || value != 42 {
 		t.Fatalf("restored value=%d err=%v", value, err)
+	}
+	var nativeValue []byte
+	if err := restoredDB.QueryRow("SELECT v FROM _cf_KV WHERE k=x'01'").Scan(&nativeValue); err != nil || !bytes.Equal(nativeValue, []byte{255}) {
+		t.Fatalf("native workerd table changed: value=%v err=%v", nativeValue, err)
+	}
+	var hostTables int
+	if err := restoredDB.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name IN ('cell_meta','_cf_cell_meta')").Scan(&hostTables); err != nil || hostTables != 0 {
+		t.Fatalf("native import bootstrapped host metadata: count=%d err=%v", hostTables, err)
 	}
 }
 
@@ -456,7 +612,7 @@ func TestNativeImportNeverAcknowledgesLostShardAtPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidate := filepath.Join(t.TempDir(), "candidate.ltx")
-	if _, err := encodeImportedSQLite(t.Context(), path, candidate, true); err != nil {
+	if _, err := encodeImportedSQLite(t.Context(), path, candidate, true, false); err != nil {
 		t.Fatal(err)
 	}
 	candidateInfo, err := os.Stat(candidate)
@@ -560,7 +716,7 @@ func TestNativeImportDelayedPublicationCannotOverwriteSuccessor(t *testing.T) {
 	imported := makeDB(7)
 	successorPath := makeDB(9)
 	successorSpool := filepath.Join(t.TempDir(), "successor.ltx")
-	if _, err := encodeImportedSQLite(t.Context(), successorPath, successorSpool, true); err != nil {
+	if _, err := encodeImportedSQLite(t.Context(), successorPath, successorSpool, true, false); err != nil {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(successorSpool)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -101,12 +102,20 @@ type AsyncCommitter interface {
 	CommitAsync(ctx context.Context, scope cell.Scope, epoch uint64, segment []byte, base uint64) <-chan error
 }
 
+var errCommitResponseUncertain = errors.New("sqlcapture: commit response uncertain")
+
 // CommitAsync submits a pipelined commit and resolves the channel on ack. base
-// is the first txid of this pipeline epoch; the owner initializes the scope's
+// is the first outstanding txid of this pipeline; the owner initializes the scope's
 // ordering baseline from it on the first request.
 func (c *HTTPCommitter) CommitAsync(ctx context.Context, scope cell.Scope, epoch uint64, segment []byte, base uint64) <-chan error {
 	out := make(chan error, 1)
-	go func() { out <- c.commit(ctx, scope, epoch, segment, true, base) }()
+	go func() {
+		err := c.commit(ctx, scope, epoch, segment, true, base)
+		if ctx.Err() == nil && errors.Is(err, errCommitResponseUncertain) {
+			err = c.commit(ctx, scope, epoch, segment, true, base)
+		}
+		out <- err
+	}()
 	return out
 }
 
@@ -190,11 +199,17 @@ func (c *HTTPCommitter) commitReader(ctx context.Context, scope cell.Scope, epoc
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if pipelined {
+			return errors.Join(errCommitResponseUncertain, err)
+		}
 		return err
 	}
 	defer resp.Body.Close()
 	response, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
+		if pipelined {
+			return errors.Join(errCommitResponseUncertain, err)
+		}
 		return err
 	}
 	status := resp.StatusCode
@@ -202,7 +217,11 @@ func (c *HTTPCommitter) commitReader(ctx context.Context, scope cell.Scope, epoc
 		if status == http.StatusConflict {
 			c.setCaptureEpoch(scope, 0)
 		}
-		return fmt.Errorf("sqlcapture: commit status %d: %s", status, response)
+		err := fmt.Errorf("sqlcapture: commit status %d: %s", status, response)
+		if pipelined && status >= 500 {
+			return errors.Join(errCommitResponseUncertain, err)
+		}
+		return err
 	}
 	var result struct {
 		Mode string `json:"mode"`

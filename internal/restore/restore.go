@@ -6,6 +6,8 @@ package restore
 
 import (
 	"bytes"
+	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -53,14 +55,22 @@ func ApplyFile(dest string, segments [][]byte) (uint32, error) {
 // publishing it by rename. finalize must close its handles and checkpoint any
 // WAL before returning. On failure the previous destination stays untouched.
 func ApplyFileWithFinalize(dest string, segments [][]byte, finalize func(string, uint64) error) (uint32, error) {
-	ix, err := IndexChain(segments)
-	if err != nil {
-		return 0, err
-	}
-	pageSize, commit, watermark := ix.PageSize, ix.Commit, ix.Watermark
-	imageBytes := int64(commit) * int64(pageSize)
+	commit, _, err := ApplyFileReaders(dest, segmentReaders(segments), finalize)
+	return commit, err
+}
+
+// ApplyFileReaders streams snapshot and delta pages into a private image and
+// returns the page count and TXID of the published cut. The caller owns the
+// readers. Only decoder/coverage metadata and a bounded write run are retained.
+func ApplyFileReaders(dest string, readers []io.Reader, finalize func(string, uint64) error) (uint32, uint64, error) {
+	return ApplyFileSequential(dest, selectedDecoders(readers), finalize)
+}
+
+// ApplyFileSequential consumes an ordered restore plan. The iterator can open
+// just the current segment and close it as soon as its pages have been applied.
+func ApplyFileSequential(dest string, segments iter.Seq2[*ltx.NativeDecoder, error], finalize func(string, uint64) error) (uint32, uint64, error) {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	// Build the image in a sibling temp file and rename it into place. A failed
 	// restore must never leave a truncated/partial database at dest: the next
@@ -68,18 +78,12 @@ func ApplyFileWithFinalize(dest string, segments [][]byte, finalize func(string,
 	// image would silently serve zero/old pages.
 	tmp, err := os.CreateTemp(filepath.Dir(dest), filepath.Base(dest)+".tmp-*")
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	tmpName := tmp.Name()
 	discard := func() {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-	}
-	// Write pages at their offsets instead of allocating a commit*pageSize
-	// buffer. Truncate first so missing pages stay zero-filled (sparse file).
-	if err := tmp.Truncate(imageBytes); err != nil {
-		discard()
-		return 0, err
 	}
 	// Coalesce contiguous pages into bounded write runs. A per-page WriteAt
 	// would issue one syscall per 4KiB page; a 1MiB run keeps memory bounded
@@ -96,74 +100,81 @@ func ApplyFileWithFinalize(dest string, segments [][]byte, finalize func(string,
 		runOff = -1
 		return err
 	}
-	for pg := uint64(1); pg <= uint64(commit); pg++ {
-		data, err := ix.Page(uint32(pg))
-		if err != nil {
-			discard()
-			return 0, err
-		}
-		p := ltx.WALPage{PageNo: uint32(pg), Data: data}
-		off := (int64(p.PageNo) - 1) * int64(pageSize)
+	cut, err := walkChain(segments, func(p ltx.WALPage) error {
+		off := int64(p.PageNo-1) * int64(len(p.Data))
 		if runOff < 0 {
 			runOff = off
 		}
 		if off != runOff+int64(len(run)) || len(run)+len(p.Data) > cap(run) {
 			if err := flush(); err != nil {
-				discard()
-				return 0, err
+				return err
 			}
 			runOff = off
 		}
 		run = append(run, p.Data...)
+		return nil
+	})
+	if err != nil {
+		discard()
+		return 0, 0, err
 	}
+	commit, watermark := cut.Commit, cut.MaxTXID
+	imageBytes := int64(commit) * int64(cut.PageSize)
 	if err := flush(); err != nil {
 		discard()
-		return 0, err
+		return 0, 0, err
+	}
+	if err := tmp.Truncate(imageBytes); err != nil {
+		discard()
+		return 0, 0, err
 	}
 	if err := syncFile(tmp); err != nil {
 		discard()
-		return 0, err
+		return 0, 0, err
 	}
 	if err := tmp.Chmod(0o644); err != nil {
 		discard()
-		return 0, err
+		return 0, 0, err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return 0, err
+		return 0, 0, err
 	}
 	if finalize != nil {
 		if err := finalize(tmpName, watermark); err != nil {
 			for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 				_ = os.Remove(tmpName + suffix)
 			}
-			return 0, err
+			return 0, 0, err
 		}
 		image, err := os.OpenFile(tmpName, os.O_RDWR, 0)
 		if err != nil {
 			_ = os.Remove(tmpName)
-			return 0, err
+			return 0, 0, err
 		}
 		syncErr := syncFile(image)
 		closeErr := image.Close()
 		if syncErr != nil {
 			_ = os.Remove(tmpName)
-			return 0, syncErr
+			return 0, 0, syncErr
 		}
 		if closeErr != nil {
 			_ = os.Remove(tmpName)
-			return 0, closeErr
+			return 0, 0, closeErr
 		}
 	}
 	// The old WAL/SHM belong to the file being replaced. Remove them after the
 	// replacement is durable but before the rename, so a crash can never pair a
 	// stale WAL with the new image.
 	for _, suffix := range []string{"-wal", "-shm"} {
-		_ = os.Remove(dest + suffix)
+		if err := os.Remove(dest + suffix); err != nil && !os.IsNotExist(err) {
+			_ = os.Remove(tmpName)
+			return 0, 0, err
+		}
 	}
 	if err := os.Rename(tmpName, dest); err != nil {
 		_ = os.Remove(tmpName)
-		return 0, err
+		return 0, 0, err
 	}
 	// Make the rename durable; failure here is not fatal because the image bytes
 	// themselves are already synced and the caller only needs the file readable.
@@ -181,7 +192,7 @@ func ApplyFileWithFinalize(dest string, segments [][]byte, finalize func(string,
 			break
 		}
 	}
-	return commit, nil
+	return commit, watermark, nil
 }
 
 // Compact produces one native snapshot from a complete restore chain. The

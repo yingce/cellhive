@@ -41,10 +41,6 @@ type D1TableStats struct {
 	RowsEstimate int    `json:"rows_estimate"` // leaf cells; approximate
 }
 
-// cellstoreInternalTables are the platform tables that live in every cell and
-// are not part of the tenant database.
-var cellstoreInternalTables = map[string]bool{"kv": true, "cell_meta": true}
-
 // Stats summarizes a D1 database. It reads only PRAGMAs, sqlite schema and (on
 // request) the dbstat virtual table; it never scans user rows, so it is safe to
 // expose to operators without a capture/proof round trip.
@@ -94,7 +90,7 @@ func (s *Store) Stats(ctx context.Context, ns, db string, opts D1StatsOptions) (
 	names := make([]string, 0, len(all))
 	for _, t := range all {
 		switch {
-		case t.typ == "table" && !cellstoreInternalTables[t.name] && !strings.HasPrefix(t.name, "sqlite_"):
+		case t.typ == "table" && !cellstore.ReservedD1Name(t.name) && !strings.HasPrefix(strings.ToLower(t.name), "sqlite_"):
 			st.Tables++
 			names = append(names, t.name)
 		case t.typ == "index":

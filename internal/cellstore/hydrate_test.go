@@ -32,10 +32,10 @@ func TestHydrateOnFirstOpen(t *testing.T) {
 		}
 		defer db.Close()
 		if _, err := db.Exec(`
-			CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB NOT NULL, meta BLOB, updated_ms INTEGER NOT NULL);
-			CREATE TABLE cell_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
-			INSERT INTO kv(key, value, updated_ms) VALUES ('k','v',0);
-			INSERT INTO cell_meta(k, v) VALUES ('txid','7');`); err != nil {
+			CREATE TABLE _cf_kv (key TEXT PRIMARY KEY, value BLOB NOT NULL, meta BLOB, updated_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL DEFAULT 0);
+			CREATE TABLE _cf_cell_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+			INSERT INTO _cf_kv(key, value, updated_ms) VALUES ('k','v',0);
+			INSERT INTO _cf_cell_meta(k, v) VALUES ('txid','7');`); err != nil {
 			return err
 		}
 		return nil

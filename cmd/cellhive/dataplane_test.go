@@ -125,3 +125,37 @@ func TestDataPlaneHelpAndArity(t *testing.T) {
 		}
 	}
 }
+
+func TestD1MigrationsApplySendsOnlyPendingFiles(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"0001.sql", "0002.sql"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("SELECT 1"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var posts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if r.URL.Query().Get("table") != "history" {
+				t.Error("incorrect migration table")
+			}
+			io.WriteString(w, `{"migrations":[{"name":"0001.sql"}]}`)
+			return
+		}
+		var migration struct{ Name, Table string }
+		if err := json.NewDecoder(r.Body).Decode(&migration); err != nil || migration.Table != "history" {
+			t.Errorf("migration=%v err=%v", migration, err)
+		}
+		posts = append(posts, migration.Name)
+		io.WriteString(w, `{"applied":true}`)
+	}))
+	defer srv.Close()
+	t.Setenv("CELLHIVE_CONTROL_URL", srv.URL)
+	t.Setenv("CELLHIVE_ROOT_KEY", testRootKey)
+	if _, _, err := executeRoot(t, "d1", "migrations", "apply", "acme", "DB", "--directory", dir, "--table", "history"); err != nil {
+		t.Fatal(err)
+	}
+	if len(posts) != 1 || posts[0] != "0002.sql" {
+		t.Fatal(posts)
+	}
+}

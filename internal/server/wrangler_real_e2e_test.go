@@ -12,6 +12,7 @@ import (
 	"cellhive/internal/cellstore"
 	"cellhive/internal/control"
 	"cellhive/internal/queue"
+	"cellhive/internal/workflow"
 )
 
 // Run with CELLHIVE_WRANGLER_BIN=/absolute/path/to/wrangler/bin/wrangler.js.
@@ -42,6 +43,7 @@ func TestStockWranglerControlE2E(t *testing.T) {
 	if _, err := s.Control.Deploy(t.Context(), "acme", "web", control.DeploySpec{BundleSHA: strings.Repeat("a", 64), Bindings: []control.Binding{{Type: "workflow", Name: "flow", ID: "flow", ClassName: "Flow"}}}, "e2e"); err != nil {
 		t.Fatal(err)
 	}
+	claimSeededScope(t, s, workflow.Scope("acme", "flow"))
 	if _, err := s.Workflows.Create(t.Context(), "acme", "flow", "run-one", []byte(`{"hello":"世界"}`)); err != nil {
 		t.Fatal(err)
 	}

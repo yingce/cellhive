@@ -89,6 +89,16 @@ func TestCOSLargeSQLiteStreaming(t *testing.T) {
 	}()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "source.db")
+	partialQuery := os.Getenv("CELLHIVE_COS_PARTIAL_QUERY") == "1"
+	if partialQuery {
+		// The paged query opens the restored image as a native host cell.
+		sourceStore, err := cellstore.New(filepath.Join(dir, "source-store"))
+		must(err)
+		sourceCell, err := sourceStore.Cell(ctx, scope)
+		must(err)
+		src = sourceCell.Path
+		must(sourceStore.Close())
+	}
 	spool := filepath.Join(dir, "snapshot.ltx")
 	hashPath := filepath.Join(dir, "pages.sha256")
 	phase := time.Now()
@@ -284,7 +294,7 @@ func TestCOSLargeSQLiteStreaming(t *testing.T) {
 	report("cold_start_begin")
 	coldStarted := time.Now()
 	var cut uint64
-	if os.Getenv("CELLHIVE_COS_PARTIAL_QUERY") != "1" {
+	if !partialQuery {
 		cut, err = remote.ProvenWatermark(ctx, scope, 2)
 		must(err)
 		if cut != 42 {
@@ -300,14 +310,14 @@ func TestCOSLargeSQLiteStreaming(t *testing.T) {
 		t.Fatalf("index cut=%d", cut)
 	}
 	report("cold_page_index")
-	if os.Getenv("CELLHIVE_COS_PARTIAL_QUERY") == "1" {
+	if partialQuery {
 		// Use the production cellstore open path, including migration and
 		// restore-TXID adoption; no background full hydration in this measurement.
 		coldStore, e := cellstore.New(filepath.Join(dir, "cold-store"))
 		must(e)
 		defer coldStore.Close()
 		coldStore.Paged = func(context.Context, cell.Scope, string) (pagedvfs.Source, bool, error) {
-			return largeWatermarkedSource{pageSource{pf: pf}}, true, nil
+			return &largeWatermarkedSource{pageSource{pf: pf}}, true, nil
 		}
 		coldStore.PagedHydrateMBPS = 0
 		coldCell, e := coldStore.Cell(ctx, scope)

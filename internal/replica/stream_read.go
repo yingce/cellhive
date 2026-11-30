@@ -4,8 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"iter"
+
+	"cellhive/internal/bucket"
 	"sync"
 
 	"cellhive/internal/cell"
@@ -118,6 +122,82 @@ func (m *Manager) OpenRestoreChain(ctx context.Context, s cell.Scope, epoch uint
 		refs[i] = NativeFileRef{f.key, f.min, f.max}
 	}
 	return m.OpenNativeFiles(ctx, refs)
+}
+
+// RestoreFile streams a verified full image to dest, returning its published
+// TXID. finalize may fence or update the private image before publication.
+func (m *Manager) RestoreFile(ctx context.Context, s cell.Scope, epoch uint64, dest string, finalize func(string, uint64) error) (uint64, error) {
+	var cut uint64
+	err := retryRestoreRead(ctx, func() (bool, error) {
+		plan, err := m.nativeRestorePlan(ctx, s, epoch)
+		if err != nil {
+			return true, err
+		}
+		reading := true
+		_, cut, err = restore.ApplyFileSequential(dest, m.restoreDecoders(ctx, plan), func(path string, watermark uint64) error {
+			reading = false
+			if finalize != nil {
+				return finalize(path, watermark)
+			}
+			return nil
+		})
+		return reading, err
+	})
+	return cut, err
+}
+
+// restoreDecoders bounds full-image restores to one live body per plan,
+// including local-cache file descriptors. Each selected file is decoded once.
+func (m *Manager) restoreDecoders(ctx context.Context, plan []epochFile) iter.Seq2[*ltx.NativeDecoder, error] {
+	return func(yield func(*ltx.NativeDecoder, error) bool) {
+		release, err := acquireNativeRead(ctx)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		defer release()
+		objects := m.resourceObjects()
+		// A longer snapshot at another level may supersede the selected L9.
+		// Check the original input CRCs, then materialize from the newest snapshot.
+		base := 0
+		for i := len(plan) - 1; i > 0; i-- {
+			if plan[i].min == 1 {
+				base = i
+				break
+			}
+		}
+		for i, f := range plan {
+			body, _, _, hit, err := m.openCachedNative(ctx, f.key)
+			if err == nil && !hit {
+				body, _, _, err = objects.OpenReader(ctx, f.key)
+				if errors.Is(err, bucket.ErrNotSupported) {
+					body, _, _, err = openNativeRanges(ctx, objects, f.key)
+				}
+			}
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			d, err := ltx.NewNativeDecoder(bufio.NewReaderSize(body, 64<<10))
+			if err == nil && (d.Header.MinTXID != f.min || d.Header.MaxTXID != f.max) {
+				err = fmt.Errorf("replica: source range/header mismatch: %s", f.key)
+			}
+			if err == nil && i < base {
+				for err == nil {
+					_, err = d.ReadPage()
+				}
+				if err == io.EOF {
+					body.Close()
+					continue
+				}
+			}
+			next := yield(d, err)
+			body.Close()
+			if !next || err != nil {
+				return
+			}
+		}
+	}
 }
 
 // ProvenWatermark verifies full native integrity and final page coverage while

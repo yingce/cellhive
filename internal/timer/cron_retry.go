@@ -48,7 +48,7 @@ func (s *Store) retryCron(ctx context.Context, t Timer, now, expires int64, mem 
 		}
 		_, err := s.cell.Tx(ctx, func(tx *sql.Tx) error {
 			// Retain token only for deduplication, not enough information to replay.
-			result, err := tx.ExecContext(ctx, `UPDATE timers SET due_ms=?, occurrence='' WHERE token=?`, retryAt, t.Token)
+			result, err := tx.ExecContext(ctx, `UPDATE _cf_timers SET due_ms=?, occurrence='' WHERE token=?`, retryAt, t.Token)
 			if err != nil {
 				return err
 			}
@@ -59,7 +59,7 @@ func (s *Store) retryCron(ctx context.Context, t Timer, now, expires int64, mem 
 			if changed != 1 {
 				return sql.ErrNoRows
 			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO timer_retry(token,attempt,retry_after_ms) VALUES(?,-1,?) ON CONFLICT(token) DO UPDATE SET attempt=-1,retry_after_ms=excluded.retry_after_ms`, t.Token, retryAt)
+			_, err = tx.ExecContext(ctx, `INSERT INTO _cf_timer_retry(token,attempt,retry_after_ms) VALUES(?,-1,?) ON CONFLICT(token) DO UPDATE SET attempt=-1,retry_after_ms=excluded.retry_after_ms`, t.Token, retryAt)
 			return err
 		})
 		if err == nil {

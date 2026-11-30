@@ -4,6 +4,17 @@ _更新：2026-11-15；历史验收按日期列出。当前数据安全修复已
 
 历史问题、逐轮修复与旧阶段清单已移到 [历史记录](archive/known-issues-history-2026-11-10.md)。其中“待实现/验证中”只描述当时状态，不应直接作为当前任务；归档也不等于把未核实事项自动关闭。设计契约见 [decisions](decisions.md)，产品边界见 [compatibility matrix](compatibility-matrix.md)。
 
+## Workflow 步骤提前重试（本地）
+
+在退避期间收到事件可导致实例提前派发。新写入的重试记录保存绝对截止时间，提前派发时用原时间重新挂起；历史记录缺少该字段，升级时默认值为 0。
+
+## 2026-11-27 宿主 SQLite 移除事务水位表（本地）
+
+默认持久化模式使用完整的已验证镜像冷恢复。旧库需要停写并转换，新旧格式不在同一条在线复制链上混写。历史 LTX 保留给旧版本恢复。冷恢复先处理该 scope 已接受的上传，再逐段校验并写入临时 SQLite 文件，通过最终校验和 owner 检查后发布。磁盘需容纳完整临时镜像，暂不提供分页冷启动。只有精确匹配初始结构且无任何记录的原生 KV 可在无复制链时重开。
+
+固定工作量测试（单 writer，256 笔，三轮中位数）中，KV 的 WAL 写入从 3,205,424 字节降至 2,150,704，D1 从 4,321,944 降至 3,267,224。单请求一组时吞吐亦下降；这些数据仅覆盖本地测试。新模式验证提交边界和恢复数据的工作量与元数据写放大分别计量。
+
+
 ## 2026-11-26 KV/R2 delete ack 连接复用（已部署 GZ / SG / USW user-runtime）
 
 - Worker `KV.delete`、`R2.delete`、`R2.abort` 成功后未读取确认响应体，与 PUT 同一根因：workerd HTTP/1 连接不能回池。现已完整消费确认响应；不修改授权、owner/epoch 或持久化确认。
@@ -123,7 +134,7 @@ USW `agent-1` 保留旧 control SQLite、而 `agent-0` 为有效 owner 时，后
 ## 当前限制与上线边界
 
 1. **发布范围**：本节历史本地验收不等于所有区域已上线；USW control-reader 的已知发布状态见上段。SG 未在本次发布中变更，其他修改和时点不能从单个 release 记录类推。
-2. **离线迁移**：旧 LTX/固定 e1/旧 R2 sidecar 与新布局不混跑；数据库按 SQLite export/import 迁移。COS raw assets 需要空目标重传或停服清理后重传，仅重发同内容版本仍会命中旧 token。
+2. **离线迁移**：旧 LTX/固定 e1/旧 R2 sidecar 与新布局不混跑；数据库按 SQLite export/import 迁移。COS raw assets 需要空目标重传或停服清理后重传，仅重发同内容版本仍会命中旧 token。 已采用现行 LTX 布局且仅含旧宿主 SQLite 格式时，见 [一次停服迁移](operations.md#sqlite-单次离线切换)。
 3. **COS assets 读取**：不再直接预签名物理对象，走 authenticated agent 点读并返回逻辑 Content-Length，保留 runtime 小文件缓存。增加了首次读取对 agent 的依赖，未声称性能提升。
 4. **R2 旧正文回收**：不可变版本保留以保护进行中的读取及签名 URL；安全在线版本 GC 尚未实现，物理占用可能大于逻辑 usage。见 [对象发布报告](reports/2026-11-10-object-publication-fixes.md)。
 5. **provider 边界**：MinIO/S3 控制记录以条件 PUT tombstone 适配，不能据此声称原始条件 DELETE 可用；不支持的条件物理删除不可降级为无条件删除。COS/OSS 使用原生追加权威记录，其他桶仍需逐桶探针。见 [OSS/MinIO 报告](reports/2026-11-10-oss-minio-acceptance.md)。
@@ -256,6 +267,7 @@ SG 约 172 秒采样记录两台 agent 合计 15099 次 GET 类操作；未观�
 
 已补充事务 outbox、Cron/清理共享 deadline 和真实 workerd 验收脚本；待发布 outbox 暂缓驱逐，但不阻挡其他干净 cell。此前 Redis owner/KV 恢复演练不等于全部定时业务验收。见 [设计](superpowers/specs/2026-11-24-redis-scheduling-completion.md)，当前范围及验证结果见 [调度报告](reports/2026-11-24-redis-scheduling.md)，未部署生产。
 
+- 普通 fleet 提交要求 follower fsync，无可用 follower 时暂停成功确认。auto 回退的本地 spool 可抵抗进程重启，上传前整盘丢失仍有数据风险。spool→fleet 切换时先补齐业务和控制 cell 的前序段。
 - 2026-11-24 完整 E2E 新发现并本地修复启动 upload-spool 顺序：旧异步重放可能晚于接管/恢复，导致 SQLite 恢复旧桶切点后落后于上传尾部。改为恢复前严格同步重放，失败/损坏/历史 quarantine 阻断启动并保留文件。默认/object、Redis、Kvrocks 六套矩阵及故障验收进展见 [调度报告](reports/2026-11-24-redis-scheduling.md)。尚未部署生产。
 
 - 2026-11-24 shared 即时接管已补齐：到期提示确认 owner 已死后走原恢复/CAS 门禁，失败提示条件重试；live owner 和 retired 防护保持。禁用分钟级扫描对本次验收的贡献（周期 10 分钟）后，Redis/Kvrocks 后端恢复并重启 agent 至 Queue/Alarm 完成分别约 3/2 秒；本地单次小规模结果，未部署生产，非生产 SLO。见 [调度报告](reports/2026-11-24-redis-scheduling.md)。
@@ -263,7 +275,7 @@ SG 约 172 秒采样记录两台 agent 合计 15099 次 GET 类操作；未观�
 - 2026-11-24 配置已收敛为 `CELLHIVE_COORDINATION_BACKEND=redis://...` / `rediss://...` 自动启用共享调度，无独立 SCHEDULE_MODE。namespace 从 bucket 配置生成，旧实验 region 的 binding 不自动迁移；旧拆分环境项会报错而非静默忽略。Redis/Kvrocks 单参数业务调度、快速故障恢复、双进程恢复及默认 object Bindings 验收通过，详见 [协调报告](reports/2026-11-24-redis-authority.md)。未部署生产。
 
 - 2026-11-24：已切换本机常驻 Compose，保留原 MinIO/数据卷；KV、Queue 重试、Cron、Alarm 和持久卷重启验证通过。当时 GZ 切换按用户要求暂停；后续已完成 GZ revision 7 发布，见下文。见 [本地部署记录](reports/2026-11-24-local-redis-compose.md)。
-- 同日本机改为双 agent fleet，独立卷并验证实际 follower 确认；仍为同一宿主机，不能抵抗宿主机故障。无 peer 时按现有协议先落本地 spool。
+- 同日本机改为双 agent fleet，独立卷并验证实际 follower 确认；仍为同一宿主机，不能抵抗宿主机故障。此次已部署版本无 peer 时先落本地 spool。
 
 - GZ 使用集群内单实例持久 Redis，AOF always/noeviction；未使用可能回退已确认版本的托管 Redis 副本提升。节点失联不得强删 Redis Pod/强挂卷。最终版本两个 agent 启动时连接 Redis 被拒绝，各重启一次后恢复；稳定性观察与剩余遥测告警见发布记录。
 
@@ -316,3 +328,7 @@ Redis review 后续优化与 invocation 日志诊断已随源码 `8fa81f58` 部�
 ## 2026-11-25 平台 JS 修复（本机已部署，云端未部署）
 
 Tail 引用残留与 ring 共享预算、R2 平台 JS 全量缓冲、共享 trace、Assets binding HEAD/GET 全量读取已在本地修复并通过回归；`23d6821f` 已推送并部署本机 Compose，云端未发布，见 [本机发布记录](reports/2026-11-25-platform-js-local-release.md)。R2 agent 的 Snapshot.Get/GetRange 聚合路径本轮未改，不宣称端到端零缓冲或线上 OOM 已验证。实现、真实 workerd 测试与范围见 [验收记录](reports/2026-11-25-platform-js-memory-trace-fixes.md)；契约见 decisions.md 同日条目。
+
+2026-11-29 follower 的活跃 peer-spool 增加按桶覆盖回收和每会话写入上限（本地修订，未部署）。持续无法证明桶覆盖时会施加背压；多个会话共享节点磁盘，每会话上限不等于节点磁盘配额。
+
+2026-11-30 本机 Compose 停写迁移演练未通过。两个 agent 正常交还 26 个 owner。对本机 MinIO 与 Redis 的独立停写副本执行 prepare，枚举 811 个 scope，处理 21 个后因旧 timer 索引结构停止。独立冷恢复抽查还复现了旧 outbox、Queue 索引以及 Queue 与 timer 共用触发器的兼容问题。首次演练在 prepare 停止，未进入 apply 或切流。原栈使用原数据恢复服务。 后续隔离复测中，两个节点备份的 104 个宿主 SQLite 导出均通过转换与完整性检查，逐表核对 575 张表中的 50,981 行。旧 Queue 和 timer 共库的样本通过历史消息领取、确认及新 timer 到期测试。 整桶隔离复测已通过 prepare、apply 和第二次 apply，811 个 scope 中 104 个转换，其余 707 个保留原镜像。对 104 个转换前后的桶镜像核对 50,981 行，两个空盘 fleet 节点启动后通过 API 读回 83 个既有 KV 值，领取并确认既有 Queue 消息。此轮使用本机 MinIO 与 Redis 停写备份的副本，尚未切流。 该副本的 22 个 D1 和 1 个控制库保留了旧名 timer 表，核对三张表 timers、timer_retry、fired 均为空。三个既有 timer outbox 计数均为 1/1，已确认。此样本不覆盖这些库带待触发记录的情况。

@@ -39,7 +39,11 @@ func (c *Cell) SeedContinuation(ctx context.Context, cut uint64, publish func(lt
 	// checkpoint. Capture starts its cursor after these writes, so the pages
 	// have to travel in this object or the next delta is applied to a base
 	// that never contained them.
-	if _, err := c.DB.ExecContext(ctx, "INSERT OR REPLACE INTO cell_meta(k,v) SELECT k,v FROM cell_meta WHERE k='txid'"); err != nil {
+	meta, err := metadataTable(ctx, c.DB)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := c.DB.ExecContext(ctx, "INSERT OR REPLACE INTO "+meta+"(k,v) SELECT k,v FROM "+meta+" WHERE k='txid'"); err != nil {
 		return 0, err
 	}
 	if err := writeRestoreTXID(ctx, c.DB, cut+1); err != nil {

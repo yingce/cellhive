@@ -340,9 +340,18 @@ func ScopeAttrs(ns, kind, name, scope string) []attribute.KeyValue {
 	return attrs
 }
 
+// RemoteLink carries the producer context for one linked span.
+type RemoteLink struct {
+	TraceID    string            `json:"trace_id"`
+	SpanID     string            `json:"span_id"`
+	Flags      uint32            `json:"flags"`
+	Attributes map[string]string `json:"attributes"`
+}
+
 // RemoteSpan is one span reported by a JS platform component (workerd cannot
 // run the OTel SDK). IDs are hex W3C ids; status 0=unset 1=ok 2=error.
 type RemoteSpan struct {
+	Links         []RemoteLink      `json:"links"`
 	TraceID       string            `json:"trace_id"`
 	SpanID        string            `json:"span_id"`
 	ParentSpanID  string            `json:"parent_span_id"`
@@ -389,7 +398,20 @@ func Ingest(ctx context.Context, spans []RemoteSpan) {
 		}
 		spanCtx := trace.ContextWithSpanContext(ctx, parentSC)
 		spanCtx = context.WithValue(spanCtx, reportedSpanIDKey{}, reportedSpanIDs{trace: tid, span: sid})
+		var links []trace.Link
+		for _, l := range s.Links {
+			sc, ok := spanContext(l.TraceID, l.SpanID)
+			if !ok {
+				continue
+			}
+			var attrs []attribute.KeyValue
+			for k, v := range l.Attributes {
+				attrs = append(attrs, attribute.String(k, v))
+			}
+			links = append(links, trace.Link{SpanContext: sc.WithTraceFlags(trace.TraceFlags(l.Flags)).WithRemote(true), Attributes: attrs})
+		}
 		_, span := tr.Start(spanCtx, s.Name,
+			trace.WithLinks(links...),
 			trace.WithSpanKind(spanKind(s.Kind)),
 			trace.WithTimestamp(start),
 			trace.WithAttributes(attrs...))

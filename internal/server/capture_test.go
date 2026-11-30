@@ -59,6 +59,16 @@ func TestKVCaptureReplicatesAndRestores(t *testing.T) {
 		Store: srv.Store, Committer: replicaCommitter{rep: rep}, AutoSnapshot: true,
 		Owner: func(context.Context, cell.Scope) (bool, uint64, error) { return true, 1, nil },
 	}
+	scope := cell.Scope{Namespace: "acme", Class: "__kv__", ID: "default"}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, sc := range []cell.Scope{scope, control.Scope()} {
+			if err := srv.Capture.Drop(ctx, sc); err != nil {
+				t.Errorf("stop capture %s: %v", sc, err)
+			}
+		}
+	}()
 	h := srv.Handler()
 	tok, err := testBindingJWT(srv, scopedtoken.Claims{Namespace: "acme", Kind: "kv", Name: "KV"})
 	if err != nil {
@@ -73,7 +83,6 @@ func TestKVCaptureReplicatesAndRestores(t *testing.T) {
 	}
 
 	// Restore the scope from the bucket and read the value back.
-	scope := cell.Scope{Namespace: "acme", Class: "__kv__", ID: "default"}
 	segs, err := rep.Restore(context.Background(), scope, 1)
 	if err != nil || len(segs) == 0 {
 		t.Fatalf("restore segments = %d, %v", len(segs), err)
@@ -92,7 +101,7 @@ func TestKVCaptureReplicatesAndRestores(t *testing.T) {
 	}
 	defer db.Close()
 	var val string
-	if err := db.QueryRow("SELECT value FROM kv WHERE key='k'").Scan(&val); err != nil {
+	if err := db.QueryRow("SELECT value FROM _cf_kv WHERE key='k'").Scan(&val); err != nil {
 		t.Fatalf("query restored kv: %v", err)
 	}
 	if val != "hello" {

@@ -33,7 +33,11 @@ func (s *Store) validateLocal(ctx context.Context, sc cell.Scope, path string, i
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	var text string
-	if err := db.QueryRowContext(ctx, `SELECT v FROM cell_meta WHERE k='txid'`).Scan(&text); err != nil {
+	meta, err := metadataTable(ctx, db)
+	if err != nil {
+		return err
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM `+meta+` WHERE k='txid'`).Scan(&text); err != nil {
 		return fmt.Errorf("cellstore: read local txid %s: %w", sc, err)
 	}
 	local, err := strconv.ParseUint(text, 10, 64)

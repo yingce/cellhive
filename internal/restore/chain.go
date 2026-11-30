@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"iter"
 	"sort"
 
 	"cellhive/internal/ltx"
@@ -66,68 +67,106 @@ func selectNativeChain(headers []ltx.NativeHeader) ([]int, uint64, error) {
 // A contiguous TXID range is insufficient: every final non-lock database page
 // must be present. Memory is bounded by page identities, not database bytes.
 func ValidateChain(segments [][]byte) error {
+	_, err := ValidateChainReaders(segmentReaders(segments))
+	return err
+}
+
+func segmentReaders(segments [][]byte) []io.Reader {
 	readers := make([]io.Reader, len(segments))
 	for i, raw := range segments {
 		readers[i] = bytes.NewReader(raw)
 	}
-	_, err := ValidateChainReaders(readers)
-	return err
+	return readers
 }
 
 // ValidateChainReaders validates a native chain without retaining input bodies.
 // The caller owns and must close all input streams. Returns the proven cut.
 func ValidateChainReaders(readers []io.Reader) (uint64, error) {
-	headers := make([]ltx.NativeHeader, len(readers))
-	decoders := make([]*ltx.NativeDecoder, len(readers))
-	for i, r := range readers {
-		d, err := ltx.NewNativeDecoder(r)
+	cut, err := walkChain(selectedDecoders(readers), nil)
+	return cut.MaxTXID, err
+}
+
+func selectedDecoders(readers []io.Reader) iter.Seq2[*ltx.NativeDecoder, error] {
+	return func(yield func(*ltx.NativeDecoder, error) bool) {
+		headers := make([]ltx.NativeHeader, len(readers))
+		decoders := make([]*ltx.NativeDecoder, len(readers))
+		for i, r := range readers {
+			d, err := ltx.NewNativeDecoder(r)
+			if err != nil {
+				yield(nil, fmt.Errorf("restore: native header %d: %w", i, err))
+				return
+			}
+			decoders[i], headers[i] = d, d.Header
+		}
+		order, _, err := selectNativeChain(headers)
 		if err != nil {
-			return 0, fmt.Errorf("restore: native header %d: %w", i, err)
+			yield(nil, err)
+			return
 		}
-		decoders[i], headers[i] = d, d.Header
+		for _, i := range order {
+			if !yield(decoders[i], nil) {
+				return
+			}
+			decoders[i] = nil
+		}
 	}
-	order, watermark, err := selectNativeChain(headers)
-	if err != nil {
-		return 0, err
-	}
+}
+
+// walkChain decodes each selected page once. Until the trailer and final
+// coverage checks succeed, any page delivered to visit is provisional.
+func walkChain(segments iter.Seq2[*ltx.NativeDecoder, error], visit func(ltx.WALPage) error) (ltx.NativeHeader, error) {
+	var cut ltx.NativeHeader
 	pages := make(map[uint32]struct{})
-	var pageSize, commit uint32
-	for _, i := range order {
-		d := decoders[i]
-		if pageSize == 0 {
-			pageSize = d.Header.PageSize
-		} else if pageSize != d.Header.PageSize {
-			return 0, fmt.Errorf("restore: page size mismatch")
+	for d, err := range segments {
+		if err != nil {
+			return ltx.NativeHeader{}, err
 		}
-		if d.Header.Commit < commit {
+		h := d.Header
+		if cut.PageSize == 0 {
+			if !h.IsSnapshot() {
+				return ltx.NativeHeader{}, fmt.Errorf("restore: no native snapshot")
+			}
+		} else {
+			if h.IsSnapshot() || h.MinTXID-1 > cut.MaxTXID || h.MaxTXID <= cut.MaxTXID {
+				return ltx.NativeHeader{}, fmt.Errorf("restore: invalid continuation after %d", cut.MaxTXID)
+			}
+			if cut.PageSize != h.PageSize {
+				return ltx.NativeHeader{}, fmt.Errorf("restore: page size mismatch")
+			}
+		}
+		if h.Commit < cut.Commit {
 			for pg := range pages {
-				if pg > d.Header.Commit {
+				if pg > h.Commit {
 					delete(pages, pg)
 				}
 			}
 		}
-		commit = d.Header.Commit
+		cut = h
 		for {
 			p, err := d.ReadPage()
 			if err == io.EOF {
 				break
 			}
 			if err != nil {
-				return 0, err
+				return ltx.NativeHeader{}, err
 			}
 			pages[p.PageNo] = struct{}{}
+			if visit != nil {
+				if err := visit(p); err != nil {
+					return ltx.NativeHeader{}, err
+				}
+			}
 		}
-		decoders[i] = nil // release this file's validated index before the next file
 	}
-	if pageSize == 0 {
-		return 0, fmt.Errorf("restore: no native snapshot")
+	if cut.PageSize == 0 {
+		return ltx.NativeHeader{}, fmt.Errorf("restore: no native snapshot")
 	}
-	expected := uint64(commit)
-	if uint64(0x40000000)/uint64(pageSize)+1 <= uint64(commit) {
+	expected := uint64(cut.Commit)
+	if uint64(0x40000000)/uint64(cut.PageSize)+1 <= uint64(cut.Commit) {
 		expected--
 	}
 	if uint64(len(pages)) != expected {
-		return 0, fmt.Errorf("restore: incomplete page coverage: have %d want %d", len(pages), expected)
+		return ltx.NativeHeader{}, fmt.Errorf("restore: incomplete page coverage: have %d want %d", len(pages), expected)
 	}
-	return watermark, nil
+	return cut, nil
 }
