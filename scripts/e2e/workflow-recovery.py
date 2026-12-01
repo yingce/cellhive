@@ -165,12 +165,14 @@ try:
     print('INJECT SIGKILL runtime + agent after durable consume, before response; fresh local data directory', flush=True)
     time.sleep(12)
     cold = spawn('cold-agent', 'cell-agent', {
-        'CELLHIVE_NODE_ID': ns+'-cold', 'CELLHIVE_REST_ADDR':f'127.0.0.1:{agent}',
+        'CELLHIVE_NODE_ID': ns+'-cold', 'CELLHIVE_ADVERTISE':f'127.0.0.1:{agent}',
+        'CELLHIVE_PEER_URL':f'http://127.0.0.1:{agent}', 'CELLHIVE_REST_ADDR':f'127.0.0.1:{agent}',
         'CELLHIVE_ADMIN_ADDR':f'127.0.0.1:{admin}', 'CELLHIVE_DATA_DIR':base/'cold-agent',
         'CELLHIVE_BUCKET_DIR':base/'bucket', 'CELLHIVE_DISPATCH_URL':f'http://127.0.0.1:{internal}',
         'CELLHIVE_QUEUE_INTERVAL':'1s', 'CELLHIVE_TIMER_INTERVAL':'1s'})
     wait_for(lambda: request(agent,'/readyz', timeout=2)[0]==200, 'cold agent')
     runtime = start_runtime()
+    wait_for(lambda: request(public, '/ping', headers={'Host':os.environ['E2E_WORKFLOW_HOST']}) == (200,b'ok'), 'cold route')
     result = wait_for(lambda: (s if (s:=status('crash'))['status']=='complete' else None), 'cold recovered event result', seconds=200)
     assert result['output']['payload']['n']==42, result
     assert status('fence')['output']['payload']['n']==7

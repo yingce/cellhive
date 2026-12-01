@@ -150,7 +150,7 @@ make ci            # = bash scripts/ci.sh：gofmt/vet/test/build/js-test/cli-tes
 | `CELLHIVE_BUCKET`（`s3://…`）/ `AWS_ENDPOINT_URL` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_REGION` | 对象存储；本地用 `CELLHIVE_BUCKET_DIR` |
 | `CELLHIVE_DO_RUNTIMES` | do-runtime 列表（DO 放置），如 `do-runtime:8788` |
 | `CELLHIVE_OIDC_JWKS_URL`（+ `_ISSUER`/`_AUDIENCE`） | 可选：admin 用 JWT/OIDC（多租户） |
-| `CELLHIVE_DURABILITY` / `CELLHIVE_BUCKET_WAIT` | ack 姿态；`fleet` 强制 RPO=0 |
+| `CELLHIVE_DURABILITY` | 写确认策略。普通 `fleet` 写等待 follower fsync |
 | `CELLHIVE_BASE_DOMAIN` | 可选：内置 worker 域 `<ns>-<worker>.<base>`，通配符由边缘配置 |
 
 ## 部署顺序（滚动升级）

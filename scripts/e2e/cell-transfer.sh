@@ -13,10 +13,12 @@ for i in $(seq 1 100); do
 done
 e2e_cli cell export "$NS/__kv__/SOURCE" --output "$E2E_BASE/export.sqlite"
 python3 - "$E2E_BASE/export.sqlite" <<'PY'
-import sqlite3,sys
+import os,sqlite3,sys
 with sqlite3.connect(sys.argv[1]) as db:
  assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
- rows=dict(db.execute('SELECT key,value FROM kv'))
+ if os.environ.get('CELLHIVE_CAPTURE_NATIVE', '1') == '1':
+  assert db.execute("SELECT count(*) FROM sqlite_schema WHERE name IN ('_cf_cell_meta','cell_meta')").fetchone()[0] == 0
+ rows=dict(db.execute('SELECT key,value FROM _cf_kv'))
  assert all(rows.get('k'+str(i))==('value-'+str(i)).encode() for i in range(1,101))
 print('PASS SQLite export integrity and100 values')
 PY
@@ -51,7 +53,7 @@ python3 - "$E2E_BASE/reexport.sqlite" <<'PY'
 import sqlite3,sys
 with sqlite3.connect(sys.argv[1]) as db:
  assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
- assert db.execute("SELECT value FROM kv WHERE key='k100'").fetchone()[0]==b'changed'
+ assert db.execute("SELECT value FROM _cf_kv WHERE key='k100'").fetchone()[0]==b'changed'
 print('PASS post-import write and SQLite reexport')
 PY
 # A plain SQLite file models migration input independent of the native LTX

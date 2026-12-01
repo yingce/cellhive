@@ -61,7 +61,7 @@ from pathlib import Path
 for path in Path(sys.argv[1]).glob('n*/cells/*/__kv__/*.db'):
  try:
   db=sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True)
-  print('local KV',path,db.execute("SELECT key,value FROM kv WHERE key='consumed'").fetchall())
+  print('local KV',path,db.execute("SELECT key,value FROM _cf_kv WHERE key='consumed'").fetchall())
   db.close()
  except Exception as error: print('local KV diagnostic error',path,str(error))
 PYDIAG

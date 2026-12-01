@@ -14,7 +14,7 @@ Bucket abstraction (FS / S3 compatible); `POST /v1/internal/commit(_binary)`; pe
 | `CELLHIVE_CAPTURE_GROUPCOMMIT` | `0`→2ms | WAL coalescing window |
 | `CELLHIVE_CAPTURE_PIPELINE` | `0`→8ms | Commit latency threshold; if exceeded, multiple chunks are in flight |
 | `CELLHIVE_CAPTURE` | enabled | `off`/`0`/`false` disable capture = writes are local-only with no replication proof |
-| `CELLHIVE_CELL_WAL_CHECKPOINT` | `64MiB` | Captured cell WAL truncation threshold; `0` disables it |
+| `CELLHIVE_CELL_WAL_CHECKPOINT` | `1MiB` | Captured cell WAL truncation threshold; `0` disables it |
 | `CELLHIVE_UPLOAD_SHARDS` | `0`→NumCPU(≤8) | Parallel bucket upload channels |
 
 

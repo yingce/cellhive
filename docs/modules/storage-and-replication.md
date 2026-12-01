@@ -14,7 +14,7 @@ bucket 抽象（FS / S3 兼容）；`POST /v1/internal/commit(_binary)`；peer `
 | `CELLHIVE_CAPTURE_GROUPCOMMIT` | `0`→2ms | WAL 合并窗口 |
 | `CELLHIVE_CAPTURE_PIPELINE` | `0`→8ms | 提交延迟阈值，超过则多 chunk 在途 |
 | `CELLHIVE_CAPTURE` | 启用 | `off`/`0`/`false` 关闭捕获=写仅本地无复制证明 |
-| `CELLHIVE_CELL_WAL_CHECKPOINT` | `64MiB` | 捕获 cell WAL 截断阈值，`0` 关闭 |
+| `CELLHIVE_CELL_WAL_CHECKPOINT` | `1MiB` | 捕获 cell WAL 截断阈值，`0` 关闭 |
 | `CELLHIVE_UPLOAD_SHARDS` | `0`→NumCPU(≤8) | 并行桶上传通道 |
 
 

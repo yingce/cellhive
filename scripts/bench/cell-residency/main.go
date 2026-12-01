@@ -87,7 +87,7 @@ func main() {
 			must(err)
 			conns = append(conns, conn)
 			var v []byte
-			must(conn.QueryRowContext(ctx, "SELECT value FROM kv WHERE key='key'").Scan(&v))
+			must(conn.QueryRowContext(ctx, "SELECT value FROM _cf_kv WHERE key='key'").Scan(&v))
 		}
 		for _, conn := range conns {
 			must(conn.Close())

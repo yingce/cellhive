@@ -568,7 +568,8 @@ for resource in kv:KV queue:JOBS; do
   retry_capture CLEANUP_STATE cleanup_complete \
     || { compose logs --tail=100 cell-agent >&2 || true; fail "resource cleanup did not complete: $resource"; }
 done
-compose exec -T cell-agent sh -c 'test ! -e /data/state/cells/cleanup/__kv__/physical.db && test ! -e /data/state/cells/cleanup/__queue__/JOBS.db && test -z "$(find /data/bucket/cells/cleanup/__kv__/physical/ltx /data/bucket/cells/cleanup/__queue__/JOBS/ltx -type f -print 2>/dev/null)"' \
+# Native GC preserves the stream retirement boundary after deleting its LTX payloads.
+compose exec -T cell-agent sh -c 'test ! -e /data/state/cells/cleanup/__kv__/physical.db && test ! -e /data/state/cells/cleanup/__queue__/JOBS.db && test -z "$(find /data/bucket/cells/cleanup/__kv__/physical/ltx /data/bucket/cells/cleanup/__queue__/JOBS/ltx -type f ! -path /data/bucket/cells/cleanup/__kv__/physical/ltx/retired.json ! -path /data/bucket/cells/cleanup/__queue__/JOBS/ltx/retired.json -print 2>/dev/null)"' \
   || fail "completed cleanup retained local SQLite or authoritative replica payloads"
 PRESERVED_DLQ=$(admin_api 'http://127.0.0.1:8082/v1/queue/dead-letters?namespace=cleanup&queue=DLQ&direct=1')
 bun "$ROOT/scripts/runtime-operations-check.mjs" preserved "$PRESERVED_DLQ"

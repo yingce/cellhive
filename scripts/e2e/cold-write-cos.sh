@@ -21,6 +21,7 @@
 #   CELLHIVE_E2E_DELETE_APP=0|1 (default 1 for cos, 0 for fs).
 # Credentials are never printed, logged or written; keep `set -x` off.
 set -uo pipefail
+
 set +x
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$ROOT"

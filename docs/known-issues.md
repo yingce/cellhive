@@ -329,6 +329,6 @@ Redis review 后续优化与 invocation 日志诊断已随源码 `8fa81f58` 部�
 
 Tail 引用残留与 ring 共享预算、R2 平台 JS 全量缓冲、共享 trace、Assets binding HEAD/GET 全量读取已在本地修复并通过回归；`23d6821f` 已推送并部署本机 Compose，云端未发布，见 [本机发布记录](reports/2026-11-25-platform-js-local-release.md)。R2 agent 的 Snapshot.Get/GetRange 聚合路径本轮未改，不宣称端到端零缓冲或线上 OOM 已验证。实现、真实 workerd 测试与范围见 [验收记录](reports/2026-11-25-platform-js-memory-trace-fixes.md)；契约见 decisions.md 同日条目。
 
-2026-11-29 follower 的活跃 peer-spool 增加按桶覆盖回收和每会话写入上限（本地修订，未部署）。持续无法证明桶覆盖时会施加背压；多个会话共享节点磁盘，每会话上限不等于节点磁盘配额。
+2026-11-29 follower 的活跃 peer-spool 增加按桶覆盖回收和每会话写入上限。此实现随 `08057394` 部署至 GZ、USW 和 SG。持续无法证明桶覆盖时会施加背压；多个会话共享节点磁盘，每会话上限不等于节点磁盘配额。
 
 2026-11-30 本机 Compose 停写迁移演练未通过。两个 agent 正常交还 26 个 owner。对本机 MinIO 与 Redis 的独立停写副本执行 prepare，枚举 811 个 scope，处理 21 个后因旧 timer 索引结构停止。独立冷恢复抽查还复现了旧 outbox、Queue 索引以及 Queue 与 timer 共用触发器的兼容问题。首次演练在 prepare 停止，未进入 apply 或切流。原栈使用原数据恢复服务。 后续隔离复测中，两个节点备份的 104 个宿主 SQLite 导出均通过转换与完整性检查，逐表核对 575 张表中的 50,981 行。旧 Queue 和 timer 共库的样本通过历史消息领取、确认及新 timer 到期测试。 整桶隔离复测已通过 prepare、apply 和第二次 apply，811 个 scope 中 104 个转换，其余 707 个保留原镜像。对 104 个转换前后的桶镜像核对 50,981 行，两个空盘 fleet 节点启动后通过 API 读回 83 个既有 KV 值，领取并确认既有 Queue 消息。此轮使用本机 MinIO 与 Redis 停写备份的副本，尚未切流。 该副本的 22 个 D1 和 1 个控制库保留了旧名 timer 表，核对三张表 timers、timer_retry、fired 均为空。三个既有 timer outbox 计数均为 1/1，已确认。此样本不覆盖这些库带待触发记录的情况。

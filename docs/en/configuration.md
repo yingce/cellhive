@@ -71,7 +71,6 @@ Static `CELLHIVE_ADMIN_TOKEN` overrides and `CELLHIVE_OIDC_*` authentication are
 | Variable | Default | Purpose |
 |---|---|---|
 | `CELLHIVE_DURABILITY` | `auto` | ack posture: `auto`/`fleet`/`bucket`; `fleet` requires follower fsync and never silently acks |
-| `CELLHIVE_BUCKET_WAIT` | `true` | true=fsync the local spool before ack and upload on the batch interval; a failed spool write waits for that one upload. false=ack on enqueue. `fleet` must be true |
 | `CELLHIVE_LEASE_TTL` | `10s` | owner lease, must be positive |
 | `CELLHIVE_PEER_LATENCY` | `0` | Synthetic one-way latency (load testing, round trip ×2) |
 | `CELLHIVE_PEER_PIPELINE` | `4` | Number of in-flight batches per lane, 1=disable pipelining |
@@ -86,7 +85,7 @@ Static `CELLHIVE_ADMIN_TOKEN` overrides and `CELLHIVE_OIDC_*` authentication are
 | `CELLHIVE_CAPTURE` | Enabled | `off`/`0`/`false` disables capture=writes only local, with no replication proof |
 | `CELLHIVE_CAPTURE_GROUPCOMMIT` | `0`→2ms | WAL coalescing window |
 | `CELLHIVE_CAPTURE_PIPELINE` | `0`→8ms | Commit latency threshold; if exceeded, multiple chunks are in flight |
-| `CELLHIVE_CELL_WAL_CHECKPOINT` | `64MiB` | Capture cell WAL truncation threshold, `0` disables |
+| `CELLHIVE_CELL_WAL_CHECKPOINT` | `1MiB` | Capture cell WAL truncation threshold, `0` disables |
 | `CELLHIVE_FORGET_ON_LOSS` | `true` | Delete local files after ownership is lost (false requires disk budget configuration) |
 
 ## cell-agent: Local Disk and Memory Budgets

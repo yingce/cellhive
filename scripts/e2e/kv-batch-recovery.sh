@@ -51,7 +51,7 @@ request -H "traceparent: 00-$COLD_TRACE-$(openssl rand -hex 8)-01" -w '\ncold_ge
 for i in $(seq 1 100); do
  [[ "$(request "$PEER/v1/kv/get?ns=e2ebatch&key=k$i")" = "value-$i" ]] || e2e_fail "cold lost k$i"
 done
-echo 'cold COS restore: 100/100 values verified'
+echo 'cold object-store restore: 100/100 values verified'
 python3 - "$E2E_BASE" <<'PY'
 import sys,pathlib
 p=pathlib.Path(sys.argv[1])

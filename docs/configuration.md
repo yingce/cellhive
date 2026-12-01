@@ -97,7 +97,6 @@ cellhive wrangler deploy --name web
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `CELLHIVE_DURABILITY` | `auto` | ack 姿态：`auto`/`fleet`/`bucket`；`fleet` 必须 follower fsync，绝不静默 ack |
-| `CELLHIVE_BUCKET_WAIT` | `true` | true=先 fsync 本地 spool 再 ack，对象按上传周期合成；spool 写失败才等这一次上传。false=入队即 ack。`fleet` 必须 true |
 | `CELLHIVE_LEASE_TTL` | `10s` | owner 租约，必须为正 |
 | `CELLHIVE_PEER_LATENCY` | `0` | 合成单向延迟（压测，往返 ×2） |
 | `CELLHIVE_PEER_PIPELINE` | `4` | 每 lane 在途批次数，1=关流水线 |
@@ -112,7 +111,7 @@ cellhive wrangler deploy --name web
 | `CELLHIVE_CAPTURE` | 启用 | `off`/`0`/`false` 关闭捕获=写仅本地无复制证明 |
 | `CELLHIVE_CAPTURE_GROUPCOMMIT` | `0`→2ms | WAL 合并窗口 |
 | `CELLHIVE_CAPTURE_PIPELINE` | `0`→8ms | 提交延迟阈值，超过则多 chunk 在途 |
-| `CELLHIVE_CELL_WAL_CHECKPOINT` | `64MiB` | 捕获 cell WAL 截断阈值，`0` 关闭 |
+| `CELLHIVE_CELL_WAL_CHECKPOINT` | `1MiB` | 捕获 cell WAL 截断阈值，`0` 关闭 |
 | `CELLHIVE_FORGET_ON_LOSS` | `true` | 失所有权删本地文件（false 需配盘预算） |
 
 ## cell-agent：本地盘与内存预算
@@ -191,7 +190,7 @@ CELLHIVE_CELL_IDLE=5m
 | `CELLHIVE_COMPACTION_MIN_SEGMENTS` | `64` | 保留。后台晋升不看段数 |
 | `CELLHIVE_COMPACTION_MIN_BYTES` | `64MiB` | L1 光标之后的 L0 存放字节门槛，与文件个数是或的关系。每次 L0 上传和每次 L1 都按光标重算。只决定是否开始，不把一批按这个值切开，也不为这个判断列桶 |
 | `CELLHIVE_COMPACTION_MIN_OBJECTS` | `256` | 共用个数。异步 L0 上传凑满这么多段就刷；L1 光标之后的 L0 文件达到它就收 L1。非正值按 256。没有定时扫描 |
-| `CELLHIVE_UPLOAD_INTERVAL` | `30s` | 桶上传合批周期。单机和没有备机确认的写先 fsync 到本地 spool 再返回，和后台队列一起按这个周期、256 段或 1MiB 合成一次上传。spool 写失败才立即上传 |
+| `CELLHIVE_UPLOAD_INTERVAL` | `30s` | 桶上传合批周期。bucket 模式和 auto 无备机回退的写先 fsync 到本地 spool 再返回，和后台队列一起按这个周期、256 段或 1MiB 合成一次上传。spool 写失败才立即上传 |
 | `CELLHIVE_L9_ON_EVICT` | `true` | 已弃用，仅兼容解析，不再生效。自动 Fold 改为换代后异步执行；空闲和交权不触发同代刷新 |
 | `CELLHIVE_EPOCH_SNAPSHOT_MAX` | `1GiB` | 显式整库 L9（`--snapshot`）和换代时新合成 L9 的逻辑库上限，也是这一次快照能吃下的输入字节。显式快照超过就跳过。换代合成超过就改收到 L2，不拆已有 L9。已有 L9 仍整份拷贝。后台 L1 不按这个值切。换代后台 Fold 的 L2 分块仍是 256MiB。换代续链不看这个值 |
 | `CELLHIVE_EPOCH_GC_INTERVAL` | `1h` | 每节点集中遍历 OwnedScopes 的 epoch GC 周期；0 关闭 |
@@ -341,7 +340,7 @@ Set `CELLHIVE_LOG_LEVEL=debug` on cell-agent to enable request diagnostics (defa
 
 - 只需 `CELLHIVE_COORDINATION_BACKEND=redis://host:6379/0`（或 TLS `rediss://...`）：同时启用 Redis/Kvrocks 协调权威与共享调度。凭据通过 secret 注入。
 - Helm 使用 `cellAgent.coordinationSecret` 指向包含 `CELLHIVE_COORDINATION_BACKEND` 的独立 Secret，仅注入 cell-agent，避免向业务 runtime 分发 Redis 凭据。默认空值不注入。
-- Helm 可用 `cellAgent.durability: fleet` 显式启用既有 fleet 证明策略（空值保持进程默认 auto；仅接受 auto/fleet/bucket）。协调后端与业务数据复制是两个配置维度；fleet 无 peer 时仍按协议使用本地 spool。
+- Helm 可用 `cellAgent.durability: fleet` 显式启用既有 fleet 证明策略（空值保持进程默认 auto；仅接受 auto/fleet/bucket）。协调后端与业务数据复制是两个配置维度；普通 fleet 写无 follower 确认时失败。
 - 不设置、`object` 或 `cos`：使用既有对象存储权威和 cluster 调度；桶地址仍由现有 `CELLHIVE_BUCKET` 配置决定，不限定实际 provider 必须 COS。
 - 独立 `CELLHIVE_SCHEDULE_MODE`、`CELLHIVE_SCHEDULE_REDIS_URL`、`CELLHIVE_SCHEDULE_REGION`、`CELLHIVE_COORDINATION_REDIS_URL`、`CELLHIVE_COORDINATION_REGION` 已移除；即使设置为空也报错，需从配置中删除。
 - Redis namespace 根据 bucket URL + endpoint（本地 FS 使用规范化绝对目录）自动生成，同一桶所有 agent 与离线初始化使用一致配置。Redis URL 的凭据轮换不改变 namespace；一个 namespace 使用一个 hash slot。

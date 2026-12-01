@@ -8,6 +8,8 @@
 # Knobs: E2E_STRESS_KEYS (default 100000), E2E_STRESS_VALUE_BYTES (96),
 # E2E_STRESS_VERIFY_WORKERS (32).
 set -euo pipefail
+export CELLHIVE_DURABILITY=fleet
+
 source "$(dirname "$0")/lib.sh"
 
 # Promotion follows a durable L0 upload and publishes only L1. These bars are
@@ -58,7 +60,11 @@ e2e_cli resource create "$NS" "$RES" "$CELL_ID" >/dev/null
 
 echo "CELL_SCOPE=$NS/__kv__/$CELL_ID"
 echo "BUCKET_PREFIX=cells/$NS/__kv__/$CELL_ID/"
-echo "COS_BUCKET=cos://cellhive-e2e-hk-1376795072"
+if [[ -n "${CELLHIVE_BUCKET:-}" ]]; then
+  echo "BUCKET_BACKEND=${CELLHIVE_BUCKET%%:*}"
+else
+  echo "BUCKET_BACKEND=fs"
+fi
 echo "WRITE_TOTAL=$TOTAL"
 echo "SAFE_GC=${E2E_STRESS_SAFE_GC:-0}"
 

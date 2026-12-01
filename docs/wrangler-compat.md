@@ -73,7 +73,7 @@
 
 日志策略不再随 Worker 版本保存（`log_policy` 已整体移除，ADR-238/239）：Queue/Cron/Workflow 调用记录由节点级 `CELLHIVE_INVOCATION_LOGS=on|off`（默认 on）全局控制；Tail/console 采集由节点 `CH_LOG_CAPTURE` + 实时 tail 订阅决定（默认不采集）。原版 Wrangler 4.133.0 的配置不会生成这些开关，按 worker 单独控制的能力已不提供。
 
-**D1 SQL migrations**：`cellhive d1 migrations create\|list\|apply <ns> <db> [message] [--directory migrations]` 与原版 Wrangler 4.133.0 的远端迁移共用迁移表；Wrangler `migrations_table` 与原生 CLI `--table` 可选择同一个自定义表。`list` 显示待执行文件，`list --applied` 显示已执行记录。每个文件的 SQL 与记录同事务提交，失败整文件回滚。两套命令提交的标准迁移均另存 SHA-256；原生 CLI 每次重查文件，可拒绝同名内容变更；摘要计算忽略 SQL 文件首尾空白，以匹配 Wrangler 提交行为。Wrangler CLI 会跳过已应用文件，改写本地同名文件后重跑不会向服务端提交，因而无法检测该变更。原版 Wrangler 的 `d1 execute --remote --command/--file`、`d1 migrations list/apply --remote` 已真实对拍；`--file` 上传限 8 MiB，按文件 SHA-256 幂等执行。上传 session 保存在单个管理员实例内，10 分钟过期；负载均衡需保持该三段请求落在同一实例，中途节点退出可重跑命令。Wrangler 本地 D1 仍由其 Miniflare 管理，不连接生产 CellHive。
+**D1 SQL migrations**：`cellhive d1 migrations create\|list\|apply <ns> <db> [message] [--directory migrations]` 与原版 Wrangler 4.133.0 的远端迁移共用迁移表；Wrangler `migrations_table` 与原生 CLI `--table` 可选择同一个自定义表。`list` 显示待执行文件，`list --applied` 显示已执行记录。每个文件的 SQL 与记录同事务提交，失败整文件回滚。两套命令均按所选表中的文件名去重；修改已经执行的 SQL 需要新增迁移文件。原版 Wrangler 的 `d1 execute --remote --command/--file`、`d1 migrations list/apply --remote` 已真实对拍；`--file` 上传限 8 MiB，按文件 SHA-256 幂等执行。上传 session 保存在单个管理员实例内，10 分钟过期；负载均衡需保持该三段请求落在同一实例，中途节点退出可重跑命令。Wrangler 本地 D1 仍由其 Miniflare 管理，不连接生产 CellHive。
 
 **新增命令对齐**：原版 Wrangler 4.133.0 的 `d1 export --remote`、`kv bulk put/delete --remote`、`secret bulk`、`versions view` 均有对应的 CellHive 原生命令。D1 导出上限 32 MiB，省略内层事务标记，可由 `d1 execute --file` 恢复；下载链接保存在单管理员实例一小时。KV bulk 先校验整批，再逐 key 写入，后续失败可能留下前面已写的 key。Secret bulk 在控制 cell 内一次事务提交（1-100 项），JSON `null` 删除对应 Secret。
 

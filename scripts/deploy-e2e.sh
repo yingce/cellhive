@@ -97,10 +97,7 @@ export CELLHIVE_WORKERD="$WORKERD"
 export CELLHIVE_USER_RUNTIME_PORT=$PUBLIC_PORT
 export CELLHIVE_USER_RUNTIME_INTERNAL_PORT=$INTERNAL_PORT
 export CELLHIVE_RUNTIME_DIR="$TMP/runtime"
-# Force a multi-part control snapshot so the harness exercises the batched
-# snapshot path and the batch-aware durable watermark.
-export CELLHIVE_CAPTURE_SNAPSHOT_PART=65536
-# Small DB new-epoch snapshot + fast epoch GC for the restart assertion.
+# Exercise restart with a small database and an active epoch GC loop.
 export CELLHIVE_EPOCH_SNAPSHOT_MAX=268435456
 export CELLHIVE_EPOCH_GC_INTERVAL=2s
 export CELLHIVE_EPOCH_GC_INITIAL=2s
@@ -218,8 +215,7 @@ audit_json=$(adm GET '/v1/control/audit?namespace=e2e')
 audits=$(printf '%s' "$audit_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for a in d.get("audit") or [] if a.get("action")=="app.create"))')
 
 # Restart the cell-agent (same data dir and bucket) and publish a third version.
-# ADR-272: the new capture must continue the durable chain (mode=resume) and
-# must not take another whole-database snapshot.
+# Native capture must publish its recovered baseline before acknowledging v3.
 kill "$AGENT" 2>/dev/null
 wait "$AGENT" 2>/dev/null
 ( cd "$ROOT" && exec "$BINDIR/cell-agent" ) >"$TMP/agent-restart.log" 2>&1 &
@@ -231,19 +227,15 @@ for _ in $(seq 1 200); do
 done
 curl -sf "http://$REST/healthz" >/dev/null 2>&1 || fail "cell-agent not healthy after restart"
 # Counters are per process: take the post-restart baseline here.
-snap_before=$(ensure_mode snapshot)
-resume_before=$(ensure_mode resume)
+native_before=$(ensure_mode native)
 sha3=$(upload 'export default { async fetch() { return new Response("v3"); } };')
 read -r t4 d4 <<<"$(deploy e2e app "$sha3" e2e-k3)" || fail "deploy v3 after restart"
 [[ $(active_ver) == 3 ]] || fail "active after v3 = $(active_ver)"
 body3=$(wait_body v3) || fail "invoke v3: $body3"
 sleep 0.2
-snap_after=$(ensure_mode snapshot)
-resume_after=$(ensure_mode resume)
+native_after=$(ensure_mode native)
 
-# The restarted epoch resumes the predecessor chain via a marker; the
-# background baseline then gives the new epoch its own snapshot and lets epoch
-# GC retire the predecessor.
+# The native baseline establishes the new epoch; deferred GC retains its predecessor.
 sleep 3
 old_epoch_objects=$(find "$CELLHIVE_BUCKET_DIR" -type f -path '*__control__*/ltx/e1/*' 2>/dev/null | wc -l)
 echo "  old control epoch e1 objects: $old_epoch_objects (retained by ADR-307 deferred online GC)"
@@ -255,7 +247,7 @@ echo "  rollback v2->v1:       ${t3}s  proof_delta=$d3"
 echo "  invoke v2:             ${body2}"
 echo "  invoke after rollback: ${body1}"
 echo "  app.create audits:     $audits"
-echo "  deploy v3 (restart):   ${t4}s  proof_delta=$d4  ensure_snapshot=${snap_before}->${snap_after} ensure_resume=${resume_before}->${resume_after} (marker cross-epoch resume)"
+echo "  deploy v3 (restart):   ${t4}s  proof_delta=$d4  native_activations=${native_before}->${native_after}"
 echo "  invoke v3:             ${body3}"
 echo "  active version:        $(active_ver)"
 
@@ -267,8 +259,7 @@ fail=0
 [[ $body2 == *v2* ]] || { echo "ASSERT: invoke after v2 = '$body2'" >&2; fail=1; }
 [[ $body1 == *v1* ]] || { echo "ASSERT: invoke after rollback = '$body1'" >&2; fail=1; }
 [[ $d4 == 1 ]] || { echo "ASSERT: deploy v3 proofs=$d4, want 1" >&2; fail=1; }
-[[ $snap_after == "$snap_before" ]] || { echo "ASSERT: marker epoch unexpectedly snapshotted ($snap_before -> $snap_after)" >&2; fail=1; }
-[[ $resume_after -gt $resume_before ]] || { echo "ASSERT: marker epoch did not resume (resume $resume_before -> $resume_after)" >&2; fail=1; }
+[[ $native_after -gt 0 ]] || { echo "ASSERT: restarted control cell had no proved native activation" >&2; fail=1; }
 [[ $body3 == *v3* ]] || { echo "ASSERT: invoke after restart = '$body3'" >&2; fail=1; }
 [[ $old_epoch_objects -gt 0 ]] || { echo "ASSERT: online epoch GC deleted e1 unexpectedly; offline quiescent cleanup is required by ADR-307" >&2; fail=1; }
 [[ $fail == 0 ]] || exit 1

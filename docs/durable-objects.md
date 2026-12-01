@@ -129,6 +129,8 @@ do-runtime 的 supervisor 主动向 cell-agent 发起 claim。流程：
 
 ## DO 冷激活 / 恢复流程（C-04 fix）
 
+DO 冷启动与空闲回收后的重新激活都从 bucket 读取 SQLite 恢复链。cell-agent 验证 shard owner 后，将该 capture scope 在本机 spool 中已确认的写入刷入 bucket。如果 capture owner 在其他活节点，恢复请求转发到该节点，再按已有的 follower 恢复指针补齐尾部。任何一步失败都会阻止激活。
+
 | 步骤 | 操作 | 说明 |
 |---|---|---|
 | 1 claim 成功 | cell-agent 写 owner record | epoch = prev+1 |

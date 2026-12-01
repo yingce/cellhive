@@ -187,3 +187,10 @@ diagnose: build
 .PHONY: e2e-session-recovery
 e2e-session-recovery:
 	bash scripts/e2e/session-recovery.sh
+
+.PHONY: e2e-fleet-upgrade e2e-fleet-follower
+e2e-fleet-upgrade: build
+	python3 scripts/e2e/fleet-upgrade.py --case upgrade
+
+e2e-fleet-follower: build
+	python3 scripts/e2e/fleet-upgrade.py --case follower

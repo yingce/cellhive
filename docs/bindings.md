@@ -24,6 +24,14 @@ Worker 通过 `env` 看到 Cloudflare 形态的 binding；平台用 **host adapt
 | **Vars / Secrets** | vars、当前 Worker 版本的 managed secrets 与用户命名 binding stub 在加载期注入 `env`；secret 与同名 var 冲突时覆盖 var；secret 变更创建并发布新版本（ADR-204） | — | secrets 在 control cell 按版本保存信封密文 | cell-agent |
 | **AI** | BYO OpenAI 兼容端点（`env.AI.run`） | 异步 | — | cell-agent（`CELLHIVE_AI_URL`/`CELLHIVE_AI_KEY`；无平台托管目录） |
 
+## KV namespace 读取
+
+KV namespace 的单键读、批量读和列表查询共用每个驻留 cell 最多三个按需打开的只读连接。写入仍使用原生提交捕获跟踪的单个写连接。只读池随 cell 关闭，分页库通过分页 VFS 读取。
+
+## D1 保留表名
+
+新格式租户 SQL 不得操作以 `_cf_` 开头的对象名（ASCII 大小写不敏感）。原生 SQLite authorizer 覆盖直接与 view/trigger 间接读写、DDL、索引及重命名；迁移文件和导入同样受限，宿主 txid 与内部记录不受影响。导出/dump 排除这些对象；schema 元信息仍可见。旧库须通过显式离线迁移再开放服务；完成迁移后普通名称 `kv`、`cell_meta`、`__cellhive_*`、`celld_cf*` 可供用户使用。该 D1 权限规则已随宿主 SQLite 迁移部署到 GZ、USW 和 SG。原生 DO SQL 由 Workerd 自身的 authorizer 保护 `_cf_` 前缀。
+
 ## host adapter 模型
 
 - 每个 binding 在加载期生成一个 **binding-scoped facade**，props 不可变（`ns` + binding 类型/id）；
@@ -109,14 +117,14 @@ export default {
 - **config**：`vectorize: [{ binding: "INDEX", index_name: "docs" }]` —— **env key = binding 名，资源 = `index_name`**（scoped token 以 index 名铸造；校验门用 `index_name` 查登记）；`--vectorize INDEX=docs`（wrangler 前缀/`--config` 均可）。
 - **score 语义（与 CF 一致）**：`cosine` = 余弦相似度（**越大越近**）；`euclidean` = 距离（**越小越近**）；`dot-product` = 内积（越大越近）。`returnMetadata: "none" | "indexed" | "all"`（legacy 布尔 `true`→`all`）；`topK` 默认 5，无 payload ≤100、带 values/metadata ≤50。
 - **filter**：`$eq/$ne/$in/$nin/$lt/$lte/$gt/$gte`、隐式 `$eq`、点号嵌套路径、多键隐式 AND、字符串范围（前缀搜索）。`namespace` 是独立分区（先于 metadata 过滤）。
-- **存储与检索（ADR-159，CGo + SQLite 官方 `vec1`）**：索引 cell（`<ns>/__vectorize__/<index>`）里 `vectors` 表是**真源**（float32 `raw` + metadata + namespace），`vec USING vec1(embedding, ns)` 是派生 ANN 索引。默认是 **flat 精确扫描**（已比旧 Go KNN 快约 8×：20k×256/K=10 约 **6.3ms**）；`cellhive vectorize rebuild` 用 `vec1_train` 建 **IVFADC+OPQ** 模型（`--buckets/--quantizer/--codesize/--nprobe`），查询约 **0.22ms**（同数据，≈210× 于旧实现）；`cellhive vectorize drop-ann` 回到 flat。`describe`/`stats` 的 `ann` 字段显示当前模型。
+- **存储与检索（ADR-159，CGo + SQLite 官方 `vec1`）**：索引 cell（`<ns>/__vectorize__/<index>`）里新格式 `_cf_vectors` 表是**真源**（float32 `raw` + metadata + namespace），`_cf_vec USING vec1(embedding, ns)` 是派生 ANN 索引；旧格式表名 `vectors`/`vec` 需显式维护迁移。默认是 **flat 精确扫描**（已比旧 Go KNN 快约 8×：20k×256/K=10 约 **6.3ms**）；`cellhive vectorize rebuild` 用 `vec1_train` 建 **IVFADC+OPQ** 模型（`--buckets/--quantizer/--codesize/--nprobe`），查询约 **0.22ms**（同数据，≈210× 于旧实现）；`cellhive vectorize drop-ann` 回到 flat。`describe`/`stats` 的 `ann` 字段显示当前模型。
 - **指标/过滤差异**：`dot-product` **不支持**（vec1 只有 l2/cos），`create` 时明确报错；namespace 是 vec1 的 metadata 列，**下推到索引**；其余 metadata 过滤是**后置过滤**（4× 过采样，不保证一定返回满 topK——CF 是先过滤）；metadata index **不强制**（保留目录以兼容 CF，indexed string 的 64B 截断未模拟）。
 - **运维**：`GET /v1/vectorize/stats`（ADR-157 通用 stats 面：dims/metric/vector_count/namespaces/metadata_indexes/disk/max_vectors）、`GET|POST|DELETE /v1/vectorize/metadata-index(es)`、`cellhive vectorize info|stats`；`resource delete` 吊销后绑定调用 fail closed（403）。
 - **dev**：Miniflare 只有配置 schema（workerd 无 vectorize 服务），`cellhive dev` 遇到 vectorize 会**明确报错退出**；本地调试用 `cellhive vectorize` 打真实命名空间。
 
 **每域统计 `GET /v1/<kind>/stats`（ADR-157）**：全部只读、只读元数据（PRAGMA/stat/schema/有界列表），不解码行数据。通用字段来自 `cellstore.DiskStats`：`page_size`/`page_count`/`size_bytes`/`freelist_pages`/`freelist_bytes`/`main_bytes`/`wal_bytes`/`total_bytes`/`journal_mode`（WAL 单列，因为 cellstore 关闭了 autocheckpoint，`page_count` 会低估）。各域附加：
-- **KV**：`expires_indexed`、`expired`、`next_expiry_ms`（`kv_expires` 部分索引）、`rows_estimate`（dbstat 叶页 `ncell`，超 20000 页跳过并给 `estimate_note`）；`?exact=1` 才给 `keys=count(*)`。
-- **D1**：`tables`/`table_names`/`indexes`/`auto_indexes`/`schema_version`/`user_version`/`sqlite_version`；`?tables=1` 追加每表 `pages`/`payload_bytes`/`rows_estimate`（dbstat，超阈值跳过）。cellstore 内部表（`kv`/`cell_meta`）与 `sqlite_*` 不计入 `tables`。
+- **KV**：`expires_indexed`、`expired`、`next_expiry_ms`（`_cf_kv_expires` 部分索引）、`rows_estimate`（dbstat 叶页 `ncell`，超 20000 页跳过并给 `estimate_note`）；`?exact=1` 才给 `keys=count(*)`。
+- **D1**：`tables`/`table_names`/`indexes`/`auto_indexes`/`schema_version`/`user_version`/`sqlite_version`；`?tables=1` 追加每表 `pages`/`payload_bytes`/`rows_estimate`（dbstat，超阈值跳过）。`_cf_*` 宿主内部表与 `sqlite_*` 不计入 `tables`，普通用户 `kv`/`cell_meta` 表正常计入。
 - **Queue**：`depth`/`visible`/`leased`、`oldest_visible_ms`（滞后指标）、`max_attempts`、`dead_letter_queue`/`dead_letter_depth`/`dead_letter_visible`/`dead_letter_oldest_visible_ms`、`disk`。
 - **R2**：默认返回从启用后跟踪的持久估算 `objects`/`bytes`（`estimated:true`、`baseline:"from_first_tracked_write"`），点查账本，不回填已有对象。`?scan=1` 或指定 `prefix`/`limit` 返回原有 `truncated`/`cursor`/`listing_ms` + `multipart_uploads`/`multipart_parts`；此模式使用有界 List（默认 1000、上限 10000），不是精确总量；`r2/.mpu/` 暂存区对用户 List 不可见。
 - **Workflow**：`disk` + `instances_estimate`（dbstat）；`?exact=1` 给 `instances`+`by_status`。
@@ -140,7 +148,7 @@ _最后更新：2026-09-24_
 - **ServiceBinding**：`env.SVC.fetch()` 与 `env.SVC.<method>()`（Proxy 转发）→ cell-agent `/v1/service/{fetch,run}`（scope kind=service）→ user-runtime `/v1/services/{fetch,run}` → 目标 worker / 其命名 entrypoint（同名空间）；`binding.entrypoint` 指定目标 entrypoint。
 - **R2 list**：`env.BUCKET.list({prefix,limit,cursor,startAfter})` → `/v1/r2/list` 返回 `{objects,truncated,cursor}`（cursor 独占、索引候选经权威发布记录过滤，尺寸和 metadata 来自同一发布版本）。
 - **R2 presign**：`env.BUCKET.createPresignedUrl(key,{expiresIn})` → cell-agent `/v1/r2/presign` → bucket `PresignGet`（自托管后端返回短时读 URL）。
-- **日志 Tail**：`workerd/platform/log-tail.js` 由可信宿主作为真实 `Fetcher` 挂到动态 Worker 的 `WorkerCode.tails`；它捕获 `console.*`/异常并写入平台 ring/可选 OTLP。身份、log token、URL 与 private transport 不进入 tenant env（ADR-185）。
+- **日志 Tail**：`workerd/platform/log-tail.js` 由可信宿主作为真实 `Fetcher` 挂到动态 Worker 的 `WorkerCode.tails`；它捕获 `console.*`/异常并写入平台 ring/可选 OTLP。托管 fetch 捕获租户抛错并返回 HTTP 500 时，Tail 记录该异常；租户主动返回 500 时保留 workerd 的原生 outcome。身份、log token、URL 与 private transport 不进入 tenant env（ADR-185）。
 - **AI（BYO）**：`env.AI.run(model, inputs)` → `<AI_URL>/chat/completions`（OpenAI 兼容，`AI_KEY` Bearer），返回 `{response,model,usage}`；`inputs.messages` 或 `{prompt}`。
 
 ## Hyperdrive：驱动与兼容（2026-10-21）

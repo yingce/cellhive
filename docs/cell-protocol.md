@@ -164,47 +164,45 @@ KV/Queue 的删除 fencing 与 celld owner lineage 一致，状态保存在 `cel
 
 | 模式（`CELLHIVE_DURABILITY`） | 证明 |
 |---|---|
-| **fleet**（优先；`auto` 有 live follower 时选它） | owner 把写入发给 1–2 个 follower（其他 `cell-agent` 节点），**至少 1 个 follower fsync 落盘即确认**；对象存储上传在确认之后异步进行。**无可用 peer 时不报错**，先把段 fsync 到本地 spool 再确认，对象随后按 30 秒、256 段或 1MiB 合成上传 |
-| **bucket** | 先 fsync 本地 spool 再确认。对象按 30 秒、256 段或 1MiB 合成上传。spool 写不下去才等这一次上传 |
+| **fleet** | 普通写入必须获得至少一个其他 cell-agent 的 fsync 确认。桶副本随后异步上传。未获得 follower 确认则写入失败。 |
+| **bucket** | 先 fsync 本地 spool 再确认，spool 写失败时等对象 PUT。 |
 
-> `fleet`/`bucket` 是**持久性要求**，不是"必须有 peer"：`fleet` 无 peer 时先 fsync 本地 spool 再确认，不静默 ack。
 
 - owner 本地提交算 1 份；**再加 ≥1 个 follower 落盘**即构成证明，故 **2 个 cell-agent 节点即可**（owner + 1 follower）。
 - owner 招募**最多 2 个 follower**（最多 3 副本）；只要还剩 1 个 follower 就继续 fleet 确认，不必退回逐笔等 bucket。
 - follower 必须是**其他节点**（owner 从不把自己算作 follower）。
 - **S3 不在写 ack 路径**（fleet 模式）：同区稳态写延迟约 ~25ms，由 follower fsync 决定。
 - 多节点下 **bucket 上传是后台异步、可合批/周期进行**（LTX 段合并 / group commit），**不是逐笔 PUT**；bucket 仍是长期权威与恢复来源。
-- **无可用 follower**（单节点，或 ensemble 不可用降级）时，ack 也在本地 spool fsync 之后返回（`bucket-spool`）。连续请求因此可以合成同一次 PUT。对象仍按 30 秒、256 段或 1MiB 上传。spool 写不下去才等这一次上传（`bucket-batch`）。显式 `BUCKET_WAIT=false` 仍是入队即 ack，并且可以在 spool 也写失败时什么都没留下。
+- **auto 无可用 follower**（单节点，或 ensemble 不可用降级）时，ack 也在本地 spool fsync 之后返回（`bucket-spool`）。连续请求因此可以合成同一次 PUT。对象仍按 30 秒、256 段或 1MiB 上传。spool 写不下去才等这一次上传（`bucket-batch`）。
+- 返回 fleet ACK 前先上传该 cell 和平台控制 cell 仅在 owner spool 的前序写；已有 follower 证明的异步副本仍按窗口合批。
 - 请求头 `x-cellhive-bucket-proof: 1`（`sqlcapture.RequireBucket`）要求对象已进桶：服务端跳过 peer，并等 PUT（`bucket` / `bucket-batch`），不得用本地 `bucket-spool` 充当证明；客户端也拒绝把 `bucket-spool`/`fleet` 当成该证明。
 - 后端 B（DO）：do-runtime 上报给 cell-agent 后，由该 cell-agent 作为 owner 向其他 cell-agent（follower）做同样的 ensemble 证明。
 - 后端 B 的写 ack 路径为：workerd 提交 → supervisor 捕获 → **cell-agent（可能跨节点）** → 证明 → 输出门；跨节点内网延迟必须纳入 P0 性能门。
 - 后端 B 的 fleet 证明在冷接管前还需 ADR-212 的 per-capture-scope 恢复：首次 follower ack 前持久记录恢复指针；新 DO shard owner 先按 host manifest 补传其文件在活跃 cell-agent session 中的已确认尾部，期间不封存其他 cell 共用的进程 session。恢复失败则拒绝激活；未提供有效 DO owner 身份的全目录捕获等 bucket 证明。
 - 响应体流式输出时，逐块同样受输出门约束——调用方不会基于"可能丢失"的值行动。
-- **有 follower 时**：已确认的写在至少一份备机 fsync 之后返回，本机进程崩溃不丢。**没有 follower 时**：确认发生在本地 spool fsync 之后。进程重启会重放这些段。这台机器的盘在对象上传前损坏，窗口内已确认的写会丢。
+- **有 follower 时**：已确认的写在至少一份备机 fsync 之后返回，本机进程崩溃不丢。**auto 回退时**：确认发生在本地 spool fsync 之后。进程重启会重放这些段。这台机器的盘在对象上传前损坏，窗口内已确认的写会丢。
 
-### 单节点（bucket）模式（`CELLHIVE_DURABILITY` / `CELLHIVE_BUCKET_WAIT`）
+### 单节点（bucket）模式（`CELLHIVE_DURABILITY`）
 
-单节点没有 follower。写确认发生在本地 spool fsync 之后，对象上传跟着后台合批走。配置分两个轴：
+单节点默认 auto 模式没有 follower。写确认发生在本地 spool fsync 之后，对象上传跟着后台合批走。
 
 - **`CELLHIVE_DURABILITY`** = `auto`（默认）| `fleet` | `bucket`：选证明方式。
   - `auto`：有 live follower 走 fleet，否则走 bucket。
   - `bucket`：只用 bucket，不尝试 peer。
-  - `fleet`：有 peer 走 follower fsync，**无 peer 则先 fsync 本地 spool 再确认并告警**（不静默 ack）。因此 `fleet` + `CELLHIVE_BUCKET_WAIT=false` 是矛盾配置，启动即拒绝。
-- **`CELLHIVE_BUCKET_WAIT`** = `true`（默认）| `false`：`true` 时先落 spool 再确认，spool 不可用才等这一次上传。`false` 时入队即确认。`fleet` 恒为 `true`。
+  - `fleet`：普通提交必须取得 follower fsync。原生快照、超大 DO 流式事务、显式桶证明保留直接 PUT 路径。
 
 bucket 提交**以"块"为单位**（同一 `(scope, epoch)` 的一批写攒成一个对象，块名用 txid 区间、有序）：
 
 | bucket 子模式 | ack 时机 | RPO | 触发 |
 |---|---|---|---|
-| `spool`（默认） | 段先 fsync 到本地 spool，再按 30 秒、256 段或 1MiB 合成上传。连续请求不必各自等 PUT | 进程重启可重放；盘损坏会丢窗口 | `BUCKET_WAIT=true`，且 spool 可用 |
-| `batch` | spool 写不下去时，**等这一次上传完成**再 ack | 对象已经在桶里 | spool 不可用，或 `DURABILITY=fleet` 降级且 spool 失败 |
-| `async` | **入队即 ack**；块在后台提交（有界队列，溢出回退同步） | 进程崩溃可能丢窗口 | `BUCKET_WAIT=false` |
+| `spool`（默认） | 段先 fsync 到本地 spool，再按 30 秒、256 段或 1MiB 合成上传。连续请求不必各自等 PUT | 进程重启可重放；盘损坏会丢窗口 | bucket 模式或 auto 回退且 spool 可用 |
+| `batch` | spool 写不下去时，**等这一次上传完成**再 ack | 对象已经在桶里 | spool 不可用，或调用方显式要求对象 PUT 证明 |
 
-- 三条路径共用 `internal/upload` 合批器。`spool` 用 `EnqueueSpool`，`batch` 用 `EnqueueWait`，`async` 用 `Enqueue`。**未配置合批器**时退化为逐笔直接 PUT（`mode:"bucket"`）。
+- `spool` 和 `batch` 共用 `internal/upload` 合批器，分别调用 `EnqueueSpool` 和 `EnqueueWait`。**未配置合批器**时退化为逐笔直接 PUT（`mode:"bucket"`）。
 - 还在上传队列里的 spool 项不会被 5 秒重放提前单传。重放只补上传失败和进程重启留下的项。
 - **顺序保证**：合批器是**单循环**——`AppendBatch` 完成前不收下一批，因此同一 `(scope, epoch)` **不会有两个块并发上传**；块内按写入顺序打包，块名 `txid 区间` 递增；`Restore` 按 txid 重排。测试 `TestBatcherBlocksOrderedAndSerial` 覆盖（成块 `< N`、顺序 `0..N-1`、`maxInflight == 1`）。
 - **约束**：LTX 按 epoch/TXID 区间命名，同一写入代际的 TXID 单调推进。普通 PUT/multipart 允许同名幂等重传；不得把新的业务事务复用为已发布的 TXID。owner/epoch 与单写者捕获、压缩串行保证边界，不以对象条件创建实现写者隔离。
-- **远程/跨洋对象存储**下，单机应答不再等这一次 PUT。对象仍按合批周期到达。要让已确认的写在本机盘损坏后还在，需要至少一台 follower。
+- **远程/跨洋对象存储**下，单机应答不再等这一次 PUT。对象仍按合批周期到达。若要求普通写入在确认后就能承受 owner 整盘丢失，应使用有可用 follower 的严格 `fleet` 模式。
 
 ### 接管
 
@@ -221,7 +219,7 @@ bucket 提交**以"块"为单位**（同一 `(scope, epoch)` 的一批写攒成�
 **存储位置**：bucket `node-logs/<node>/<session>.json`，由本节点写。
 
 **生命周期**：
-- **open**：节点第一次准备走 fleet-mode ack **之前**条件创建；只有创建成功且 `{node, session, epoch, followers}` 与既有记录完全一致，才允许 follower ack。一个进程 session 的 follower 身份集合不可变，cell epoch 可以不同；身份集合不一致时同步降级到 bucket，不得使用未被 node-log 覆盖的 follower 证明。
+- **open**：节点第一次准备走 fleet-mode ack **之前**条件创建；只有创建成功且 `{node, session, epoch, followers}` 与既有记录完全一致，才允许 follower ack。一个进程 session 的 follower 身份集合不可变，cell epoch 可以不同；身份集合不一致时普通 fleet 写失败，auto 可走桶回退。
 - follower 将每个已 fsync batch 写为该 owner session 下的连续序号 fragment；seal 与 append 使用同一 session 锁，seal 返回最终序号，之后 append 被拒绝。
 - **recovering**：另一节点看到 open 记录并开始执行 recovery 时设为 recovering（CAS）。
 - **sealed**：recovery 完成后写入每个 follower 的 `covered_seq` 并设为 sealed；节点优雅停止只有在 bucket 上传已排空后才可 seal。
@@ -424,3 +422,5 @@ sealed tail 仅缓存服务端已经校验过的 sequence/offset，after、seale
 ### 节点续租连续性（ADR-291）
 
 已获得的节点租约一旦跨过实际发布期限，该 session 不可逆失效；迟到的写成功不能复活。续租 ETag CAS 防止旧进程覆盖替代进程；独立 watchdog 在失租或冲突后立即退出，不执行已失去权限的交接。新进程通过持久 instance 锁、新 session 和既有启动恢复重新进入服务。安全余量内但尚未真正过期的续租允许恢复健康。
+
+活跃 follower 会话的已回收前缀记录原始序号和字节位置。live scope 分页可越过已覆盖前缀；sealed tail 在请求游标落后时先返回显式 bucket-covered 检查点，再继续逐序号读取后缀。只有完整桶端恢复证明或对应代次已被权威退役才能回收。本地 spool 确认不能用作回收证明。

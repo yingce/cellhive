@@ -8,7 +8,7 @@ These historical MinIO numbers do not validate the current authority-store contr
 
 - Go: `/usr/local/go` (`go version` is shown in the run output).
 - Object storage: FS bucket (`-bucket-dir`) or local MinIO (`quay.io/minio/minio:RELEASE.2025-02-18T16-25-55Z`, `make s3-test`).
-- cell-agent: local single process, `CELLHIVE_DURABILITY=auto` + `BucketWait=true` (bucket wait, RPO=0); the FS tier `realbench` runs in bucket mode.
+- cell-agent: local single process, `CELLHIVE_DURABILITY=auto`; the FS tier `realbench` runs in bucket mode.
 - Machine: single-machine loopback (no real cross-host RTT).
 
 ## Commands
@@ -83,7 +83,7 @@ Comparison between `CELLHIVE_CAPTURE=off` and the default (capture enabled, `CEL
 - **Capture overhead is latency, not the ceiling**: at c=1, capture ON is 341 rps vs OFF 3144 rps (p50 2.7ms vs 0.31ms); after increasing concurrency, both reach the **same write ceiling of ~5.5–6k rps/single cell**. The 1.1k at c=4 is only latency-bound (rps≈c/latency), **not the ceiling**.
 - **Single-cell write ceiling is ~5.5–6k rps**: KV put peaks at c=32 with 5500 rps, D1 at 5158 rps (capture ON); capture OFF peaks at c=8 with 6136 rps. **Reads** can reach ~30k rps (c=128). At peak, cell-agent CPU is ~2.1/8 cores for writes and ~4.7/8 cores for reads → **not a CPU/thread bottleneck**, but serialization by the single-cell SQLite single writer (one transaction + commit per write).
 - **Multiple cells only add up for local writes (capture OFF)**: 4 independent cells in parallel (each c=8, capture OFF) aggregate to **13.9k rps**; but with capture ON (RPO=0), multiple cells **do not add up**—the bottleneck is the object-storage sink (see the next section).
-- With `CELLHIVE_BUCKET_WAIT=false` (bucket-async), the capture committer **rejects** ack (`commit was not durable (mode "bucket-async")`)—by design, it does not provide capture ack for RPO>0.
+- Historical runs showed that capture rejected enqueue-only acknowledgements. The current server requires a durable proof before acknowledging.
 - Cold recovery/consistency (not a benchmark): 1000 acked KV writes → `kill -9` owner → new node takes over with an empty disk → reads back 1000/1000 (p50 0.27 ms).
 
 ### Single Cell vs Dual Cell (capture ON, LTX→bucket, RPO=0)

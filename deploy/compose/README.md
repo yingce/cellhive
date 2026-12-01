@@ -52,8 +52,7 @@ docker compose -f deploy/compose/docker-compose.yml \
 ```
 
 前述本机 active 配置现已合入双 agent fleet，日常仍使用 active 文件启停。
-有活 peer 时以 follower fsync 确认；无 peer 时仍按现有协议退为本地 spool，
-不等于双副本可用。两个容器在同一宿主机，不能代表跨机器容灾。
+上述已部署版本缺少 peer 时会回退本地 spool。当前源码的普通 fleet 写要求 follower fsync，缺少确认时失败。两个容器在同一宿主机，不能代表跨机器容灾。
 
 ## 本机恢复权威 v3
 

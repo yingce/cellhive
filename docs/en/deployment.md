@@ -126,7 +126,7 @@ When tools are missing (bun/docker/kubectl/helm/workerd), this step automaticall
 | `CELLHIVE_BUCKET` (`s3://…`) / `AWS_ENDPOINT_URL` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_REGION` | Object storage; locally use `CELLHIVE_BUCKET_DIR` |
 | `CELLHIVE_DO_RUNTIMES` | do-runtime list (DO placement), for example `do-runtime:8788` |
 | `CELLHIVE_OIDC_JWKS_URL` (+ `_ISSUER`/`_AUDIENCE`) | Optional: JWT/OIDC for admin (multi-tenant) |
-| `CELLHIVE_DURABILITY` / `CELLHIVE_BUCKET_WAIT` | Ack posture; `fleet` enforces RPO=0 |
+| `CELLHIVE_DURABILITY` | Write acknowledgement policy. Ordinary `fleet` writes wait for follower fsync |
 | `CELLHIVE_BASE_DOMAIN` | Optional: built-in worker domain `<ns>-<worker>.<base>`; wildcard is configured at the edge |
 
 ## Deployment Order (Rolling Upgrade)

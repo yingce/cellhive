@@ -6,6 +6,7 @@
 # Usage: scripts/rpo-zero-fault.sh
 # Env: N KILL_AT LEASE_TTL OUT
 set -uo pipefail
+
 ROOT=${ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
 cd "$ROOT"
 
@@ -117,7 +118,7 @@ if ! python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["integrity
   exit 1
 fi
 
-if [[ "$missing" == "0" && "$wrong" == "0" && "$ACKN" -gt 100 ]]; then
+if [[ "$missing" == "0" && "$wrong" == "0" && "$ACKN" -eq "$KILL_AT" && "$ACKN" -gt 100 ]]; then
   echo "RPO-ZERO: PASS ($ACKN acked keys all present and exact)" | tee -a "$OUT"
   exit 0
 fi

@@ -1,5 +1,7 @@
 # E2E scripts
 
+[中文 E2E 测试清单](INDEX.zh.md)
+
 In-repo e2e for the runtime paths that previously lived in `/tmp` ad-hoc scripts.
 
 ## Requirements
@@ -226,3 +228,16 @@ It sets waker/wake-repair to 10 minutes and requires delayed Queue/Alarm recover
 within 20 seconds, measured after backend PING readiness and before restarting
 the agent. The injected backend-down interval is excluded. JSON timing evidence
 is written to `recovery-results.json`; this local fixture is not a production SLO.
+
+### Strict fleet upgrade and follower loss
+
+Run `make e2e-fleet-upgrade` for the cross-version test or `make e2e-fleet-follower` for the follower outage alone. Both use isolated local filesystem storage by default. The upgrade driver builds the legacy agent and CLI from revision `ebf8e23a09fbea8592889b8806e7ecdf3ba2606a` using the local Git object database. A shallow checkout needs that revision fetched, or an explicit `--old-bin DIR` containing both legacy binaries. Use `--new-bin DIR` for prebuilt current binaries. Each run prints its private artifact directory containing agent logs, the acknowledged key/value ledger and, for upgrades, the migration plan.
+
+For real HK COS, supply an **exclusively allocated empty test bucket** in ap-hongkong, boto3, and a credentials file with the same AWS key variables as the HK runner. The cluster writes global control and node coordination records. Reserve the bucket for this run; the driver checks emptiness and refuses the shared HK review bucket. The upgrade uses a local backup of this fresh fixture's LTX objects for prepare, verifies it against the stopped target during apply, and serves all agent workloads against real COS. The local backup serves this never-deleted first-generation fixture only. Remote objects are retained for inspection and require cleanup before another run in the same bucket.
+
+```sh
+make build
+python3 scripts/e2e/fleet-upgrade.py --case upgrade --hk-bucket "$HK_DISPOSABLE_BUCKET" --credentials "$HK_TEST_CREDS"
+```
+
+In the follower fault phase an ordinary HTTP write remains pending through peer lease expiry. The driver inspects the local SQLite row, runs the owner's live bucket conformance probe, checks fleet/spool counters, restores the follower, and requires the original request to succeed. Both cases then kill the confirmed owner, unmount its test data directory, verify the ledger after takeover, drain the survivor, and reread every value on a new identity with an empty disk.

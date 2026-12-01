@@ -186,9 +186,11 @@ def search(sql, stype):
     if "hits" not in r: return None,r
     return r["hits"],r
 fail=0
+# Runtime exporters set the OTLP LogRecord trace ID (ADR-222). OpenObserve
+# indexes it as trace_id for both console and invocation rows.
 print("=== logs: tenant namespace + trace id ===")
-hits,r=search(f"select * from \"default\" where cellhive_namespace='{ns}' and cellhive_worker='obsprobe' and cellhive_request_id='obs-request-2' and cellhive_trace_id='{tid}'","logs")
-matching=[h for h in (hits or []) if h.get("cellhive_trace_id")==tid and h.get("cellhive_request_id")=="obs-request-2" and h.get("cellhive_event_type")=="fetch" and h.get("cellhive_outcome")=="ok" and h.get("cellhive_script_version")]
+hits,r=search(f"select * from \"default\" where cellhive_namespace='{ns}' and cellhive_worker='obsprobe' and cellhive_request_id='obs-request-2' and trace_id='{tid}'","logs")
+matching=[h for h in (hits or []) if h.get("trace_id")==tid and h.get("cellhive_request_id")=="obs-request-2" and h.get("cellhive_event_type")=="fetch" and h.get("cellhive_outcome")=="ok" and h.get("cellhive_script_version")]
 structured=[h for h in matching if h.get("body","").startswith("openobserve-e2e") and (lambda a: len(a)==2 and a[1].get("path")=="/slow" and a[1].get("structured")==True)(json.loads(h.get("cellhive_message_args","[]")))]
 if structured:
     print(f"  ok: {len(hits)} log row(s), structured args/version/request id/trace id matched"); print("  sample:",json.dumps(structured[0])[:450])
@@ -196,7 +198,7 @@ else:
     print("  FAIL logs:",json.dumps(r)[:1400]); fail=1
 for kind in ("queue","cron","workflow"):
     async_hits,async_result=search(f"select * from \"default\" where cellhive_namespace='{ns}' and cellhive_event_type='{kind}' and body='invocation'","logs")
-    async_rows=[h for h in (async_hits or []) if h.get("cellhive_request_id") and h.get("cellhive_trace_id") and h.get("cellhive_outcome")=="success"]
+    async_rows=[h for h in (async_hits or []) if h.get("cellhive_request_id") and h.get("trace_id") and h.get("cellhive_outcome")=="success"]
     if async_rows:
         print(f"  ok: {kind} invocation request id and trace id matched; sample:",json.dumps(async_rows[0])[:350])
         if kind=="queue":
@@ -210,7 +212,7 @@ for kind in ("queue","cron","workflow"):
             if len(mixed)!=1:
                 print("  FAIL mixed Queue producer links:",json.dumps(async_rows)[:1600]); fail=1
             else:
-                queue_trace_id=mixed[0]["cellhive_trace_id"]
+                queue_trace_id=mixed[0]["trace_id"]
                 print("  ok: one Queue batch linked two producer traces; consumer trace:",queue_trace_id)
     else:
         print(f"  FAIL {kind} invocation correlation:",json.dumps(async_result)[:1400]); fail=1
@@ -222,7 +224,7 @@ if hits:
 else:
     print("  FAIL traces:",json.dumps(r)[:300]); fail=1
 if 'queue_trace_id' in locals():
-    queue_spans,queue_result=search(f"select * from \"default\" where trace_id='{queue_trace_id}'","traces")
+    queue_spans,queue_result=search(f"select * from \"default\" where trace_id='{queue_trace_id}' and operation_name='queue.consume'","traces")
     consumer=[h for h in (queue_spans or []) if (h.get("operation_name") or h.get("span_name") or h.get("name"))=="queue.consume"]
     if len(consumer)!=1:
         print("  FAIL Queue consumer span:",json.dumps(queue_result)[:1600]); fail=1
@@ -234,7 +236,8 @@ if 'queue_trace_id' in locals():
         message_ids={link["request_id"]:link["message_id"] for link in json.loads(mixed[0]["cellhive_producer_links"])}
         want={("obs-queue-producer","11111111111111111111111111111111","2222222222222222",message_ids["obs-queue-producer"]),
               ("obs-queue-producer-2","33333333333333333333333333333333","4444444444444444",message_ids["obs-queue-producer-2"])}
-        if got!=want or span.get("parent_span_id"):
+        if (got!=want or span.get("parent_span_id") or span.get("reference_parent_span_id")
+            or span.get("span_id")!=mixed[0].get("span_id")):
             print("  FAIL Queue consumer span links/parent:",json.dumps(span)[:1800]); fail=1
         else:
             print("  ok: Queue consumer span has two per-message OTLP links and no parent:",json.dumps(span)[:1400])

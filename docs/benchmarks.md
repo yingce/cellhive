@@ -8,7 +8,7 @@
 
 - Go：`/usr/local/go`（`go version` 见运行输出）。
 - 对象存储：FS bucket（`-bucket-dir`）或本地 MinIO（`quay.io/minio/minio:RELEASE.2025-02-18T16-25-55Z`，`make s3-test`）。
-- cell-agent：本机单进程，`CELLHIVE_DURABILITY=auto` + `BucketWait=true`（bucket 等待，RPO=0）；FS 档 `realbench` 为 bucket 模式。
+- cell-agent：本机单进程，`CELLHIVE_DURABILITY=auto`；FS 档 `realbench` 为 bucket 模式。
 - 机器：单机 loopback（无真实跨主机 RTT）。
 
 ## 命令
@@ -83,7 +83,7 @@ CELLHIVE_BUCKET=s3://cellhive AWS_ENDPOINT_URL=http://127.0.0.1:9000 \
 - **捕获开销是延迟，不是天花板**：c=1 时 capture ON 341 rps vs OFF 3144 rps（p50 2.7ms vs 0.31ms）；加并发后两者到达**同一写上限 ~5.5–6k rps/单 cell**。c=4 的 1.1k 只是延迟受限（rps≈c/latency），**不是上限**。
 - **单 cell 写上限 ~5.5–6k rps**：KV put 峰值 c=32 5500 rps、D1 5158 rps（capture ON）；capture OFF 峰值 c=8 6136 rps。**读**可达 ~30k rps（c=128）。peak 时 cell-agent CPU 写 ~2.1/8 核、读 ~4.7/8 核 → **非 CPU/线程瓶颈**，而是单 cell SQLite 单写者（每写一个事务+提交）串行。
 - **多 cell 只在本地写（capture OFF）叠加**：4 个独立 cell 并行（各 c=8，capture OFF）聚合 **13.9k rps**；但 capture ON（RPO=0）时多 cell **不叠加**——瓶颈是对象存储 sink（见下节）。
-- `CELLHIVE_BUCKET_WAIT=false`（bucket-async）下捕获 committer **拒绝** ack（`commit was not durable (mode "bucket-async")`）——设计上不提供 RPO>0 的捕获 ack。
+- 历史测试中，捕获提交拒绝入队即返回的确认；当前服务端在取得持久化证明后才确认。
 - 冷恢复/一致性（非基准）：1000 acked KV 写 → `kill -9` owner → 空盘新节点接管 → 读回 1000/1000（p50 0.27 ms）。
 
 ### 单 cell vs 双 cell（capture ON，LTX→bucket，RPO=0）
