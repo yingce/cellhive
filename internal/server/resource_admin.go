@@ -86,8 +86,14 @@ func (s *Server) doResourceCreate(w http.ResponseWriter, r *http.Request, kind s
 	if !s.authorizeNS(w, r, req.Namespace) {
 		return
 	}
-	if req.Scope == "" {
-		req.Scope = defaultResourceScope(req.Namespace, req.Kind, req.Name)
+	defaultScope := defaultResourceScope(req.Namespace, req.Kind, req.Name)
+	if control.CellResourceKind(req.Kind) {
+		// Older clients send this value even when no scope flag was used.
+		if req.Scope == defaultScope {
+			req.Scope = ""
+		}
+	} else if req.Scope == "" {
+		req.Scope = defaultScope
 	}
 	var cfg []byte
 	if len(req.Config) > 0 && string(req.Config) != "null" {
@@ -134,9 +140,17 @@ func (s *Server) doResourceCreate(w http.ResponseWriter, r *http.Request, kind s
 	var res control.Resource
 	if err := s.capturedWrite(r.Context(), control.ScopeFor(req.Namespace), func() error {
 		var e error
-		res, e = s.Control.CreateResourceWithConfig(r.Context(), req.Namespace, req.Kind, req.Name, req.Scope, cfg, "admin")
+		if control.CellResourceKind(req.Kind) {
+			res, e = s.Control.CreateCellResourceWithScope(r.Context(), req.Namespace, req.Kind, req.Name, req.Scope, cfg, "admin")
+		} else {
+			res, e = s.Control.CreateResourceWithConfig(r.Context(), req.Namespace, req.Kind, req.Name, req.Scope, cfg, "admin")
+		}
 		return e
 	}); err != nil {
+		if errors.Is(err, control.ErrInvalidResourceScope) {
+			writeErr(w, http.StatusBadRequest, "invalid_resource_scope", err.Error())
+			return
+		}
 		if generated.User != "" && len(cfg) > 0 {
 			_ = hyperdriveauth.Deprovision(r.Context(), string(cfg), generated)
 		}
@@ -153,7 +167,7 @@ func (s *Server) doResourceCreate(w http.ResponseWriter, r *http.Request, kind s
 		}
 	}
 	if req.Kind == "vectorize" {
-		s.invalidateVectorizeConfig(req.Namespace, req.Name)
+		s.invalidateVectorizeConfig(req.Namespace, res.ID)
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -178,6 +192,22 @@ func (s *Server) doResourceList(w http.ResponseWriter, r *http.Request, kind str
 	if filter == "" {
 		filter = r.URL.Query().Get("kind")
 	}
+	if name := r.URL.Query().Get("name"); filter == "vectorize" && name != "" {
+		reader := s.BackgroundControl()
+		resource, err := reader.ResourceByName(r.Context(), ns, filter, name)
+		if errors.Is(err, control.ErrNotFound) {
+			resource, err = reader.ResourceByID(r.Context(), ns, filter, name)
+		}
+		switch {
+		case errors.Is(err, control.ErrNotFound):
+			writeErr(w, http.StatusNotFound, "resource_not_found", "no registered Vectorize index "+name)
+		case err != nil:
+			writeErr(w, http.StatusServiceUnavailable, "resource_lookup_failed", err.Error())
+		default:
+			writeJSON(w, http.StatusOK, resource)
+		}
+		return
+	}
 	res, err := s.Control.Resources(r.Context(), ns, filter)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "resources_failed", err.Error())
@@ -200,8 +230,9 @@ func (s *Server) doResourceDelete(w http.ResponseWriter, r *http.Request, kind s
 	if kind == "" {
 		kind = q.Get("kind")
 	}
-	if ns == "" || kind == "" || name == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "namespace, kind and name are required")
+	id := q.Get("resource_id")
+	if ns == "" || kind == "" || (name == "" && id == "") || (id != "" && !control.CellResourceKind(kind)) {
+		writeErr(w, http.StatusBadRequest, "bad_request", "namespace, kind and a resource selector are required")
 		return
 	}
 	if !s.authorizeNS(w, r, ns) {
@@ -210,14 +241,41 @@ func (s *Server) doResourceDelete(w http.ResponseWriter, r *http.Request, kind s
 	if s.forwardOrClaim(w, r, control.Scope(), nil) {
 		return
 	}
-	scope, ok, err := s.Control.Binding(r.Context(), ns, kind, name)
+	var scope, resourceID string
+	var ok bool
+	var err error
+	if control.CellResourceKind(kind) {
+		var resource control.Resource
+		if id != "" {
+			name = id
+			resource, err = s.Control.ResourceByID(r.Context(), ns, kind, id)
+		} else {
+			resource, err = s.Control.GetResource(r.Context(), ns, kind, name)
+		}
+		if err == nil {
+			name, scope, resourceID, ok = resource.Name, resource.Scope, resource.ID, true
+		} else if errors.Is(err, control.ErrNotFound) {
+			if (kind == "kv" || kind == "queue") && id == "" {
+				scope, ok, err = s.Control.Binding(r.Context(), ns, kind, name)
+			} else {
+				err = nil
+			}
+		}
+	} else {
+		scope, ok, err = s.Control.Binding(r.Context(), ns, kind, name)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "resource_lookup_failed", err.Error())
 		return
 	}
 	if !ok {
 		if _, err := s.Control.ResourceCleanup(r.Context(), ns, kind, name); err == nil {
-			if err := s.capturedWrite(r.Context(), control.Scope(), func() error { return s.Control.DeleteResource(r.Context(), ns, kind, name, actorFor(r.Context())) }); err != nil {
+			if err := s.capturedWrite(r.Context(), control.Scope(), func() error {
+				if id != "" {
+					return s.Control.DeleteResourceWithID(r.Context(), ns, kind, name, id, actorFor(r.Context()))
+				}
+				return s.Control.DeleteResource(r.Context(), ns, kind, name, actorFor(r.Context()))
+			}); err != nil {
 				s.writeResourceRevocationError(w, r, ns, kind, name, err)
 				return
 			}
@@ -232,7 +290,11 @@ func (s *Server) doResourceDelete(w http.ResponseWriter, r *http.Request, kind s
 	}
 	// The live declaration may come from a worker version rather than the
 	// registry; the referencing set tells us whether revoking breaks something.
-	refs, rerr := s.Control.ResourceReferencedBy(r.Context(), ns, kind, name, scope)
+	ref := name
+	if resourceID != "" {
+		ref = resourceID
+	}
+	refs, rerr := s.Control.ResourceReferencedBy(r.Context(), ns, kind, ref, scope)
 	if rerr != nil {
 		writeErr(w, http.StatusInternalServerError, "resource_lookup_failed", rerr.Error())
 		return
@@ -260,14 +322,21 @@ func (s *Server) doResourceDelete(w http.ResponseWriter, r *http.Request, kind s
 		}
 	}
 	if err := s.capturedWrite(r.Context(), control.ScopeFor(ns), func() error {
+		if resourceID != "" {
+			return s.Control.DeleteResourceWithID(r.Context(), ns, kind, name, resourceID, actorFor(r.Context()))
+		}
 		return s.Control.DeleteResource(r.Context(), ns, kind, name, actorFor(r.Context()))
 	}); err != nil {
+		if errors.Is(err, control.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "resource_not_found", err.Error())
+			return
+		}
 		if errors.Is(err, control.ErrResourceScopeShared) {
 			writeErr(w, 409, "resource_scope_shared", err.Error())
 			return
 		}
 		if kind == "kv" || kind == "queue" {
-			s.writeResourceRevocationError(w, r, ns, kind, name, err)
+			s.writeResourceRevocationError(w, r, ns, kind, ref, err)
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, "resource_delete_failed", err.Error())
@@ -286,7 +355,7 @@ func (s *Server) doResourceDelete(w http.ResponseWriter, r *http.Request, kind s
 	}
 	var cleanup *control.ResourceCleanup
 	if kind == "kv" || kind == "queue" {
-		job, err := s.Control.ResourceCleanup(r.Context(), ns, kind, name)
+		job, err := s.Control.ResourceCleanup(r.Context(), ns, kind, ref)
 		if err != nil && !errors.Is(err, control.ErrNotFound) {
 			writeErr(w, 500, "cleanup_lookup_failed", err.Error())
 			return
@@ -298,7 +367,7 @@ func (s *Server) doResourceDelete(w http.ResponseWriter, r *http.Request, kind s
 		}
 	}
 	if kind == "vectorize" {
-		s.invalidateVectorizeConfig(ns, name)
+		s.invalidateVectorizeConfig(ns, ref)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "namespace": ns, "kind": kind, "name": name,

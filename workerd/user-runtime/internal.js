@@ -2,10 +2,10 @@
 import { bindingStub, WorkflowBridgeTarget } from "bindings.js";
 import { authorized as verifyInternal, internalHeaders } from "jwt.js";
 import { budgetErrorBody, checkedWorkerGet, workerLimits } from "budget.js";
-import { BINDING_INIT_SOURCE, ByteLRU, cacheSource, sourceCache, jsonWeight, quotaSource, invocationSource } from "lifecycle.js";
+import { BINDING_INIT_SOURCE, ByteLRU, cacheSource, sourceCache, textWeight, jsonWeight, quotaSource, invocationSource, tenantModules } from "lifecycle.js";
 import { exportLogRecords, exportSpans, traceIds } from "telemetry.js";
 import { decode, encode } from "rpc-codec.js";
-export { KV, D1Database, R2Bucket, QueueProducer, ServiceBinding, AI, Hyperdrive , DurableObjectNamespace, WorkflowBinding, Vectorize } from "bindings.js";
+export { KV, D1Database, R2Bucket, QueueProducer, ServiceBinding, AI, Images, Hyperdrive , DurableObjectNamespace, WorkflowBinding, Vectorize } from "bindings.js";
 export { TenantTail } from "log-tail.js";
 import { tailQuery, readLogCapture } from "log-tail.js";
 //
@@ -25,6 +25,16 @@ import { tailQuery, readLogCapture } from "log-tail.js";
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
+    if (url.pathname === "/_cellhive/internal/images/info" || url.pathname === "/_cellhive/internal/images/output") {
+      if (req.method !== "POST") return new Response(null, { status: 405 });
+      if (!await verifyInternal(req, env.CELL_TOKEN)) return json({ error: "unauthorized" }, 401);
+      const headers = new Headers({ authorization: "Bearer " + env.IMAGES_TOKEN });
+      const contentType = req.headers.get("content-type");
+      if (contentType !== null) headers.set("content-type", contentType);
+      return env.IMAGES_SERVICE.fetch("http://images" + url.pathname.slice("/_cellhive/internal/images".length), {
+        method: "POST", headers, body: req.body,
+      });
+    }
     if (req.method === "GET" && url.pathname === "/v1/internal/logs/events") return tailQuery(req, env);
     if (url.pathname === "/healthz") { scheduleDispatchSweep(env, ctx); return new Response("ok"); }
     if(env.CH_POOL_TARGET&&env.CH_POOL_TARGET!=="null"){
@@ -432,7 +442,6 @@ function variantSuffix(tailOn) {
 // platform WorkflowEntrypoint base and loads the workflow wrapper (P2 workflows).
 async function loadWorkflowWorker(env, ctx, body) {
   await refreshLogCapture(env);
-  const source = await rewrittenSource(env, body.bundle_sha, "workflow");
   // Include the version when given: a binding/vars-only redeploy keeps the sha
   // but must not reuse the old isolate/env (see loader.js workerStub).
   const spec = await specFor(env, body);
@@ -456,7 +465,7 @@ async function loadWorkflowWorker(env, ctx, body) {
       "workflow-wrapper.js": platformConsts(spec && spec.bindings) + env.WF_WRAPPER_SRC,
       "__cellhive-bindings.js": platformConsts(spec && spec.bindings) + BINDING_INIT_SOURCE,
       "cellhive-workflow.js": env.WF_BASE_SRC,
-      "tenant.js": source,
+      ...await dispatchModules(env, body.bundle_sha, "workflow"),
       "facades.js": env.FACADES_SRC,
       "rpc-codec.js": env.RPC_CODEC_SRC,
       "__cellhive-quota.js": quotaSource((body.limits || spec.limits)?.subrequests, spec.bindings),
@@ -478,7 +487,9 @@ async function loadWorkflowWorker(env, ctx, body) {
 // credentials and URLs remain in the host (ADR-186/230).
 function platformConsts(spec, tailKey = "") {
   const names = (kind) => Object.entries(spec || {}).filter(([, b]) => b && b.kind === kind).map(([n]) => n);
-  return `;const __cellhivePlatform = Object.freeze({ tracedBindings: ${JSON.stringify(Object.entries(spec || {}).filter(([, s]) => s.kind !== "hyperdrive").map(([name]) => name))}, kvBindings: ${JSON.stringify(names("kv"))}, d1Bindings: ${JSON.stringify(names("d1"))}, r2Bindings: ${JSON.stringify(names("r2"))}, queueBindings: ${JSON.stringify(names("queue"))}, doBindings: ${JSON.stringify(names("do"))} }); const __cellhiveTailKey = ${JSON.stringify(tailKey)};\n`;
+  const imagesNames = names("images");
+  const images = imagesNames.length ? `, imagesBindings: ${JSON.stringify(imagesNames)}` : "";
+  return `;const __cellhivePlatform = Object.freeze({ tracedBindings: ${JSON.stringify(Object.entries(spec || {}).filter(([, s]) => s.kind !== "hyperdrive").map(([name]) => name))}, kvBindings: ${JSON.stringify(names("kv"))}, d1Bindings: ${JSON.stringify(names("d1"))}, r2Bindings: ${JSON.stringify(names("r2"))}${images}, queueBindings: ${JSON.stringify(names("queue"))}, doBindings: ${JSON.stringify(names("do"))} }); const __cellhiveTailKey = ${JSON.stringify(tailKey)};\n`;
 }
 
 // tenantEnv builds the loaded env: vars + migrated entrypoint stubs. The
@@ -515,7 +526,6 @@ async function loadWorker(env, ctx, body) {
     cached.lastUsed = Date.now();
     return checkedWorkerGet(env.LOADER, loaderId, cached.code, spec.vars, spec.bindings, "user");
   }
-  const source = await rewrittenSource(env, body.bundle_sha, "worker");
   const tailKey = tailOn ? crypto.randomUUID() : "";
   const workerCode = {
     compatibilityDate: body.compat_date || spec.compat_date || "2026-06-15",
@@ -527,7 +537,7 @@ async function loadWorker(env, ctx, body) {
       "__cellhive-lifecycle.js": `import { WorkerEntrypoint, abortIsolate } from "cloudflare:workers"; export class CellHiveLifecycle extends WorkerEntrypoint { retire() { abortIsolate("cellhive: retired"); } }`,
       "wrapper.js": platformConsts(spec && spec.bindings, tailKey) + env.WRAPPER_SRC,
       "__cellhive-bindings.js": platformConsts(spec && spec.bindings) + BINDING_INIT_SOURCE,
-      "tenant.js": source,
+      ...await dispatchModules(env, body.bundle_sha, "worker"),
       "facades.js": env.FACADES_SRC,
       "rpc-codec.js": env.RPC_CODEC_SRC,
       "__cellhive-quota.js": quotaSource((body.limits || spec.limits)?.subrequests, spec.bindings),
@@ -597,7 +607,7 @@ const DISPATCH_IDLE_MS = 10 * 60 * 1000;
 const DISPATCH_WORKFLOW_IDLE_MS = 60 * 60 * 1000;
 const DISPATCH_SWEEP_MS = 5000;
 let dispatchSweptAt = 0;
-const bundleCache = sourceCache(BUNDLE_CACHE_MAX);
+const bundleCache = sourceCache(BUNDLE_CACHE_MAX, value => typeof value === "string" ? textWeight(value) : jsonWeight(value));
 // Original and rewritten sources share one budget: an isolate must not hold two
 // copies of a large immutable bundle. A rewritten hit is checked before the
 // original is loaded, so steady-state dispatch never re-downloads.
@@ -626,24 +636,25 @@ async function loadSource(env, sha) {
   return p;
 }
 
-// Queue/cron dispatch re-loads the immutable bundle source every call. The
-// platform import rewrites are deterministic per sha and module variant, so
-// cache the rewritten text instead of running four replaceAll scans per batch.
-async function rewrittenSource(env, sha, variant) {
+// Rewrite imports after unpacking multipart source, relative to each module.
+// The decoded modules and the raw source share the same bounded cache.
+async function dispatchModules(env, sha, variant) {
   const key = sha + "~" + variant;
   const cached = rewrittenCache.get(key);
   if (cached !== undefined) return cached;
   const source = await loadSource(env, sha);
-  const out = variant === "workflow"
-    ? source
-      .replaceAll('"cloudflare:workers"', '"cellhive-workflow.js"')
-      .replaceAll("'cloudflare:workers'", "'cellhive-workflow.js'")
-      .replaceAll('"cloudflare:workflows"', '"cellhive-workflow.js"')
-      .replaceAll("'cloudflare:workflows'", "'cellhive-workflow.js'")
-    : source
-      .replaceAll('"cloudflare:workers"', '"__cellhive-invocation-workers.js"')
-      .replaceAll("'cloudflare:workers'", "'__cellhive-invocation-workers.js'");
-  return cacheSource(rewrittenCache, key, out);
+  const workflow = variant === "workflow";
+  const platformModule = workflow ? "cellhive-workflow.js" : "__cellhive-invocation-workers.js";
+  const imports = workflow ? ["cloudflare:workers", "cloudflare:workflows"] : ["cloudflare:workers"];
+  const out = tenantModules(source, false, (code, name) => {
+    const root = name ? "../".repeat(name.split("/").length) : "";
+    const target = JSON.stringify(root + platformModule);
+    for (const specifier of imports) {
+      code = code.replaceAll('"' + specifier + '"', target).replaceAll("'" + specifier + "'", target);
+    }
+    return code;
+  });
+  return rewrittenCache.set(key, out);
 }
 
 // specFor resolves the binding spec + vars for a dispatch body. An explicit

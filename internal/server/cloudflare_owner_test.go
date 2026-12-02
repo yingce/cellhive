@@ -103,7 +103,8 @@ func TestCloudflareNamespaceCreateWritesToControlOwner(t *testing.T) {
 	if created.Code != http.StatusOK {
 		t.Fatalf("follower kv namespace create = %d: %s", created.Code, created.Body.String())
 	}
-	if _, err := owner.Control.GetResource(ctx, "acme", "kv", "CHTEST"); err != nil {
+	kv, err := owner.Control.GetResource(ctx, "acme", "kv", "CHTEST")
+	if err != nil {
 		t.Fatalf("namespace created through a follower is missing on the control owner: %v", err)
 	}
 	if _, err := follower.Control.GetResource(ctx, "acme", "kv", "CHTEST"); !errors.Is(err, control.ErrNotFound) {
@@ -114,7 +115,7 @@ func TestCloudflareNamespaceCreateWritesToControlOwner(t *testing.T) {
 	// check; the namespace must be visible there.
 	list := cfDo(t, owner.AdminHandler(), http.MethodGet,
 		"/client/v4/accounts/acme/storage/kv/namespaces", nil)
-	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), `"id":"CHTEST"`) {
+	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), `"id":"`+kv.ID+`"`) {
 		t.Fatalf("owner namespace list = %d: %s", list.Code, list.Body.String())
 	}
 
@@ -122,7 +123,7 @@ func TestCloudflareNamespaceCreateWritesToControlOwner(t *testing.T) {
 	// resource named CHTEST": it resolves the same registry at the control owner,
 	// so a namespace created through a follower must be visible there too.
 	stats := adminDo(t, follower.AdminHandler(), http.MethodGet,
-		"/v1/kv/stats?namespace=acme&name=CHTEST", "admin-tok", "")
+		"/v1/kv/stats?namespace=acme&name="+kv.ID, "admin-tok", "")
 	if stats.Code != http.StatusOK {
 		t.Fatalf("follower kv stats for a namespace created through the follower = %d: %s", stats.Code, stats.Body.String())
 	}
@@ -164,7 +165,11 @@ func TestCloudflarePublishSeesNamespaceCreatedThroughFollower(t *testing.T) {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	part, _ := mw.CreateFormField("metadata")
-	_, _ = part.Write([]byte(`{"main_module":"worker.js","compatibility_date":"2026-09-23","bindings":[{"type":"kv_namespace","name":"CHTEST","namespace_id":"CHTEST"}]}`))
+	kv, err := owner.Control.GetResource(t.Context(), "acme", "kv", "CHTEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte(`{"main_module":"worker.js","compatibility_date":"2026-09-23","bindings":[{"type":"kv_namespace","name":"CHTEST","namespace_id":"` + kv.ID + `"}]}`))
 	part, _ = mw.CreateFormFile("worker.js", "worker.js")
 	_, _ = part.Write([]byte("export default { fetch() { return new Response('ok') } }"))
 	if err := mw.Close(); err != nil {

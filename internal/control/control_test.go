@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -1126,5 +1127,86 @@ func TestDeployConsumerConcurrencyBound(t *testing.T) {
 	}
 	if _, err := s.Deploy(ctx, "acme", "consumer", DeploySpec{BundleSHA: "sha", Consumers: []Consumer{{Queue: "jobs", MaxConcurrency: 100}}}, "ops"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestD1ResourceUUIDLifecycle(t *testing.T) {
+	s := newStore(t, false)
+	ctx := t.Context()
+	for _, ns := range []string{"acme", "other"} {
+		r, err := s.CreateResource(ctx, ns, "d1", "orders", ns+"/__d1__/orders", "test")
+		if err != nil || r.ID != "orders" {
+			t.Fatalf("legacy registration: %+v, %v", r, err)
+		}
+	}
+	before, err := s.CreateD1Resource(ctx, "acme", "orders", "test")
+	if err != nil || before.ID != "orders" || before.Scope != "acme/__d1__/orders" {
+		t.Fatalf("enabling allocator moved the old DB: %+v, %v", before, err)
+	}
+	if err := s.DeleteD1Resource(ctx, "acme", "orders", before.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.CreateD1Resource(ctx, "acme", "orders", "test")
+	if err != nil || len(after.ID) != 36 || after.ID[14] != '4' || !strings.ContainsRune("89ab", rune(after.ID[19])) || after.Scope != "acme/__d1__/"+after.ID {
+		t.Fatalf("new DB has no UUIDv4 scope: %+v, %v", after, err)
+	}
+	retry, err := s.CreateD1Resource(ctx, "acme", "orders", "test")
+	if err != nil || retry.ID != after.ID || retry.CreatedMs != after.CreatedMs {
+		t.Fatalf("retry: %+v, %v", retry, err)
+	}
+	if _, ok, err := s.Binding(ctx, "acme", "d1", "orders"); ok || err != nil {
+		t.Fatalf("old ID followed the reused name: ok=%v, err=%v", ok, err)
+	}
+	if r, err := s.D1ResourceByID(ctx, "acme", after.ID); err != nil || r.Name != "orders" {
+		t.Fatalf("ID lookup: %+v, %v", r, err)
+	}
+	if _, err := s.D1ResourceByID(ctx, "other", after.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ID resolved across namespaces: %v", err)
+	}
+	if err := s.DeleteD1Resource(ctx, "acme", "orders", before.ID, "test"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale delete: %v", err)
+	}
+	if _, err := s.D1ResourceByID(ctx, "acme", after.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCellResourceIncarnations(t *testing.T) {
+	for _, kind := range []string{"d1", "kv", "queue", "r2", "workflow", "vectorize"} {
+		t.Run(kind, func(t *testing.T) {
+			s := newStore(t, true)
+			ctx := t.Context()
+			legacy, err := s.CreateResource(ctx, "acme", kind, "orders", "acme/__"+kind+"__/orders", "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Model a row saved before the ID column was populated by the new agent.
+			c, err := s.cell(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.DB.ExecContext(ctx, `UPDATE resources SET id='' WHERE ns=? AND kind=? AND name=?`, "acme", kind, "orders"); err != nil {
+				t.Fatal(err)
+			}
+			upgraded := New(s.cs, s.env)
+			same, err := upgraded.CreateCellResource(ctx, "acme", kind, "orders", nil, "test")
+			if err != nil || same.ID != "orders" || same.Scope != legacy.Scope {
+				t.Fatalf("legacy resource changed: %+v, %v", same, err)
+			}
+			if err := upgraded.DeleteResourceWithID(ctx, "acme", kind, "orders", "orders", "test"); err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := upgraded.CreateCellResource(ctx, "acme", kind, "orders", nil, "test")
+			if err != nil || len(fresh.ID) != 36 || fresh.ID[14] != '4' || fresh.Scope != "acme/__"+kind+"__/"+fresh.ID {
+				t.Fatalf("recreated resource did not receive a separate UUID scope: %+v, %v", fresh, err)
+			}
+			if _, allowed, err := upgraded.Binding(ctx, "acme", kind, "orders"); err != nil || allowed {
+				t.Fatalf("old ID resolved again: %v, %v", allowed, err)
+			}
+			got, err := upgraded.ResourceByID(ctx, "acme", kind, fresh.ID)
+			if err != nil || got != fresh {
+				t.Fatalf("UUID lookup: %+v, %v", got, err)
+			}
+		})
 	}
 }

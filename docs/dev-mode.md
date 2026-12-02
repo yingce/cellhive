@@ -110,19 +110,19 @@ cellhive dev  (Bun, 一个进程，零 Go)
 **Miniflare 4.20260714 实测暴露的绑定插件**（`*_PLUGIN_NAME` 导出）：
 `kv, d1, r2, queues, do, cache, service(core), assets(worker-loader), workflows, ai, ai-search, vectorize, hyperdrive, images, media, browser-rendering, email, dispatch-namespace, analytics-engine, pipelines, secrets-store, ratelimit, mtls, stream, vpc-networks, vpc-services, websearch, flagship, agent-memory, artifacts, version-metadata, hello-world`。
 
-**这说明 Miniflare 的"认识面"远宽于我们平台**（仍拒绝：`ai_search/dispatch_namespaces/secrets_store/send_email/browser/images/containers/flagship/pipelines/vpc/placement/site`；`vectorize`/`hyperdrive` 已由 ADR-158/129 支持）。因此：
+**这说明 Miniflare 的"认识面"远宽于我们平台**（仍拒绝：`ai_search/dispatch_namespaces/secrets_store/send_email/browser/containers/flagship/pipelines/vpc/placement/site`；`vectorize`/`hyperdrive` 已由 ADR-158/129 支持）。因此：
 
 | 绑定 | Miniflare | 我们平台 | 结果 |
 |---|---|---|---|
 | KV / D1 / R2 / Queue / DO / Cache / Service / Vars / Secrets / Assets | ✅ 本地实现 | ✅ 支持 | 一致 |
-| **`env.IMAGES`** | **有 `images` 插件 + 本地 `imagedelivery` worker 路径**；实测 `images:{binding:"IMAGES"}` 可构造且 worker **无凭据即可启动**（→ 本地实现） | **❌ 拒绝**（ADR-014） | **dev 会真的"能用"、deploy 被拦**（最危险的一类，必须靠 §8 兜） |
+| **`env.IMAGES`** | Miniflare 有 Images 插件。`cellhive dev` 遇到该绑定会明确报错。 | 自托管 user-runtime 支持 | 在本地 CellHive 环境运行 [Images 示例](../examples/images/README.md)。 |
 | `env.AI` / `env.BROWSER`（browser-rendering） | 有插件；**很可能是代理到 Cloudflare / 需账户凭据**（`browser-rendering` 有 localhost 控制路径，需 spike 确认） | ❌ 拒绝（本期） | dev 可能报"需要登录/凭据" |
 | `vectorize` | 只有配置 schema（workerd 无该服务，无本地模拟） | ✅ 平台支持（ADR-158），**dev 明确拒绝**（`DEV_UNSUPPORTED_BINDINGS`） | 用 `cellhive vectorize ...` 打真实命名空间 |
 | `hyperdrive` | 有插件（`localConnectionString`） | ✅ 支持（ADR-129） | dev 走 Miniflare `hyperdrives` |
 | `send_email` / `secrets_store` / `dispatch_namespaces` / `containers` … | 部分有插件 | ❌ 拒绝 | 明确拒绝 |
 
 **结论**：
-1. 用 Miniflare 做 dev，**用户可能在本地"用上"平台不支持的绑定**（最典型 `env.IMAGES`）。
+1. 用 Miniflare 做 dev，**用户可能在本地"用上"平台不支持的绑定**。
 2. 因此必须靠 **§8 的 deploy 服务端功能/兼容性拦截**兜住，并让 **CLI/dev 提前警告**（同一校验库）。
 3. "Miniflare 认识" ≠ "本地真跑"：AI/Browser 等大概率要 CF 凭据；dev 遇到时应给出"平台不支持 / 需凭据"的明确提示，而不是含糊成功。
 
@@ -134,7 +134,7 @@ cellhive dev  (Bun, 一个进程，零 Go)
 1. **bundle**：`bundle_sha` 在对象存储存在（内容寻址对象存在），`assets` 引用存在。
 2. **兼容日期**：`compatibility_date` ≤ manifest 给出的平台支持上限（当前 **2026-09-23**，真实二进制探针已验证）；超限报错并给出上限。
 3. **compatibility_flags**：必须在 pinned workerd 的已知集内（未知 flag 报 `No such compatibility flag` 类错误；`nodejs_compat` 等已知放行）。
-4. **绑定**：每个 binding 的 type 必须在**支持矩阵**内；不在则拒绝（`images/browser-rendering/send_email/ai_search/dispatch_namespaces/secrets_store/containers/...`）。平台支持但 dev 无法模拟的（当前仅 `vectorize`）在 dev 启动时**明确报错**。
+4. **绑定**：每个 binding 的 type 必须在**支持矩阵**内；不在则拒绝（`browser-rendering/send_email/ai_search/dispatch_namespaces/secrets_store/containers/...`）。平台支持但 dev 无法模拟的（例如 `images`、`vectorize`）在 dev 启动时**明确报错**。
 5. **资源引用**：binding 指向的资源（KV/D1/R2/Queue…）必须已在控制面登记（拒绝自动 provisioning，ADR-014）；否则错误提示对应 `cellhive <kind> create`。
 6. **DO 生命周期**：仅 `created`/`sqlite`（含 `new_classes/new_sqlite_classes`）；rename/delete/transfer/`script_name` 拒绝。
 7. **未知字段**：显式报错（字段路径 + 原因 + "是否计划支持"）。
@@ -191,7 +191,7 @@ bindings: KV(kv) DB(d1) BUCKET(r2) QUEUE(queue)
 url:      http://localhost:8787/        (host form: http://api.acme.localhost:8787/)
 workerd:  1.20260916.1 (pinned; Miniflare bundled version overridden)
 persist:  ./.cellhive-dev/miniflare
-warning:  binding "IMAGES" is not supported by the CellHive platform; deploy will be rejected.
+warning:  binding "browser-rendering" is not supported by the CellHive platform; deploy will be rejected.
 ```
 
 ## 12. 与生产的差异（必须显式）
@@ -216,7 +216,7 @@ warning:  binding "IMAGES" is not supported by the CellHive platform; deploy wil
 | Bun 不可用 | 报错并提示安装 Bun（或发布 `bun build --compile` 单文件 CLI） |
 | Bun 上 Miniflare 起不来（Node 兼容层） | **已 spike 通过**（Bun 1.4.0 起 Miniflare 正常）；若未来 Bun 版本回归，回退：用系统 Node 跑 Miniflare（仍零 Go），或 `--platform`（连本机真实 cell-agent） |
 | Miniflare workerd 版本 ≠ pinned | 按 §3 override；若无法 override，横幅警告漂移 + 契约测试在 pinned 上跑 |
-| 平台不支持的绑定（如 `IMAGES`） | dev 警告；`cellhive deploy` 服务端拒绝（§8），错误含字段路径 |
+| 平台不支持的绑定（如 `browser`） | dev 警告；`cellhive deploy` 服务端拒绝（§8），错误含字段路径 |
 | `compatibility_date` 超上限 | CLI 预检 + 服务端拒绝（当前 ≤ 2026-09-23） |
 | 端口占用 | 明确报错 + 占用 PID |
 
@@ -242,7 +242,7 @@ warning:  binding "IMAGES" is not supported by the CellHive platform; deploy wil
 1. 无 Bun 之外依赖、**无 Go 进程**：`cellhive dev` 在含 `wrangler.jsonc` 的项目起服务并打印 URL。
 2. `curl` 示例 KV/D1/R2/Queue/DO 可用；停止再起，`persist` 数据保留（`--clean` 重置）。
 3. 编辑 `main` → Miniflare 热重载生效；语法错误不崩、保留上一版。
-4. 使用平台**不支持**的绑定（如 `IMAGES`）：dev **警告**；`cellhive deploy` 由**服务端拒绝**并给出稳定 error code + 字段路径。
+4. 使用平台**不支持**的绑定（如 `browser`）：dev **警告**；`cellhive deploy` 由**服务端拒绝**并给出稳定 error code + 字段路径。
 5. `compatibility_date` 超 2026-09-23 / 未知 flag：CLI 预检 + 服务端拒绝。
 6. dev 用 workerd 版本 = 平台 pinned（override 生效）或横幅明确漂移。
 7. §9 对拍集在 Miniflare 与平台 cell-agent 上通过（或差异全部归入 §12 有意差异）。

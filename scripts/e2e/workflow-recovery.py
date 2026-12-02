@@ -59,8 +59,8 @@ class Proxy(http.server.BaseHTTPRequestHandler):
                 print('PROXY workflow failure', self.command, urllib.parse.urlsplit(self.path).path, code, body[:1024].decode('utf-8', errors='replace'), flush=True)
             if armed.is_set() and '/event/consume?' in self.path and code == 200 and json.loads(body).get('found'):
                 armed.clear()
-                # The real agent has waited for the bucket durability proof;
-                # withhold its response until the runtime and agent are killed.
+                # Withhold the response until the harness checks the bucket
+                # copy and kills both processes.
                 held.set()
                 release.wait(180)
             self.send_response(code)
@@ -156,6 +156,10 @@ try:
     armed.set()
     call('/event', id='crash', n=42)
     assert held.wait(30), 'did not intercept confirmed consume response'
+    # The fresh agent only has the bucket. Wait for locally confirmed writes
+    # to reach it while the consume response is still held by the proxy.
+    spool = base / 'agent' / 'upload-spool'
+    wait_for(lambda: not any(spool.rglob('*.spool')), 'upload spool drain', seconds=60)
     # No step.put can have happened: consume response has not reached workerd.
     stop(runtime.pid)
     for file in base.glob('*.pid'):

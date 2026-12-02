@@ -9,14 +9,13 @@ e2e_start_runtime rt "http://127.0.0.1:$E2E_AGENT_PORT" "$E2E_RT_PORT" "$E2E_RT_
 
 e2e_cli app create e2eb >/dev/null
 e2e_cli domain add e2eb e2e-b.test >/dev/null
-e2e_cli resource create e2eb kv KV >/dev/null
-e2e_cli resource create e2eb kv KV_ALIAS >/dev/null
-e2e_cli resource create e2eb d1 DB >/dev/null
-e2e_cli resource create e2eb r2 BUCKET >/dev/null
+KV_ID=$(e2e_cli resource create e2eb kv KV | jq -er .id) || e2e_fail "KV_ID registration"
+D1_ID=$(e2e_cli resource create e2eb d1 DB | jq -er .id)
+R2_ID=$(e2e_cli resource create e2eb r2 BUCKET | jq -er .id) || e2e_fail "R2_ID registration"
 SHA=$(e2e_upload "$E2E_ROOT/scripts/e2e/fixtures/bindings.js")
 [[ -n "$SHA" && "$SHA" != "null" ]] || e2e_fail "bundle upload failed"
 cat >"$E2E_BASE/deploy.json" <<JSON
-{"namespace":"e2eb","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"kv","name":"KV","id":"kv-shard"},{"type":"kv","name":"KV_ALIAS","id":"kv-shard"},{"type":"d1","name":"DB","id":"DB"},{"type":"r2","name":"R2A","id":"BUCKET"},{"type":"r2","name":"R2B","id":"BUCKET"}]}
+{"namespace":"e2eb","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"kv","name":"KV","id":"$KV_ID"},{"type":"kv","name":"KV_ALIAS","id":"$KV_ID"},{"type":"d1","name":"DB","id":"$D1_ID"},{"type":"r2","name":"R2A","id":"$R2_ID"},{"type":"r2","name":"R2B","id":"$R2_ID"}]}
 JSON
 OUT=$(e2e_deploy "$E2E_BASE/deploy.json")
 [[ "$(jq -r '.number // empty' <<<"$OUT")" = "1" ]] || e2e_fail "deploy: $OUT"

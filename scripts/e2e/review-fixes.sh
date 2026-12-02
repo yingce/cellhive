@@ -7,12 +7,12 @@ e2e_start_agent review "$E2E_AGENT_PORT" "$E2E_ADMIN_PORT" "http://127.0.0.1:$E2
 e2e_start_runtime rt "http://127.0.0.1:$E2E_AGENT_PORT" "$E2E_RT_PORT" "$E2E_RT_INTERNAL"
 e2e_cli app create review >/dev/null
 e2e_cli domain add review review.test >/dev/null
-e2e_cli resource create review d1 DB >/dev/null
-e2e_cli resource create review r2 BUCKET >/dev/null
-e2e_cli resource create review queue jobs >/dev/null
+D1_ID=$(e2e_cli resource create review d1 DB | jq -er .id)
+R2_ID=$(e2e_cli resource create review r2 BUCKET | jq -er .id)
+QUEUE_ID=$(e2e_cli resource create review queue jobs | jq -er .id)
 SHA=$(e2e_upload "$E2E_ROOT/scripts/e2e/fixtures/review-fixes.js")
 cat > "$E2E_BASE/deploy.json" <<JSON
-{"namespace":"review","worker":"review","bundle_sha":"$SHA","bindings":[{"type":"d1","name":"DB","id":"DB"},{"type":"r2","name":"BUCKET","id":"BUCKET"}],"consumers":[{"queue":"jobs","max_concurrency":101}]}
+{"namespace":"review","worker":"review","bundle_sha":"$SHA","bindings":[{"type":"d1","name":"DB","id":"$D1_ID"},{"type":"r2","name":"BUCKET","id":"$R2_ID"}],"consumers":[{"queue":"$QUEUE_ID","max_concurrency":101}]}
 JSON
 code=$(curl -sS -o "$E2E_BASE/rejected.json" -w '%{http_code}' -X POST   -H "Authorization: Bearer $(e2e_token admin)" -H 'content-type: application/json'   --data-binary @"$E2E_BASE/deploy.json" "http://127.0.0.1:$E2E_ADMIN_PORT/v1/control/deploy")
 e2e_need "$code" 400 "oversized queue concurrency must be rejected"

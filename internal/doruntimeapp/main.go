@@ -101,6 +101,8 @@ func Main() {
 		DOObjectIndex:     envTrue("CELLHIVE_DO_OBJECT_INDEX"),
 		AIURL:             getenv("CELLHIVE_AI_URL", ""),
 		AIKey:             getenv("CELLHIVE_AI_KEY", ""),
+		ImagesRuntimeURL:  strings.TrimRight(getenv("CELLHIVE_DISPATCH_URL", ""), "/"),
+		ImagesPublicURL:   strings.TrimRight(getenv("CELLHIVE_IMAGES_PUBLIC_URL", ""), "/"),
 		CellToken:         cellToken,
 		LogToken:          creds.Log,
 		DisableTenantLogs: !tenantLogCapture,

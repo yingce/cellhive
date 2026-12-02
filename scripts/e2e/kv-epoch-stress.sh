@@ -23,7 +23,6 @@ VALUE_BYTES=${E2E_STRESS_VALUE_BYTES:-96}
 VERIFY_WORKERS=${E2E_STRESS_VERIFY_WORKERS:-32}
 NS=e2ebatch
 RES=kv
-CELL_ID=KV
 # The suite runs longer than the default 300s scope-token TTL.
 export E2E_TOKEN_TTL=${E2E_TOKEN_TTL:-3600}
 A="http://127.0.0.1:$E2E_AGENT_PORT"
@@ -34,8 +33,7 @@ WRITER_LOG="$E2E_BASE/writer.log"
 WRITER_PID=""
 : >"$LEDGER"
 printf '%s\n' "$A" >"$ACTIVE"
-TOKEN=$(e2e_token scope "$NS" "$RES" KV)
-export TOKEN A B ACTIVE LEDGER NS TOTAL VALUE_BYTES WRITER_LOG
+export A B ACTIVE LEDGER NS TOTAL VALUE_BYTES WRITER_LOG
 
 start_owner() { e2e_start_agent perf "$E2E_AGENT_PORT" "$E2E_ADMIN_PORT" '' "$E2E_BASE/agent"; }
 start_peer()  { e2e_start_agent peer "$((E2E_PORT_BASE+4))" "$((E2E_PORT_BASE+5))" '' "$E2E_BASE/peer"; }
@@ -56,7 +54,9 @@ put_one() { # key value
 start_owner
 start_peer
 e2e_cli app create "$NS" >/dev/null
-e2e_cli resource create "$NS" "$RES" "$CELL_ID" >/dev/null
+CELL_ID=$(e2e_cli resource create "$NS" "$RES" KV | jq -er .id)
+TOKEN=$(e2e_token scope "$NS" "$RES" "$CELL_ID")
+export TOKEN
 
 echo "CELL_SCOPE=$NS/__kv__/$CELL_ID"
 echo "BUCKET_PREFIX=cells/$NS/__kv__/$CELL_ID/"

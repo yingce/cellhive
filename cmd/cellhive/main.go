@@ -67,15 +67,23 @@ func registeredResources(ns string) (func(kind, name string) bool, error) {
 	}
 	var out struct {
 		Resources []struct {
-			Kind string `json:"kind"`
-			Name string `json:"name"`
+			Kind  string `json:"kind"`
+			Name  string `json:"name"`
+			ID    string `json:"id"`
+			Scope string `json:"scope"`
 		} `json:"resources"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("decode resource list: %w", err)
 	}
 	for _, r := range out.Resources {
+		if r.ID != "" {
+			set[r.Kind+"|"+r.ID] = true
+		}
 		set[r.Kind+"|"+r.Name] = true
+		if r.Kind == "kv" && r.Scope != "" {
+			set[r.Kind+"|"+r.Scope] = true
+		}
 	}
 	return func(kind, name string) bool { return set[kind+"|"+name] }, nil
 }
@@ -410,26 +418,12 @@ func cmdKind(kind string, args []string) error {
 			return fmt.Errorf("usage: cellhive %s create <namespace> <name> [--scope <scope>] [--connection-string <url>]", kind)
 		}
 		fs := flag.NewFlagSet(kind+" create", flag.ContinueOnError)
-		scope := fs.String("scope", "", "resource cell scope (default <ns>/__<kind>__/<name>)")
+		scope := fs.String("scope", "", "scope assertion for an existing cell resource")
 		conn := fs.String("connection-string", "", "hyperdrive origin URL (sealed server-side)")
 		if err := fs.Parse(rest[3:]); err != nil {
 			return err
 		}
-		ns, name := rest[1], rest[2]
-		sc := *scope
-		if sc == "" {
-			sc = ns + "/__" + kind + "__/" + name
-		}
-		payload := map[string]string{"namespace": ns, "kind": kind, "name": name, "scope": sc}
-		if kind == "hyperdrive" && *conn != "" {
-			payload["connection_string"] = *conn
-		}
-		data, err := adminCall(http.MethodPost, "/v1/"+kind+"/resources", payload)
-		if err != nil {
-			return err
-		}
-		printJSON(data)
-		return nil
+		return kindCreate(kind, rest[1], rest[2], *scope, *conn)
 	case "list", "ls":
 		if len(rest) < 2 {
 			return fmt.Errorf("usage: cellhive %s list <namespace>", kind)
@@ -443,23 +437,15 @@ func cmdKind(kind string, args []string) error {
 		return nil
 	case "delete", "rm", "revoke":
 		if len(rest) < 3 {
-			return fmt.Errorf("usage: cellhive %s delete <namespace> <name> [--force]", kind)
+			return fmt.Errorf("usage: cellhive %s delete <namespace> <name-or-id> [--id] [--force]", kind)
 		}
 		fs := flag.NewFlagSet(kind+" delete", flag.ContinueOnError)
 		force := fs.Bool("force", false, "revoke even while worker versions still bind the resource")
+		byID := fs.Bool("id", false, "treat the selector as an immutable resource ID")
 		if err := fs.Parse(rest[3:]); err != nil {
 			return err
 		}
-		q := url.Values{"namespace": {rest[1]}, "name": {rest[2]}}
-		if *force {
-			q.Set("force", "1")
-		}
-		data, err := adminCall(http.MethodDelete, "/v1/"+kind+"/resources?"+q.Encode(), nil)
-		if err != nil {
-			return err
-		}
-		printJSON(data)
-		return nil
+		return kindDelete(kind, rest[1], rest[2], *force, *byID)
 	case "stats", "info":
 		if len(rest) < 3 {
 			return fmt.Errorf("usage: cellhive %s stats <namespace> <name> [--prefix <p>] [--exact] [--tables] [--limit N] [--scan]", kind)

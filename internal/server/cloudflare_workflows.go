@@ -40,7 +40,7 @@ func (s *Server) workflowResultWithProjection(ctx context.Context, ns, name stri
 	if err != nil {
 		return nil, err
 	}
-	result := map[string]any{"name": res.Name, "id": res.Name, "created_on": res.CreatedMs, "modified_on": res.CreatedMs}
+	result := map[string]any{"name": res.Name, "id": res.ID, "created_on": res.CreatedMs, "modified_on": res.CreatedMs}
 	if p != nil {
 		for _, app := range p.Apps {
 			if app.Namespace != ns {
@@ -48,7 +48,7 @@ func (s *Server) workflowResultWithProjection(ctx context.Context, ns, name stri
 			}
 			for _, worker := range app.Workers {
 				for _, b := range worker.Version.Bindings {
-					if b.Type == "workflow" && b.ID == name {
+					if b.Type == "workflow" && b.ID == res.ID {
 						result["script_name"] = worker.Worker
 						result["class_name"] = b.ClassName
 					}
@@ -174,8 +174,10 @@ func (s *Server) handleCloudflareWorkflowPut(w http.ResponseWriter, r *http.Requ
 	}
 	policyRaw, _ := json.Marshal(policy)
 	ns, name := r.PathValue("account_id"), r.PathValue("workflow_name")
-	_, err := s.Control.CreateResourceWithConfig(r.Context(), ns, "workflow", name, defaultResourceScope(ns, "workflow", name), policyRaw, "wrangler")
-	if err != nil {
+	if err := s.capturedWrite(r.Context(), control.Scope(), func() error {
+		_, err := s.Control.CreateCellResource(r.Context(), ns, "workflow", name, policyRaw, "wrangler")
+		return err
+	}); err != nil {
 		writeErr(w, http.StatusBadRequest, "workflow_put_failed", err.Error())
 		return
 	}
@@ -222,7 +224,9 @@ func (s *Server) handleCloudflareWorkflowDelete(w http.ResponseWriter, r *http.R
 		return
 	}
 	ns, name := r.PathValue("account_id"), r.PathValue("workflow_name")
-	if err := s.Control.DeleteResource(r.Context(), ns, "workflow", name, "wrangler"); err != nil && !errors.Is(err, control.ErrNotFound) {
+	if err := s.capturedWrite(r.Context(), control.Scope(), func() error {
+		return s.Control.DeleteResource(r.Context(), ns, "workflow", name, "wrangler")
+	}); err != nil && !errors.Is(err, control.ErrNotFound) {
 		writeErr(w, http.StatusBadRequest, "workflow_delete_failed", err.Error())
 		return
 	}

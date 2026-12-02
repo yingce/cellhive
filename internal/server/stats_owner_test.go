@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -10,7 +11,44 @@ import (
 
 	"cellhive/internal/cell"
 	"cellhive/internal/control"
+	"cellhive/internal/vectorize"
 )
+
+func TestVectorizeStatsWithSeparateControlAndIndexOwners(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	registry, registryOwner, registryHTTP := newControlForwardServer(t, dir, "registry")
+	index, indexOwner, indexHTTP := newControlForwardServer(t, dir, "index")
+	registryOwner.Advertise, indexOwner.Advertise = registryHTTP.URL, indexHTTP.URL
+	envelope, err := control.NewEnvelope(bytes.Repeat([]byte{9}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.Control = control.New(registry.Store, envelope)
+	registry.Vectorize = vectorize.New(registry.Store)
+	index.Vectorize = vectorize.New(index.Store)
+	if _, err := registryOwner.Claim(ctx, control.Scope(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Control.CreateApp(ctx, "acme", "test"); err != nil {
+		t.Fatal(err)
+	}
+	resource, err := registry.Control.CreateCellResource(ctx, "acme", "vectorize", "DOCS", []byte(`{"dimensions":2,"metric":"cosine"}`), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := indexOwner.Claim(ctx, vectorize.Scope("acme", resource.ID), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	write := vectorizeDo(t, index, http.MethodPost, "/v1/vectorize/upsert", "acme", resource.ID, `{"vectors":[{"id":"a","values":[1,0]}]}`)
+	if write.Code != http.StatusOK {
+		t.Fatalf("binding upsert = %d: %s", write.Code, write.Body.String())
+	}
+	rr := adminDo(t, registry.AdminHandler(), http.MethodGet, "/v1/vectorize/stats?namespace=acme&name=DOCS", "admin-tok", "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"vector_count":1`) {
+		t.Fatalf("forwarded stats = %d: %s", rr.Code, rr.Body.String())
+	}
+}
 
 // TestStatsResolveRegistryFromControlOwner pins ADR-209/228/229 for the stats
 // surface: a node that does not own the control cell must resolve the resource

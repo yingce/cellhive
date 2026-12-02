@@ -213,6 +213,14 @@ bin/cellhive vectorize drop-ann demo docs         # 回到 flat
 
 按 `docs/deployment.md` 逐服务滚动；`do-runtime` 弹性节点逐个替换（先等 `restoring=0`）。
 
+### 资源 ID 切换（短时停机）
+
+首次引入 UUID 资源身份使用以下步骤。
+
+1. 暂停入口流量及控制面变更。让全部旧 cell-agent 正常排空并退出，确认部署控制器已停止拉起旧版本。
+2. 确认没有旧进程后统一启动新版。检查 `/readyz`、control owner 版本和存量资源读写，再恢复流量及资源创建。
+3. 首个 UUID 分配后，回滚目标必须支持固定资源 ID 和对应运行时路由。
+
 ## 桶故障/迁移
 
 - 桶不可达：节点在 lease 过期后自 fence 退出（supervisor 重启）；

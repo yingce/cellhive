@@ -50,9 +50,39 @@ KV namespace 的单键读、批量读和列表查询共用每个驻留 cell 最�
 | KV/D1/R2/Queue/Workflows/Cron/ASSETS | **异步 Promise** | 可走进程外 `cell-agent`（`cell-agent` 拥有 SQLite） |
 | **DO `ctx.storage.sql` / `transactionSync`** | **同步** | 必须留在 workerd 进程内 → 原生 facet；持久化经 supervisor→cell-agent（见 [`durable-objects.md`](./durable-objects.md)） |
 
+## Images（本地实现）
+
+Worker 用 `images.binding` 声明 Images Binding。Go user-runtime 负责图片读取、变换、合成和文字栅格化。workerd 通过内部服务传递图片流。CellHive 在租户 namespace 下的 `__images__/hosted` cell 保存托管图片、元数据和直传预约，写入遵循现有 owner 和 capture 协议。
+
+| API | 本地实现 |
+|---|---|
+| `info` / `input` / `transform` / `output` | 输入 JPEG、PNG、GIF、WebP、AVIF、TIFF，SVG 可查类型。支持尺寸、裁剪、边距、翻转、旋转、色彩调整、锐化、模糊和本地焦点判断。输出 JPEG、PNG、GIF、WebP、AVIF、RGB/RGBA，GIF/WebP/AVIF 的主图可保留动画，叠加图使用首帧。GIF 与 WebP 互转以及 AVIF 转 GIF/WebP 时保留已声明的播放次数，超出目标格式表示范围时按其上限处理。 |
+| `draw` / `text` | 支持叠图、定位、重复、透明度和 Porter–Duff 合成。字体 URL 走租户 Worker 的出站策略，支持 TTF、OTF、WOFF。 |
+| `hosted` | 支持上传、列表与元数据过滤、详情、原始流、更新、删除、签名 URL、一次性直传。服务端校验图片代际，旧签名不能访问同 ID 的替换图片。公开交付会清理 SVG 主动内容。 |
+
+user-runtime 用 `CELLHIVE_IMAGES_PUBLIC_URL` 指定交付地址，向该地址路由 `/_cellhive/images/ticket`。cell-agent 用 `CELLHIVE_IMAGES_VARIANTS` 配置同一部署的附加变体，例如 `{"thumb":{"width":256,"height":256,"fit":"cover"}}`。内置 `public`（992×992 等比缩小）和 `original`，另可通过 `CELLHIVE_IMAGES_SIGNING_KEYS` 配置允许的附加签名键名。签名键从集群身份凭据与键名派生。多 cell-agent 部署需使用同一份变体和键名配置。
+
+WOFF 解压后的字体上限为 4 MiB，表的实际解压长度必须与声明一致。HEIC 解码与 WOFF2 字体暂时停用。托管的 HEIC 原件仍可用 `bytes()` 或 `original` 变体读取。
+
+### Durable Object 与 WebSocket
+
+DO 和 WebSocket 消息处理器使用同一个 `images.binding`。DO 宿主使用内部身份把图像处理请求发给 Go user-runtime。用 `CELLHIVE_DISPATCH_URL` 配置 do-runtime 到 user-runtime 内部监听器的地址，例如 `http://user-runtime:8088`。DO 的托管读写仍由 cell-agent 处理。若 DO 需要生成签名交付或直传 URL，两种 runtime 都设置相同的 `CELLHIVE_IMAGES_PUBLIC_URL`。租户的出站策略保持独立。
+
+### 托管图片删除
+
+应用在移除文章、头像等业务引用后，可调用 `await env.IMAGES.hosted.image(id).delete()`。返回 `true` 表示已删除，`false` 表示图片不存在。删除后，列表和详情不再返回该图片，已有交付链接失效，同 ID 重建也不会使旧链接恢复。
+
+列表按页限制扫描量。启用筛选时可能收到空页，只要 `listComplete` 为 `false` 就可用返回的 `cursor` 继续。
+
+已上传的图片由应用按业务引用决定何时删除，目前没有按闲置时长自动回收。过期直传预约会在后续上传时顺带清理。历史快照、复制日志及对象桶空间按 CellHive 的存储回收策略处理。
+
+[可部署示例](../examples/images/README.md)覆盖缩放、叠图、可选文字、上传、列表、签名交付、删除和直传。示例使用真实 user-runtime，`cellhive dev`（Miniflare）暂不支持。
+
+单个图片输入上限为 20 MB，托管上传上限为 10 MB。解码及输出分别限制在 1200 万像素，单边上限 8192 像素，动画最多 16 帧。主体分割、人脸及自动焦点采用本地图像算法，复杂背景、文字排版、SVG 过滤、编码与裁剪结果可能和 Cloudflare 有差异。使用 Images 的 Worker 走动态加载路径。云端 Images REST 和 zone 级 URL 变换位于本轮范围之外。详见 [Workers Images Binding](https://developers.cloudflare.com/images/optimization/binding/)。
+
 ## 不支持（显式拒绝）
 
-`Vectorize`、`AI Search`、`Dispatch Namespaces`、`Secrets Store`、`send_email`、`Browser Rendering`、`Images`、`Cache API`、`Python Workers`、`Analytics Engine` 等（与 workerd 暴露面一致）。**Hyperdrive 已支持**（`connectionString` + host/port/user/password/database；origin URL 以注册资源形式**信封加密**存于控制面，按名解析，ADR-125/129）。
+`Vectorize`、`AI Search`、`Dispatch Namespaces`、`Secrets Store`、`send_email`、`Browser Rendering`、`Cache API`、`Python Workers`、`Analytics Engine` 等（与 workerd 暴露面一致）。**Hyperdrive 已支持**（`connectionString` + host/port/user/password/database；origin URL 以注册资源形式**信封加密**存于控制面，按名解析，ADR-125/129）。
 
 **本地连接复用（ADR-130）**：平台不做池化；workerd 的普通 handler **不能**跨请求复用连接（请求级 I/O），但 **Durable Object 可以**——把 `connect()` 的连接存到 DO 实例字段即可在 DO 生命周期内复用（含驱动自带的池）。形态：
 
@@ -119,7 +149,7 @@ export default {
 - **filter**：`$eq/$ne/$in/$nin/$lt/$lte/$gt/$gte`、隐式 `$eq`、点号嵌套路径、多键隐式 AND、字符串范围（前缀搜索）。`namespace` 是独立分区（先于 metadata 过滤）。
 - **存储与检索（ADR-159，CGo + SQLite 官方 `vec1`）**：索引 cell（`<ns>/__vectorize__/<index>`）里新格式 `_cf_vectors` 表是**真源**（float32 `raw` + metadata + namespace），`_cf_vec USING vec1(embedding, ns)` 是派生 ANN 索引；旧格式表名 `vectors`/`vec` 需显式维护迁移。默认是 **flat 精确扫描**（已比旧 Go KNN 快约 8×：20k×256/K=10 约 **6.3ms**）；`cellhive vectorize rebuild` 用 `vec1_train` 建 **IVFADC+OPQ** 模型（`--buckets/--quantizer/--codesize/--nprobe`），查询约 **0.22ms**（同数据，≈210× 于旧实现）；`cellhive vectorize drop-ann` 回到 flat。`describe`/`stats` 的 `ann` 字段显示当前模型。
 - **指标/过滤差异**：`dot-product` **不支持**（vec1 只有 l2/cos），`create` 时明确报错；namespace 是 vec1 的 metadata 列，**下推到索引**；其余 metadata 过滤是**后置过滤**（4× 过采样，不保证一定返回满 topK——CF 是先过滤）；metadata index **不强制**（保留目录以兼容 CF，indexed string 的 64B 截断未模拟）。
-- **运维**：`GET /v1/vectorize/stats`（ADR-157 通用 stats 面：dims/metric/vector_count/namespaces/metadata_indexes/disk/max_vectors）、`GET|POST|DELETE /v1/vectorize/metadata-index(es)`、`cellhive vectorize info|stats`；`resource delete` 吊销后绑定调用 fail closed（403）。
+- **运维**：`GET /v1/vectorize/stats`（ADR-157 通用 stats 面：dims/metric/vector_count/namespaces/metadata_indexes/disk/max_vectors）支持显示名 `name` 和显式 `resource_id`，同时传入时以 ID 为准。另支持 `GET|POST|DELETE /v1/vectorize/metadata-index(es)`、`cellhive vectorize info|stats`；`resource delete` 吊销后绑定调用 fail closed（403）。
 - **dev**：Miniflare 只有配置 schema（workerd 无 vectorize 服务），`cellhive dev` 遇到 vectorize 会**明确报错退出**；本地调试用 `cellhive vectorize` 打真实命名空间。
 
 **每域统计 `GET /v1/<kind>/stats`（ADR-157）**：全部只读、只读元数据（PRAGMA/stat/schema/有界列表），不解码行数据。通用字段来自 `cellstore.DiskStats`：`page_size`/`page_count`/`size_bytes`/`freelist_pages`/`freelist_bytes`/`main_bytes`/`wal_bytes`/`total_bytes`/`journal_mode`（WAL 单列，因为 cellstore 关闭了 autocheckpoint，`page_count` 会低估）。各域附加：

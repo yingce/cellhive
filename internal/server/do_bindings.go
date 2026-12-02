@@ -71,10 +71,24 @@ func (s *Server) bindingSpecFor(ctx context.Context, ns, worker string, version 
 			}
 			claims["name"] = qname
 			spec[b.Name] = map[string]any{"kind": "queue", "ns": ns, "name": qname, "authorization": claims}
-		case "kv", "d1", "r2", "workflow":
+		case "d1", "r2":
+			id := b.Name
+			if b.UseDOResourceID && b.ID != "" {
+				id = b.ID
+			}
+			claims["name"] = id
+			spec[b.Name] = map[string]any{"kind": b.Type, "ns": ns, "name": id, "authorization": claims}
+		case "workflow":
+			id := b.ID
+			if id == "" || !b.UseWorkflowID {
+				id = b.Name
+			}
+			claims["name"] = id
+			spec[b.Name] = map[string]any{"kind": b.Type, "ns": ns, "name": id, "authorization": claims}
+		case "kv":
 			spec[b.Name] = map[string]any{"kind": b.Type, "ns": ns, "name": b.Name, "authorization": claims}
-		case "ai":
-			spec[b.Name] = map[string]any{"kind": "ai", "ns": ns, "name": b.Name}
+		case "ai", "images":
+			spec[b.Name] = map[string]any{"kind": b.Type, "ns": ns, "name": b.Name}
 		case "hyperdrive":
 			if entry, ok := s.hyperdriveSpec(ctx, ns, b.Name, b.ID); ok {
 				spec[b.Name] = entry

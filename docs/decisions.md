@@ -311,7 +311,7 @@ Cron 调度器只为当前 `Version.Crons` 物化新 slot；已物化 slot 是�
   1. `control.CreateResourceWithConfig` 在写事务前校验 `name`：必须是单个合法 cell 组件（非空、非 `.`/`..`、不含 `..`、不含 `/` 或 `\`）。名字是默认 cell id / registry key / binding token 名，必须可寻址。
   2. 校验 `scope`：允许空（配置型资源、无 id 声明）；非空时允许两种历史形态——完整 cell scope（`<ns>/__<kind>__/<id>`，必须能被 `cell.ParseScope` 解析）或裸 cell id（如 `sessions`，必须是单个合法组件）。不在此处强制 scope 的 namespace/class 与资源一致：跨 ns scope 仍由数据面读取时拒绝（ADR-097），保持既有语义。
   3. 校验放在 store 单一入口，因此原生 `/v1/<kind>/resources`、`/v1/control/resource`、CLI、Cloudflare 兼容创建、Workflow/Vectorize 创建全部一致返回 400（`resource_create_failed` / `workflow_put_failed` 等）。
-  4. 需要"名字与物理 cell 不同"时用显式 `--scope`（如 name `CHTEST`、scope `acme/__kv__/chtest-v2`），不要用带 `/` 的 name。
+  4. 当时可用显式 `--scope` 将名称登记到指定物理 cell。新建 UUID 资源的现行规则见 [Cell 资源身份](#2026-12-01-cell-资源身份本地修订)。
   5. **存量修复**：本修复前已创建的非法登记不再让吊销失败——`DeleteResource` 遇到无法解析的物理 scope 时只删 registry 行 + 写墓碑、跳过数据清理作业（本来就没有可寻址的物理 cell）；`revokeResource` hook 与 `doResourceDelete` 把"没有 cleanup job"当作正常结果（`cleanup:null`），因此这类登记现在可以正常 `resource delete`。
 - **验证**：`internal/control` 新增 `TestCreateResourceRejectsUnscopableNameAndScope`（5 种非法 name、6 种非法 scope 均拒绝且不落行；裸 id、完整 scope、跨 ns scope、空 scope、含点合法名继续可用）与 `TestDeleteResourceRevokesMalformedLegacyRegistration`（模拟存量非法行可吊销、无 cleanup job、墓碑生效）；`internal/server` 新增 `TestCloudflareResourceNamesMustAddressACell`（Cloudflare namespace/D1 创建 400、无残留登记、原生别名同样 400、单段合法名仍 200 且列表可见）与 `TestResourceDeleteRevokesMalformedLegacyRegistration`（存量非法行经 API 吊销返回 200 `cleanup:null`）。`go test ./internal/control ./internal/server ./cmd/cellhive ./internal/wranglercompat` 通过。
 - **边界/代价**：存量非法登记可吊销但不会自动修复为合法 cell；资源名字符集保持与 cell 组件一致（只拒绝分隔符/穿越 token），Cloudflare 兼容 URL 的路径段仍建议使用 `[A-Za-z0-9._-]`（`%`/空格等需客户端正确转义）。
@@ -4450,3 +4450,35 @@ Redis review 后续优化与 invocation 日志诊断已随源码 `8fa81f58` 部�
 对象存储 I/O 已明确完成后，上传排他记录的结束提交使用独立的最长 10 秒 context，继续执行 owner 检查和远端耐久确认。客户端取消请求不会取消这项结束提交。对象存储结果不确定时保留排他记录。
 
 相同 SHA 的上传遇到已有上传排他记录时，可以点读已有 bundle，验证 SHA-256 和全部请求字节一致，然后在控制 cell 中持久记录内容校验凭据。该凭据允许部署引用这份不可变内容，原上传排他记录继续阻止 GC。删除中、不确定删除和已删除状态继续拒绝此恢复路径。原上传结束后可正常移除其排他记录。历史未知上传由管理巡检显示为 `verified-upload-pinned`，需要单独证明旧 I/O 已结束后才能释放 GC 占用。
+
+### 2026-12-01 Cell 资源身份（本地修订）
+
+D1、KV、Queue、R2、Workflow 和 Vectorize 新建时由控制库分配 UUID v4，`resources.id` 是绑定和存储使用的固定 ID。存量空 ID 回填为注册时的名称，保留物理 scope 和历史引用。`(ns, kind, name)` 是资源表主键，`(ns, kind, id)` 对非空 ID 建唯一索引。删除后同名资源可以重新登记，新资源分配独立的 ID 和 scope。
+
+显式 ID 字段按 ID 选择资源。名称字段选择当前在册的资源，发布时将解析结果固定到 Worker 版本。撤销与 KV/Queue 清理按原 ID 记录，同名新资源有独立生命周期。Cloudflare 兼容接口按各自字段接收 ID 或名称。[Wrangler 资源引用规则](wrangler-compat.md#资源名称与-id)
+
+既有 owner、epoch、capture 与资源退休校验在原有边界执行。DO 使用 Worker StorageID，系统 cell 使用各自的协议身份。
+
+旧 DO 版本的 D1/R2 路由使用原绑定别名。重发仍引用旧身份的绑定时沿用别名。新发布版本只有在登记的资源使用独立 ID 时才固定 DO 的 D1/R2 路由，版本记录显式保存该选择。现有数据不会因为平台升级自动换 scope。操作员按名称查统计先解析当前注册资源，显式 ID 直接查询该代。运行时授权使用固定 ID，复用现有绑定缓存 TTL、并发合并和失效机制。
+
+新版节点的旧协议读取回退会读取同一 control owner 的资源注册表，并在接受结果前复核 owner 身份。旧接口没有 ID 字段时，按存量迁移规则将原名作为 ID。
+
+首次引入 UUID 资源身份时使用短时停机切换。暂停请求和控制面变更，排空并停止全部旧 cell-agent，再统一启动新版。确认就绪、control owner 和存量资源读写后恢复流量。首个 UUID 分配后，回滚目标必须支持固定资源 ID 和对应运行时路由。[停机切换步骤](operations.md#资源-id-切换短时停机)
+
+原生创建接口允许显式 `scope` 与已有登记一致时重试。新登记由控制库分配 scope。存量 DO 的 D1/R2 授权同时检查历史完整 scope 和对应 ID 的撤销记录，路由继续使用已发布版本的原别名。
+
+### 2026-12-01 自托管 Workers Images Binding（本地修订）
+
+`images.binding` 可部署到真实 user-runtime，由 Go 处理图片，cell-agent 通过租户的 `__images__/hosted` cell 持久化托管数据。应用按图片 ID 执行删除，旧交付票据绑定原代际。已上传图片的业务引用由应用管理，历史数据沿用 CellHive 存储回收策略。开发 CLI（Miniflare）暂不提供此绑定。[绑定与示例](bindings.md#images本地实现)
+
+DO 和可休眠 WebSocket 复用同一个 Images facade。可信 DO 宿主通过 user-runtime 内部 HTTP 入口转发原始图像流，使用内部角色 JWT；adaptive 入口直接使用 Go 图片处理服务。托管操作沿用 cell-agent 的 namespace 及 owner 边界，处理入口不开放到租户网络或公网。
+
+Hosted Images 的列表响应为每页设置扫描预算，只为返回的图片生成变体票据。筛选后页面可能为空，只要 `listComplete` 为 `false` 就可用返回的 `cursor` 继续。
+
+带 Images 绑定的 HTTP Worker 提供 isolate 本地的 `caches.default.match/put/delete`。缓存接受显式 `s-maxage` 或 `max-age` 的公开 GET 200 响应。两者同时出现时以 `s-maxage` 为准，值为 0 时跳过缓存。每项最多 512 KiB，每个 isolate 最多 2 MiB，最多保留一小时。缓存随 isolate 回收，可选缓存未命中时照常执行图像变换。
+
+Wrangler 的并发上传分别记录文件收据。Worker 发布前基于完整收据统一封存清单。多模块 ESM 记录原始相对路径，通过隔离的模块目录加载。已有单文件 Worker 继续使用原格式。
+
+原生 DO facet 缺少名称时，CellHive 将请求的逻辑名称暴露为 `ctx.id.name`，保留 workerd 的 `ctx.id.toString()` 和存储标识。平台生成的 UUID 及 64 位十六进制 ID 不作为名称暴露。
+
+DO facet 用同一不可变版本的兼容日期和 flags 构造。WebSocket 转发在内部请求头携带租户的原始路径和查询参数，再在送入 facet 前还原 URL 并清除内部请求头。

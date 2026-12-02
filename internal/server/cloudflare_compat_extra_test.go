@@ -130,3 +130,22 @@ func TestDecodeDurableObjectBinding(t *testing.T) {
 		t.Fatalf("bindings=%+v", out.Bindings)
 	}
 }
+
+func TestCloudflareUploadD1DatabaseID(t *testing.T) {
+	for _, wire := range []string{
+		`"database_id":"content-db"`,
+		`"id":"content-db"`,
+		`"database_id":"content-db","id":"content-db"`,
+	} {
+		var out cloudflareWorkerMetadata
+		err := decodeCloudflareMetadata([]byte(`{"bindings":[{"type":"d1","name":"DB",`+wire+`}]}`), &out)
+		if err != nil || len(out.Bindings) != 1 || out.Bindings[0].ID != "content-db" || out.Bindings[0].Name != "DB" {
+			t.Fatalf("%s: %+v, %v", wire, out.Bindings, err)
+		}
+	}
+	var out cloudflareWorkerMetadata
+	err := decodeCloudflareMetadata([]byte(`{"bindings":[{"type":"d1","name":"DB","database_id":"content-db","id":"different-db"}]}`), &out)
+	if err == nil {
+		t.Fatal("accepted conflicting D1 database IDs")
+	}
+}

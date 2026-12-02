@@ -59,7 +59,7 @@ Wrangler 的"无 id 自动创建资源"被**拒绝**（wrangler-compat.md）：�
 
 - deploy 引用不存在的资源 → **明确报错并提示对应 create 命令**；
 - 资源创建 = 在控制面登记 scope（cell 首次访问时惰性激活）。
-- **name / scope 必须可寻址（ADR-269）**：`name` 是默认 cell id、registry 主键和 binding/token 名，必须是单个 cell 组件（不能含 `/` 或 `\`，不能是 `.`/`..` 或含 `..`）；`scope` 只能省略（配置型资源/无 id 声明）、给完整 `<ns>/__<kind>__/<id>`，或给裸 cell id（如 `sessions`）。需要"名字与物理 cell 不同"时用显式 `--scope`，不要把 `/` 写进 name（如 `name: vwork-74/CHTEST` 会在创建时 400，不会留下不可用/不可删的登记）。
+- 资源名称必须是合法的单个 cell 组件。D1、KV、Queue、R2、Workflow 和 Vectorize 的新登记由控制库分配 UUID scope。显式 `--scope` 可用于按已有登记重试，值须与已有 scope 一致。旧客户端自动填入的基于名称的默认 scope 仍按省略处理。数据复制方法见 [Cell 导入导出](storage-and-s3.md)。
 
 ## 无状态 Issuer 签发（ADR-304，修订实施与验收中）
 
@@ -102,7 +102,7 @@ CLI 只是**快速反馈**；`deploy` 的校验以**服务端为权威**（防�
 1. **bundle**：`bundle_sha` 的内容寻址对象存在；`assets` 引用存在。
 2. **兼容日期**：`compatibility_date` ≤ 平台支持上限（已知 **2026-09-23**，实测）；超限报错并给出上限。
 3. **compatibility_flags**：必须为 pinned workerd 的已知集（未知 flag 报错）。
-4. **绑定**：type 必须在**支持矩阵**内；不在则拒绝（`images/browser-rendering/send_email/ai_search/dispatch_namespaces/secrets_store/containers/...`；`vectorize`/`hyperdrive` 已支持，vectorize 的资源引用 = `index_name`，ADR-158）。
+4. **绑定**：type 必须在**支持矩阵**内；不在则拒绝（`browser-rendering/send_email/ai_search/dispatch_namespaces/secrets_store/containers/...`；`vectorize`/`hyperdrive` 已支持，vectorize 的资源引用 = `index_name`，ADR-158）。
 5. **资源引用**：binding 指向的 KV/D1/R2/Queue/… 必须已由控制面登记（**拒绝自动 provisioning**，ADR-014）；否则提示对应 `cellhive <kind> create`。
 6. **DO 生命周期**：仅 `created`/`sqlite`（含 `new_classes/new_sqlite_classes`）；rename/delete/transfer/`script_name` 拒绝。
 7. **未知字段**：显式拒绝（字段路径 + 原因 + "是否计划支持"）。

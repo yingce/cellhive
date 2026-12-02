@@ -248,12 +248,12 @@ func (s *Server) requireCloudflareResource(ctx context.Context, ns, kind, name s
 	if s.Control == nil {
 		return &cloudflareControlLookupError{errors.New("control store not configured")}
 	}
-	ok, _, err := s.bindingInfo(ctx, ns, kind, name)
+	_, err := s.BackgroundControl().ResourceByID(ctx, ns, kind, name)
+	if errors.Is(err, control.ErrNotFound) {
+		return fmt.Errorf("%s resource %q not found: %w", kind, name, err)
+	}
 	if err != nil {
 		return &cloudflareControlLookupError{err}
-	}
-	if !ok {
-		return fmt.Errorf("%s resource %q not found: %w", kind, name, control.ErrNotFound)
 	}
 	return nil
 }
@@ -275,11 +275,26 @@ func writeCloudflareRegistryError(w http.ResponseWriter, err error, status int, 
 // becomes a tenant binding credential.
 func (s *Server) cloudflareBindingCall(r *http.Request, kind, name, method, path string, q url.Values, body []byte) (*httptest.ResponseRecorder, error) {
 	ns := r.PathValue("account_id")
+	if kind == "r2" || kind == "workflow" {
+		resource, err := s.BackgroundControl().ResourceByName(r.Context(), ns, kind, name)
+		if err != nil {
+			return nil, err
+		}
+		name = resource.ID
+	}
+	return s.cloudflareBindingCallByID(r, kind, name, method, path, q, body)
+}
+
+func (s *Server) cloudflareBindingCallByID(r *http.Request, kind, name, method, path string, q url.Values, body []byte) (*httptest.ResponseRecorder, error) {
+	ns := r.PathValue("account_id")
 	if err := s.requireCloudflareResource(r.Context(), ns, kind, name); err != nil {
 		return nil, err
 	}
 	if q == nil {
 		q = url.Values{}
+	}
+	if key := scopeResourceParam[kind]; key != "" {
+		q.Set(key, name)
 	}
 	q.Set("ns", ns)
 	q.Set("name", name)
@@ -385,58 +400,7 @@ func cloudflareMigrationSQL(sqlText string) (table, name, script string, ok bool
 	return table, name, script, table != "" && name != "" && script != ""
 }
 
-// cloudflareMultiSQL ignores semicolons in quoted values and comments. The
-// SQLite driver executes migration scripts as one transaction through Exec.
-func cloudflareMultiSQL(sqlText string) bool {
-	count, active := 0, false
-	quote := byte(0)
-	for i := 0; i < len(sqlText); i++ {
-		c := sqlText[i]
-		if quote != 0 {
-			if c == quote {
-				if i+1 < len(sqlText) && sqlText[i+1] == quote {
-					i++
-				} else {
-					quote = 0
-				}
-			}
-			continue
-		}
-		if c == '-' && i+1 < len(sqlText) && sqlText[i+1] == '-' {
-			for i < len(sqlText) && sqlText[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if c == '/' && i+1 < len(sqlText) && sqlText[i+1] == '*' {
-			i += 2
-			for i+1 < len(sqlText) && !(sqlText[i] == '*' && sqlText[i+1] == '/') {
-				i++
-			}
-			i++
-			continue
-		}
-		if c == '\'' || c == '"' || c == '`' {
-			quote = c
-			active = true
-			continue
-		}
-		if c == ';' {
-			if active {
-				count++
-				active = false
-			}
-			continue
-		}
-		if c > ' ' {
-			active = true
-		}
-	}
-	if active {
-		count++
-	}
-	return count > 1
-}
+func cloudflareMultiSQL(sqlText string) bool { return d1.SQLStatementCount(sqlText) > 1 }
 
 func cloudflareKVKey(r *http.Request) string { return r.PathValue("key") }
 

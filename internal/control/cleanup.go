@@ -35,10 +35,10 @@ type ResourceCleanup struct {
 }
 
 // ResourceDataScope matches the data-plane identity. KV may use a bare ID or
-// explicit scope; Queue resources use their queue name in the namespace.
+// explicit scope; Queue accepts the registered physical scope.
 func ResourceDataScope(ns, kind, name, ref string) (cell.Scope, error) {
 	sc := cell.Scope{Namespace: ns, Class: "__" + kind + "__", ID: name}
-	if kind == "kv" && ref != "" {
+	if (kind == "kv" || kind == "queue") && ref != "" {
 		if parsed, err := cell.ParseScope(ref); err == nil {
 			sc = parsed
 		} else {

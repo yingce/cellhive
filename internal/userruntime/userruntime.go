@@ -94,6 +94,10 @@ type Config struct {
 	// AIURL/AIKey configure the BYO OpenAI-compatible AI binding endpoint.
 	AIURL string
 	AIKey string
+	// ImagesAddr and ImagesToken are assigned by the Go runtime before startup.
+	ImagesAddr      string
+	ImagesToken     string
+	ImagesPublicURL string
 	// ServiceNative ("0" disables) selects the same-instance native service
 	// binding path (ADR-102); empty = enabled.
 	ServiceNative string
@@ -198,6 +202,11 @@ const config :Workerd.Config = (
         (name = "RPC_CODEC_SRC", text = embed "rpc-codec.js"),
         (name = "AI_URL", fromEnvironment = "CELLHIVE_HOST_AI_URL"),
         (name = "AI_KEY", fromEnvironment = "CELLHIVE_HOST_AI_KEY"),
+{{if .ImagesAddr}}
+        (name = "IMAGES_SERVICE", service = "images-service"),
+        (name = "IMAGES_TOKEN", fromEnvironment = "CELLHIVE_HOST_IMAGES_TOKEN"),
+        (name = "IMAGES_PUBLIC_URL", text = {{printf "%q" .ImagesPublicURL}}),
+{{end}}
         (name = "LOG_TOKEN", fromEnvironment = "CELLHIVE_HOST_LOG_TOKEN"),
         (name = "FILE_LOG_TOKEN", fromEnvironment = "CELLHIVE_HOST_FILE_LOG_TOKEN"),
         (name = "OUTBOUND", service = "public-network"),
@@ -243,6 +252,11 @@ const config :Workerd.Config = (
         (name = "RPC_CODEC_SRC", text = embed "rpc-codec.js"),
         (name = "AI_URL", fromEnvironment = "CELLHIVE_HOST_AI_URL"),
         (name = "AI_KEY", fromEnvironment = "CELLHIVE_HOST_AI_KEY"),
+{{if .ImagesAddr}}
+        (name = "IMAGES_SERVICE", service = "images-service"),
+        (name = "IMAGES_TOKEN", fromEnvironment = "CELLHIVE_HOST_IMAGES_TOKEN"),
+        (name = "IMAGES_PUBLIC_URL", text = {{printf "%q" .ImagesPublicURL}}),
+{{end}}
         (name = "LOG_TOKEN", fromEnvironment = "CELLHIVE_HOST_LOG_TOKEN"),
         (name = "FILE_LOG_TOKEN", fromEnvironment = "CELLHIVE_HOST_FILE_LOG_TOKEN"),
         (name = "OUTBOUND", service = "public-network"),
@@ -267,6 +281,9 @@ const config :Workerd.Config = (
       globalOutbound = "private-outbound",
     )),
 
+{{if .ImagesAddr}}
+    (name = "images-service", external = (address = {{printf "%q" .ImagesAddr}}, http = ())),
+{{end}}
     (name = "public-network", network = ( allow = [{{.OutboundAllowList}}], tlsOptions = (trustBrowserCas = true) )),
     (name = "private-outbound", network = ( allow = ["public", "private"], tlsOptions = (trustBrowserCas = true) )),
     (name = "cap-egress", network = ( allow = [{{.EgressAllowList}}], tlsOptions = (trustBrowserCas = true) )),
@@ -360,6 +377,7 @@ func WorkerdEnv(cfg Config) ([]string, error) {
 	return runtimeenv.Build(map[string]string{
 		"CELLHIVE_HOST_AI_KEY":              cfg.AIKey,
 		"CELLHIVE_HOST_AI_URL":              cfg.AIURL,
+		"CELLHIVE_HOST_IMAGES_TOKEN":        cfg.ImagesToken,
 		"CELLHIVE_HOST_CELL_TOKEN":          cfg.CellToken,
 		"CELLHIVE_HOST_CELL_URL":            cfg.CellURL,
 		"CELLHIVE_HOST_DISPATCH_TOKEN":      cfg.DispatchToken,

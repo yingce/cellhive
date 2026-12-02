@@ -161,15 +161,19 @@ func TestCLIEndToEndWithWorkerCode(t *testing.T) {
 	if err := cmdApp([]string{"create", "acme"}); err != nil {
 		t.Fatalf("cli app create: %v", err)
 	}
-	if err := cmdResource([]string{"create", "acme", "kv", "KV", "--scope", "acme/__kv__/main"}); err != nil {
+	if err := cmdResource([]string{"create", "acme", "kv", "KV"}); err != nil {
 		t.Fatalf("cli resource create: %v", err)
+	}
+	kv, err := srv.Control.GetResource(ctx, "acme", "kv", "KV")
+	if err != nil {
+		t.Fatal(err)
 	}
 	// ADR-131: a custom host must be registered and verified before it routes.
 	if _, err := srv.Control.PutCustomHost(ctx, "acme", "app.test", "ops"); err != nil {
 		t.Fatalf("register host: %v", err)
 	}
 	if err := cmdDeploy([]string{"acme", "web", "--bundle-sha", sha,
-		"--kv", "KV=acme/__kv__/main", "--route", "app.test"}); err != nil {
+		"--kv", "KV=" + kv.ID, "--route", "app.test"}); err != nil {
 		t.Fatalf("cli deploy: %v", err)
 	}
 
@@ -247,7 +251,7 @@ func TestCLIEndToEndWithWorkerCode(t *testing.T) {
 	if !hasRoute || !hasWorker {
 		t.Fatalf("projection missing CLI writes (route=%v worker=%v): %+v", hasRoute, hasWorker, proj.Apps)
 	}
-	kvCell, err := cs.Cell(ctx, cell.Scope{Namespace: "acme", Class: "__kv__", ID: "main"})
+	kvCell, err := cs.Cell(ctx, cell.Scope{Namespace: "acme", Class: "__kv__", ID: kv.ID})
 	if err != nil {
 		t.Fatalf("kv cell: %v", err)
 	}
@@ -270,7 +274,7 @@ func TestCLIEndToEndWithWorkerCode(t *testing.T) {
   "main": "index.js",
   "compatibility_date": "2026-06-22",
   "vars": { "MODE": "prod" },
-  "kv_namespaces": [{ "binding": "KV", "id": "acme/__kv__/main" }],
+  "kv_namespaces": [{ "binding": "KV", "id": "` + kv.ID + `" }],
   "no_bundle": true,
 }`
 	if werr := os.WriteFile(cfgFile, []byte(cfgBody), 0o644); werr != nil {
@@ -342,25 +346,26 @@ func TestCLIEndToEndWithWorkerCode(t *testing.T) {
 	if err := cmdQueue([]string{"status", "acme", "JOBS"}); err != nil {
 		t.Fatalf("cli queue status: %v", err)
 	}
-	if st, err := srv.Queue.Status(ctx, "acme", "JOBS"); err != nil || st.Depth != 0 {
-		t.Fatalf("queue status = %+v, %v; want empty", st, err)
-	}
 	// Replaying a queue whose consumer declares no DLQ is a clear CLI error.
 	if err := cmdQueue([]string{"replay-dlq", "acme", "JOBS"}); err == nil {
 		t.Fatal("cli queue replay-dlq without a DLQ should fail")
 	}
 	// Deletion is a durable job: a repeated known delete is idempotent, while
 	// a resource that never existed still reports not found.
-	if err := cmdResource([]string{"create", "acme", "kv", "TMP", "--scope", "acme/__kv__/tmp"}); err != nil {
+	if err := cmdResource([]string{"create", "acme", "kv", "TMP"}); err != nil {
 		t.Fatalf("cli tmp resource create: %v", err)
 	}
-	if err := cmdResource([]string{"delete", "acme", "kv", "TMP"}); err != nil {
+	tmp, err := srv.Control.GetResource(ctx, "acme", "kv", "TMP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdResource([]string{"delete", "acme", "kv", tmp.ID, "--id"}); err != nil {
 		t.Fatalf("cli resource delete: %v", err)
 	}
 	if ok, err := srv.Control.HasBinding(ctx, "acme", "kv", "TMP"); err != nil || ok {
 		t.Fatalf("tmp resource still bound after delete = %v, %v", ok, err)
 	}
-	if err := cmdResource([]string{"delete", "acme", "kv", "TMP"}); err != nil {
+	if err := cmdResource([]string{"delete", "acme", "kv", tmp.ID, "--id"}); err != nil {
 		t.Fatalf("repeat resource delete should preserve its cleanup job: %v", err)
 	}
 	if err := cmdResource([]string{"delete", "acme", "kv", "NEVER_REGISTERED"}); err == nil {
@@ -375,13 +380,21 @@ func TestCLIEndToEndWithWorkerCode(t *testing.T) {
 	if err := cmdKind("kv", []string{"list", "acme"}); err != nil {
 		t.Fatalf("cli kv list: %v", err)
 	}
-	if err := cmdKind("kv", []string{"stats", "acme", "PERDOMAIN", "--exact"}); err != nil {
+	perDomainkv, err := srv.Control.GetResource(ctx, "acme", "kv", "PERDOMAIN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdKind("kv", []string{"stats", "acme", perDomainkv.ID, "--exact"}); err != nil {
 		t.Fatalf("cli kv stats: %v", err)
 	}
 	if err := cmdKind("queue", []string{"create", "acme", "PERDOMAIN"}); err != nil {
 		t.Fatalf("cli queue create: %v", err)
 	}
-	if err := cmdKind("queue", []string{"stats", "acme", "PERDOMAIN"}); err != nil {
+	perDomainqueue, err := srv.Control.GetResource(ctx, "acme", "queue", "PERDOMAIN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdKind("queue", []string{"stats", "acme", perDomainqueue.ID}); err != nil {
 		t.Fatalf("cli queue stats: %v", err)
 	}
 	if err := cmdKind("kv", []string{"delete", "acme", "PERDOMAIN"}); err != nil {

@@ -7,7 +7,7 @@
 - **Single management API**: namespace JWTs authorize all scoped business operations. `issuer/*` with explicit `ns=["*"]` permits all global business operations, operational reads, GC and full metrics. `token/admin` retains global bootstrap authority; issuer CRUD is removed. Request parameters are not authority.
 - **Merged into `cell-agent`** (ADR-012): single Go binary; the control plane listens on `:8082` (via an operator-provided reverse proxy/cloud LB), with separate listeners and separate authentication from the data plane `:7001` (Go↔Go and JS↔cell share :7001; no gRPC plane, ADR-136).
 - secrets: `POST /v1/control/secret` (put), `GET /v1/control/secret` (get), `DELETE /v1/control/secret`, `GET /v1/control/secrets` (only lists key/update time); CLI `cellhive secret put|get|delete|list` (ADR-147).
-- **Per-domain resource management (ADR-157, recommended)**: `POST|GET|DELETE /v1/<kind>/resources` (`kind=kv|d1|queue|r2|workflow|hyperdrive`), kind is fixed by the path, `scope` defaults to `<ns>/__<kind>__/<name>`; `GET /v1/<kind>/stats` provides read-only operational statistics (see `docs/bindings.md`); queue dead-letter replay is `POST /v1/queue/dead-letters/replay`. Corresponding CLI: `cellhive kv namespace|d1|r2 bucket|queue|workflows|hyperdrive create|list|delete|stats`. The following `/v1/control/*` forms are retained as **compatibility aliases** (same handler).
+- **Per-domain resource management (ADR-157)** uses `POST|GET|DELETE /v1/<kind>/resources`. The path selects the resource kind. `GET /v1/<kind>/stats` provides read-only statistics. Queue dead-letter replay uses `POST /v1/queue/dead-letters/replay`. The `/v1/control/*` forms below use the same handlers.
 - Resource revocation (alias): `DELETE /v1/control/resource?namespace=&kind=&name=[&force=1]` (when a referenced worker still declares this binding, returns 409 `resource_in_use` + `referenced_by`; `force=1` forces it; **does not delete the data cell**, registers a tombstone so resolution immediately fails closed, and `resource create` re-enables it); CLI `cellhive resource delete|rm|revoke <ns> <kind> <name> [--force]` (ADR-156).
 - Queue operations: `GET /v1/control/queue/status?namespace=&queue=` (`depth`/`visible`/`leased` + dead-letter queue name and depth), `POST /v1/control/queue/replay-dlq?namespace=&queue=&limit=` (re-enqueue dead letters to the main queue, at-least-once); CLI `cellhive queue status|replay-dlq` (ADR-156).
 - **Metadata** is stored in a **single** control cell (`__platform__/__control__/main`, relational tables; ADR-117), with app as the `ns` column.
@@ -59,6 +59,8 @@ Wrangler's "automatic resource creation without id" is **rejected** (wrangler-co
 
 - deploy references a non-existent resource → **explicit error and suggestion of the corresponding create command**;
 - Resource creation = register scope in the control plane (the cell is lazily activated on first access).
+- New D1, KV, Queue, R2, Workflow and Vectorize registrations receive a UUID scope. Use `--scope` to assert the scope of an existing registration on retry. The server treats the name-based default sent by older clients as an omitted scope.
+- The first upgrade to UUID resource IDs requires brief downtime. Stop all old cell-agents before starting the new version. After the first UUID is allocated, rollbacks require binaries that support fixed resource IDs. [Cutover procedure](operations.md#resource-id-cutover-with-brief-downtime)
 
 ## Stateless Issuer Minting (ADR-304 Amendment, In Progress)
 
@@ -101,7 +103,7 @@ The CLI is only for **fast feedback**; `deploy` validation treats the **server s
 1. **bundle**: the content-addressed object for `bundle_sha` exists; `assets` references exist.
 2. **Compatibility date**: `compatibility_date` ≤ platform-supported upper bound (known **2026-09-23**, verified); if exceeded, return an error and provide the upper bound.
 3. **compatibility_flags**: must be in the known set of the pinned workerd (unknown flag returns an error).
-4. **Bindings**: type must be in the **support matrix**; otherwise reject (`images/browser-rendering/send_email/ai_search/dispatch_namespaces/secrets_store/containers/...`; `vectorize`/`hyperdrive` are supported, and the resource reference for vectorize = `index_name`, ADR-158).
+4. **Bindings**: type must be in the **support matrix**; otherwise reject (`browser-rendering/send_email/ai_search/dispatch_namespaces/secrets_store/containers/...`; `vectorize`/`hyperdrive` are supported, and the resource reference for vectorize = `index_name`, ADR-158).
 5. **Resource references**: KV/D1/R2/Queue/… pointed to by a binding must have been registered by the control plane (**reject automatic provisioning**, ADR-014); otherwise suggest the corresponding `cellhive <kind> create`.
 6. **DO lifecycle**: only `created`/`sqlite` (including `new_classes/new_sqlite_classes`); rename/delete/transfer/`script_name` are rejected.
 7. **Unknown fields**: explicitly reject (field path + reason + "whether support is planned").

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BINDING_INIT_SOURCE, CountLRU, cacheSource, sourceCache } from '../platform/lifecycle.js';
+import { BINDING_INIT_SOURCE, CountLRU, cacheSource, sourceCache, tenantModules } from '../platform/lifecycle.js';
 
 const source = readFileSync(new URL('./host.js', import.meta.url), 'utf8');
 const hostSource = source.slice(source.indexOf('export class Host'), source.indexOf('async function fetchBundle'))
@@ -14,6 +14,7 @@ function harness(opts = {}) {
   const aborted = [];
   const deleted = [];
   const closed = [];
+  const loadedCode = [];
   const ctx = {
     waitUntil(p) { p.catch(() => {}); },
     id: { name: 'host/0', toString: () => 'host-hash' },
@@ -39,7 +40,7 @@ function harness(opts = {}) {
     BINDING_INIT_SOURCE, DurableObject, Response, Request, Headers, URL, Uint8Array, TextEncoder, TextDecoder,
     AbortSignal, Date, setTimeout, clearTimeout, console, crypto: { randomUUID: () => 'nonce' },
     wsNet: 0, boundActors: new Set(), CountLRU, FACET_CACHE_MAX: 512, FACET_IDLE_MS: opts.idle ?? 60000, FACET_SWEEP_MS: opts.sweep ?? 0, BUNDLE_CACHE_MAX: 64,
-    sourceCache, cacheSource, claims: new Map(), tenantRequest: (req) => req,
+    sourceCache, cacheSource, tenantModules, claims: new Map(), tenantRequest: (req) => req,
     fetchBundle: async () => 'export default {}',
     internalHeaders: async () => ({}),
     fetch: async (url) => {
@@ -50,11 +51,14 @@ function harness(opts = {}) {
         return Response.json({activation: 'same-native-activation'});
       }
       await new Promise(resolve => setTimeout(resolve, 15));
-      return Response.json({bindings: {}, vars: {}});
+      return Response.json(opts.workerPolicy ?? {bindings: {}, vars: {}});
     },
     retainLoadedWorker: () => {}, releaseLoadedWorker: () => {}, loadedWorkers: new Map(),
     LIFECYCLE_SRC: '', json: (body, status) => Response.json(body, {status}),
-    checkedWorkerGet: () => ({ getDurableObjectClass: () => class {} }),
+    checkedWorkerGet: (_loader, _id, code) => {
+      loadedCode.push(code);
+      return { getDurableObjectClass: () => class {} };
+    },
     quotaSource: () => '', workerLimits: () => ({}),
     renderFacetModule: () => 'facet', platformConsts: () => '', buildFacetEnv: () => ({}),
     refreshLogCapture: async () => {}, tailEnabled: () => false,
@@ -66,7 +70,7 @@ function harness(opts = {}) {
   vm.runInContext(hostSource + '\nglobalThis.Host=Host;', context);
   const env = { PAGING_LIFECYCLE: opts.coldBuild ? 'true' : 'false', GATE_URL: opts.coldBuild ? 'http://gate' : '', CELL_URL: 'http://cell', NODE_ID: 'node', LOADER: {}, OUTBOUND: {} };
   const host = new context.Host(ctx, env);
-  return { c: context, host, aborted, deleted, closed, resident, admissions: () => admissions };
+  return { c: context, host, aborted, deleted, closed, resident, loadedCode, admissions: () => admissions };
 }
 
 function invocation(id, version = 1, sha = 'sha1') {
@@ -78,6 +82,16 @@ function invocation(id, version = 1, sha = 'sha1') {
     }),
   };
 }
+
+test('facet loads Node compatibility from the binding policy of its immutable bundle', async () => {
+  const { host, loadedCode } = harness({coldBuild: true, workerPolicy: {
+    bindings: {}, vars: {}, bundle_sha: 'sha1',
+    compat_date: '2026-02-24', compat_flags: ['nodejs_compat'],
+  }});
+  assert.equal((await host.fetch(invocation('named-room'))).status, 200);
+  assert.equal(loadedCode[0].compatibilityDate, '2026-02-24');
+  assert.ok(loadedCode[0].compatibilityFlags.includes('nodejs_compat'));
+});
 
 test('facet build identity survives >1024 objects and version change aborts the old stub', async () => {
   const { host, aborted } = harness();

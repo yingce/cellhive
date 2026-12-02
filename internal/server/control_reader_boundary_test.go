@@ -60,6 +60,54 @@ func TestBackgroundControlRejectsOwnerChangeDuringResponse(t *testing.T) {
 	}
 }
 
+func TestBackgroundControlReadsRegisteredLegacyResources(t *testing.T) {
+	dir := t.TempDir()
+	_, old, _ := newControlForwardServer(t, dir, "old-owner")
+	follower, _, _ := newControlForwardServer(t, dir, "follower")
+	var probes, lists atomic.Int32
+	var rejectAsUnsupported atomic.Bool
+	listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/internal/control/read":
+			probes.Add(1)
+			message := "control database unavailable"
+			if rejectAsUnsupported.Load() {
+				message = "unsupported background control read"
+			}
+			writeErr(w, http.StatusServiceUnavailable, "control_read_unavailable", message)
+		case "/v1/d1/resources":
+			lists.Add(1)
+			_, _ = w.Write([]byte(`{"namespace":"acme","kind":"d1","resources":[{"namespace":"acme","kind":"d1","name":"legacy","scope":"acme/__d1__/legacy"},{"namespace":"acme","kind":"d1","name":"uuid-backed","id":"fixed-id","scope":"acme/__d1__/fixed-id"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer listener.Close()
+	old.Advertise = listener.URL
+	if _, err := old.Claim(t.Context(), control.Scope(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	reader := follower.BackgroundControl()
+	if _, err := reader.ResourceByName(t.Context(), "acme", "d1", "legacy"); err == nil || lists.Load() != 0 {
+		t.Fatalf("a generic owner failure must not use the legacy list, err=%v lists=%d", err, lists.Load())
+	}
+	rejectAsUnsupported.Store(true)
+	legacy, err := reader.ResourceByID(t.Context(), "acme", "d1", "legacy")
+	if err != nil || legacy.ID != "legacy" || legacy.Scope != "acme/__d1__/legacy" {
+		t.Fatalf("legacy lookup = %+v, %v", legacy, err)
+	}
+	fixed, err := reader.ResourceByName(t.Context(), "acme", "d1", "uuid-backed")
+	if err != nil || fixed.ID != "fixed-id" {
+		t.Fatalf("named lookup = %+v, %v", fixed, err)
+	}
+	if _, err := reader.ResourceByID(t.Context(), "acme", "d1", "uuid-backed"); !errors.Is(err, control.ErrNotFound) {
+		t.Fatalf("display name used as a fixed ID: %v", err)
+	}
+	if probes.Load() != 2 || lists.Load() != 3 {
+		t.Fatalf("protocol probes=%d legacy reads=%d", probes.Load(), lists.Load())
+	}
+}
+
 func TestBackgroundControlCoalescesAndBacksOff(t *testing.T) {
 	dir := t.TempDir()
 	a, oa, _ := newControlForwardServer(t, dir, "owner")

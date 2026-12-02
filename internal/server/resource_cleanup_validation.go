@@ -26,7 +26,7 @@ func cleanupValidationIdentity(j control.ResourceCleanup) error {
 		return control.ErrCleanupStale
 	}
 	sc, err := cell.ParseScope(j.DataScope)
-	if err != nil || sc.String() != j.DataScope || sc.Namespace != j.Namespace || sc.Class != "__"+j.Kind+"__" || (j.Kind == "queue" && sc.ID != j.Name) {
+	if err != nil || sc.String() != j.DataScope || sc.Namespace != j.Namespace || sc.Class != "__"+j.Kind+"__" {
 		return control.ErrCleanupStale
 	}
 	return nil

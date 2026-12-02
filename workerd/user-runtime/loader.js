@@ -14,8 +14,8 @@
 import { bindingStub, setServiceLoader } from "bindings.js";
 import { authorized, internalHeaders } from "jwt.js";
 import { budgetErrorBody, checkWorkerBudgets, estimateWorkerCode, workerLimits } from "budget.js";
-import { BINDING_INIT_SOURCE, ByteLRU, Lifetime, RuntimeCapacity, cacheSource, sourceCache, jsonWeight, managedModules, quotaSource, invocationSource } from "lifecycle.js";
-export { KV, D1Database, R2Bucket, QueueProducer, ServiceBinding, AI, Hyperdrive , DurableObjectNamespace, WorkflowBinding, Vectorize, Assets } from "bindings.js";
+import { BINDING_INIT_SOURCE, ByteLRU, Lifetime, RuntimeCapacity, cacheSource, sourceCache, jsonWeight, managedModules, quotaSource, invocationSource, tenantModules } from "lifecycle.js";
+export { KV, D1Database, R2Bucket, QueueProducer, ServiceBinding, AI, Images, Hyperdrive , DurableObjectNamespace, WorkflowBinding, Vectorize, Assets } from "bindings.js";
 export { TenantTail } from "log-tail.js";
 import { tailQuery, readLogCapture } from "log-tail.js";
 
@@ -240,6 +240,21 @@ async function residentWorker(env,ctx,app,worker,version,plan,tailOn){
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
+    if (url.pathname.startsWith("/_cellhive/internal/images/")) return new Response(null, { status: 404 });
+    if (url.pathname === "/_cellhive/images/ticket") {
+      if (req.method !== "GET" && req.method !== "POST") return text("method not allowed", 405);
+      const path = "/v1/internal/images/hosted/ticket?token=" + encodeURIComponent(url.searchParams.get("token") || "");
+      const headers = await internalHeaders(env.CELL_TOKEN);
+      if (req.headers.has("content-type")) headers["content-type"] = req.headers.get("content-type");
+      const response = await env.PLATFORM.fetch(env.CELL_URL.replace(/\/$/, "") + path, { method: req.method, headers, body: req.body });
+      const variant = response.headers.get("x-cellhive-images-variant");
+      if (response.ok && variant) {
+        return env.IMAGES_SERVICE.fetch("http://images/variant", {
+          method: "POST", headers: { authorization: "Bearer " + env.IMAGES_TOKEN, "x-cellhive-images-variant": variant }, body: response.body,
+        });
+      }
+      return response;
+    }
     if (req.method === "GET" && url.pathname === "/v1/internal/logs/events") return tailQuery(req, env);
     if (url.pathname === "/healthz") {
       // The supervisor probes this endpoint even when there is no tenant
@@ -640,6 +655,7 @@ async function preparedWorker(env, app, worker, version, classStorage, deletedCl
 // stubs, and tails must all be acquired in the current request.
 function workerPlan(env, version, source, spec) {
   const directFetch = Object.keys(spec).length === 0;
+  const modules = tenantModules(source, Object.values(spec).some(binding => binding.kind === "images"));
   const tailKey = env.CH_LOG_CAPTURE === "0" ? "" : crypto.randomUUID();
   const compatibilityFlags = version.limits?.subrequests
     ? [...new Set([...(version.compat_flags || []), "nodejs_als"])]
@@ -653,7 +669,7 @@ function workerPlan(env, version, source, spec) {
       compatibilityFlags,
       limits: workerLimits(version.limits),
       mainModule: "tenant.js",
-      modules: { "tenant.js": source },
+      modules,
     } : null,
     workerCode: {
       compatibilityDate: version.compat_date || "2026-06-15",
@@ -663,7 +679,7 @@ function workerPlan(env, version, source, spec) {
       modules: {
         "wrapper.js": platformConsts(spec, tailKey) + env.WRAPPER_SRC,
         "__cellhive-bindings.js": platformConsts(spec) + BINDING_INIT_SOURCE,
-        "tenant.js": source,
+        ...modules,
         "facades.js": env.FACADES_SRC,
         "rpc-codec.js": env.RPC_CODEC_SRC,
         "__cellhive-quota.js": quotaSource(version.limits?.subrequests, spec),
@@ -755,7 +771,9 @@ function platformConsts(spec, tailKey = "") {
   // any later statement, so the const must exist before the try block (a const
   // declared after use is in the temporal dead zone).
   const names = (kind) => Object.entries(spec || {}).filter(([, b]) => b && b.kind === kind).map(([n]) => n);
-  return `;const __cellhivePlatform = Object.freeze({ tracedBindings: ${JSON.stringify(Object.entries(spec || {}).filter(([, s]) => s.kind !== "hyperdrive").map(([name]) => name))}, kvBindings: ${JSON.stringify(names("kv"))}, d1Bindings: ${JSON.stringify(names("d1"))}, r2Bindings: ${JSON.stringify(names("r2"))}, queueBindings: ${JSON.stringify(names("queue"))}, doBindings: ${JSON.stringify(names("do"))} }); const __cellhiveTailKey = ${JSON.stringify(tailKey)};\n`;
+  const imagesNames = names("images");
+  const images = imagesNames.length ? `, imagesBindings: ${JSON.stringify(imagesNames)}` : "";
+  return `;const __cellhivePlatform = Object.freeze({ tracedBindings: ${JSON.stringify(Object.entries(spec || {}).filter(([, s]) => s.kind !== "hyperdrive").map(([name]) => name))}, kvBindings: ${JSON.stringify(names("kv"))}, d1Bindings: ${JSON.stringify(names("d1"))}, r2Bindings: ${JSON.stringify(names("r2"))}${images}, queueBindings: ${JSON.stringify(names("queue"))}, doBindings: ${JSON.stringify(names("do"))} }); const __cellhiveTailKey = ${JSON.stringify(tailKey)};\n`;
 }
 
 // --- assets ---------------------------------------------------------------
@@ -1533,8 +1551,8 @@ async function bindingSpec(env, app, worker, version, classStorage, deletedClass
       };
       continue;
     }
-    if (b.type === "ai") {
-      spec[b.name] = { kind: "ai", ns: app.namespace, name: b.name };
+    if (b.type === "ai" || b.type === "images") {
+      spec[b.name] = { kind: b.type, ns: app.namespace, name: b.name };
       continue;
     }
     if (b.type === "hyperdrive") {
@@ -1595,11 +1613,9 @@ async function bindingSpec(env, app, worker, version, classStorage, deletedClass
       continue;
     }
     if (b.type !== "kv" && b.type !== "d1" && b.type !== "r2" && b.type !== "queue" && b.type !== "workflow") continue;
-    // D1 and R2 bindings have an independent env key (`name`) and resource id
-    // (`id`: database_id / bucket_name). The runtime must address the resource,
-    // not the env key: wrangler commonly uses binding="DB" or "BUCKET" with a
-    // different database_id/bucket_name.
-    const raw = (b.type === "d1" || b.type === "r2") ? (b.id || b.name) : b.name;
+    // Legacy workflow versions used the env key as their cell identity.
+    const useAlias = b.type === "kv" || (b.type === "workflow" && !b.use_workflow_id);
+    const raw = useAlias ? b.name : (b.id || b.name);
     // Native D1 deployments accepted a full cell scope as the id; the wire
     // protocol wants the cell id, not "ns/__d1__/DB".
     const resource = b.type === "d1" && raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;

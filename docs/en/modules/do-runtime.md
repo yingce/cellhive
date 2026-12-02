@@ -23,6 +23,8 @@ do-runtime `:8788`: `/v1/do/invoke`, `/v1/do/connect` (WS), `/v1/do/{claim,renew
 | `CELLHIVE_DO_OBJECT_INDEX` | `false` | Persist object registry to bucket (`true`/`1`) |
 | `CELLHIVE_DO_PREVENT_EVICTION` | `true` | resident/evictable, must be exactly `true`/`false` |
 | `CELLHIVE_DO_RUNTIME_JS` | `workerd/do-runtime` | host actor JS |
+| `CELLHIVE_DISPATCH_URL` | Empty | Internal user-runtime address for Images processing, such as `http://user-runtime:8088` |
+| `CELLHIVE_IMAGES_PUBLIC_URL` | Empty | Delivery address for signed URLs and direct uploads. Use the same value on user-runtime. |
 | `CELLHIVE_ESBUILD` | auto-detect | esbuild path |
 | `CELLHIVE_RUNTIME_DIR` | `$TMPDIR/cellhive` | Runtime directory (subdirectory `do-runtime/`) |
 | `CELLHIVE_WORKERD` | auto-detect | workerd path (prefer pinned `1.20260916.1`) |

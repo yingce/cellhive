@@ -91,12 +91,12 @@ func (s *Server) queueAdminStorage(ctx context.Context, ns, name string) (string
 		if r.Namespace != ns || r.Kind != "queue" {
 			continue
 		}
-		sc, err := control.QueueResourceScope(resources, ns, r.Name)
-		if err != nil {
-			return "", err
-		}
-		if r.Name != name && sc.ID != name {
+		sc, err := cell.ParseScope(r.Scope)
+		if r.Name != name && r.ID != name && (err != nil || sc.ID != name) {
 			continue
+		}
+		if err != nil || sc.Namespace != ns || sc.Class != "__queue__" {
+			return "", fmt.Errorf("invalid storage scope for queue %q", name)
 		}
 		if found != "" && found != sc.ID {
 			return "", fmt.Errorf("ambiguous queue name %q", name)

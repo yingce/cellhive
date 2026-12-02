@@ -62,11 +62,11 @@ echo $! >"$E2E_BASE/rt-do.pid"
 e2e_wait_http "$CELLHIVE_DO_RUNTIMES/ready" 120 || e2e_fail 'DO runtime not ready'
 e2e_cli app create sched >/dev/null
 e2e_cli domain add sched sched.test >/dev/null
-e2e_cli resource create sched kv KV >/dev/null
-e2e_cli queue create sched q >/dev/null
+KV_ID=$(e2e_cli resource create sched kv KV | jq -er .id)
+QUEUE_ID=$(e2e_cli queue create sched q | jq -er .id)
 sha=$(e2e_upload "$E2E_ROOT/scripts/e2e/fixtures/redis-scheduling.js")
 cat >"$E2E_BASE/deploy.json" <<JSON
-{"namespace":"sched","worker":"worker","bundle_sha":"$sha","bindings":[{"type":"kv","name":"KV","id":"KV"},{"type":"queue","name":"QUEUE","id":"q"},{"type":"do","name":"ALARM","id":"AlarmProbe"}],"crons":["* * * * *"],"consumers":[{"queue":"q","max_batch_size":1,"max_batch_timeout_seconds":1,"max_concurrency":1,"max_retries":3,"retry_delay":1}]}
+{"namespace":"sched","worker":"worker","bundle_sha":"$sha","bindings":[{"type":"kv","name":"KV","id":"$KV_ID"},{"type":"queue","name":"QUEUE","id":"$QUEUE_ID"},{"type":"do","name":"ALARM","id":"AlarmProbe"}],"crons":["* * * * *"],"consumers":[{"queue":"$QUEUE_ID","max_batch_size":1,"max_batch_timeout_seconds":1,"max_concurrency":1,"max_retries":3,"retry_delay":1}]}
 JSON
 e2e_deploy "$E2E_BASE/deploy.json" >"$E2E_BASE/deployed.json"
 e2e_cli route add sched sched.test worker >/dev/null

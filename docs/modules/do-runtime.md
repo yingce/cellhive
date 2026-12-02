@@ -21,6 +21,8 @@ do-runtime `:8788`：`/v1/do/invoke`、`/v1/do/connect`（WS）、`/v1/do/{claim
 | `CELLHIVE_DO_OBJECT_INDEX` | `false` | 对象注册表持久化到桶（`true`/`1`） |
 | `CELLHIVE_DO_PREVENT_EVICTION` | `true` | resident/evictable，须恰好 `true`/`false` |
 | `CELLHIVE_DO_RUNTIME_JS` | `workerd/do-runtime` | host actor JS |
+| `CELLHIVE_DISPATCH_URL` | 空 | Images 处理请求的 user-runtime 内部地址，例如 `http://user-runtime:8088` |
+| `CELLHIVE_IMAGES_PUBLIC_URL` | 空 | DO 生成签名和直传链接时使用的交付地址，与 user-runtime 使用相同值 |
 | `CELLHIVE_ESBUILD` | 自动查找 | esbuild 路径 |
 | `CELLHIVE_RUNTIME_DIR` | `$TMPDIR/cellhive` | 运行目录（子目录 `do-runtime/`） |
 | `CELLHIVE_WORKERD` | 自动查找 | workerd 路径（优先 pin `1.20260916.1`） |

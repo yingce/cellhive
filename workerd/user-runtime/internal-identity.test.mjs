@@ -103,10 +103,10 @@ test('dispatch bundle rewrite is cached once per sha and variant', async () => {
 });
 
 test('dispatch source caches share one conservative budget and admit oversized sources', () => {
-  assert.match(source, /const bundleCache = sourceCache\(BUNDLE_CACHE_MAX\)/);
+  assert.match(source, /const bundleCache = sourceCache\(BUNDLE_CACHE_MAX,[^\n]+jsonWeight\(value\)/);
   assert.match(source, /const rewrittenCache = bundleCache/);
   assert.match(source, /cacheSource\(bundleCache, sha, text\)/);
-  assert.match(source, /cacheSource\(rewrittenCache, key, out\)/);
+  assert.match(source, /rewrittenCache\.set\(key, out\)/);
   assert.match(source, /const cached = rewrittenCache\.get\(key\);[\s\S]*const source = await loadSource/);
 });
 
@@ -118,4 +118,18 @@ test('oversized valid bundle is returned without cache admission failure', async
   const ordinary = harness(() => spec('one'), 'export default {}');
   assert.equal(await ordinary.loadSource(ordinary.env, 'ordinary-sha'), 'export default {}');
   assert.equal(ordinary.bundleCache.has('ordinary-sha'), true);
+});
+
+test('multipart workflows bind retry errors and entrypoints to the platform modules', async () => {
+  const bundle = '// cellhive multipart bundle v1\n' + JSON.stringify({
+    main: 'worker.js',
+    modules: {
+      'worker.js': 'export { Flow } from "./chunks/flow.js";',
+      'chunks/flow.js': 'import { WorkflowEntrypoint } from "cloudflare:workers";\nimport { NonRetryableError } from "cloudflare:workflows";\nexport class Flow extends WorkflowEntrypoint {}',
+    },
+  });
+  const c = harness(() => spec('one'), bundle);
+  const { code } = await c.loadWorkflowWorker(c.env, {}, body);
+  const chunk = code.modules['__cellhive-tenant/chunks/flow.js'].js;
+  assert.equal((chunk.match(/from "\.\.\/\.\.\/cellhive-workflow\.js"/g) || []).length, 2);
 });

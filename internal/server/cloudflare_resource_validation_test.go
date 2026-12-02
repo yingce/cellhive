@@ -50,7 +50,7 @@ func TestCloudflareResourceNamesMustAddressACell(t *testing.T) {
 		t.Fatalf("valid namespace create = %d: %s", ok.Code, ok.Body.String())
 	}
 	list = cfDo(t, admin, http.MethodGet, "/client/v4/accounts/acme/storage/kv/namespaces", nil)
-	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), `"id":"vwork-74-CHTEST"`) {
+	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), `"title":"vwork-74-CHTEST"`) {
 		t.Fatalf("valid namespace list = %d: %s", list.Code, list.Body.String())
 	}
 }

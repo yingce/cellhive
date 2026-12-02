@@ -7,8 +7,8 @@ start_peer() { e2e_start_agent peer "$((E2E_PORT_BASE+4))" "$((E2E_PORT_BASE+5))
 start_owner
 start_peer
 e2e_cli app create e2ebatch >/dev/null
-e2e_cli resource create e2ebatch kv KV >/dev/null
-request() { curl -fsS --max-time 30 -H "Authorization: Bearer $(e2e_token scope e2ebatch kv KV)" "$@"; }
+KV_ID=$(e2e_cli resource create e2ebatch kv KV | jq -er .id)
+request() { curl -fsS --max-time 30 -H "Authorization: Bearer $(e2e_token scope e2ebatch kv "$KV_ID")" "$@"; }
 URL="http://127.0.0.1:$E2E_AGENT_PORT/v1/kv"
 PEER="http://127.0.0.1:$((E2E_PORT_BASE+4))"
 # Wait for actual follower acknowledgements, not just two ready processes.

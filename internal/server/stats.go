@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -12,6 +14,18 @@ import (
 	"cellhive/internal/r2"
 	"cellhive/internal/workflow"
 )
+
+func (s *Server) statsResource(ctx context.Context, ns, kind, name, id string) (control.Resource, error) {
+	reader := s.BackgroundControl()
+	if id != "" {
+		return reader.ResourceByID(ctx, ns, kind, id)
+	}
+	resource, err := reader.ResourceByName(ctx, ns, kind, name)
+	if errors.Is(err, control.ErrNotFound) {
+		return reader.ResourceByID(ctx, ns, kind, name)
+	}
+	return resource, err
+}
 
 // Per-kind operator stats (ADR-157). Everything exposed here comes from a
 // metadata read (PRAGMA / stat / schema / bounded listing) — no row payloads,
@@ -57,9 +71,12 @@ func (s *Server) resourceScope(w http.ResponseWriter, r *http.Request, kind stri
 		return cell.Scope{}, false
 	}
 	q := r.URL.Query()
-	ns, name := q.Get("namespace"), q.Get("name")
-	if ns == "" || name == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "namespace and name are required")
+	ns, name, id := q.Get("namespace"), q.Get("name"), q.Get("resource_id")
+	if ns == "" || (name == "" && id == "") || (id != "" && !control.CellResourceKind(kind)) {
+		writeErr(w, http.StatusBadRequest, "bad_request", "namespace and a resource selector are required")
+		return cell.Scope{}, false
+	}
+	if !s.authorizeNS(w, r, ns) {
 		return cell.Scope{}, false
 	}
 	// The registry row lives in the single control cell. Make sure this node can
@@ -72,7 +89,30 @@ func (s *Server) resourceScope(w http.ResponseWriter, r *http.Request, kind stri
 		writeErr(w, http.StatusInternalServerError, "resource_lookup_failed", err.Error())
 		return cell.Scope{}, false
 	}
-	scopeStr, ok, err := s.bindingFromOwner(r.Context(), ns, kind, name)
+	var scopeStr string
+	var ok bool
+	var err error
+	if control.CellResourceKind(kind) {
+		resource, lookupErr := s.statsResource(r.Context(), ns, kind, name, id)
+		switch {
+		case lookupErr == nil:
+			scopeStr, ok = resource.Scope, true
+			// Pin the selection across forwarding. A legacy peer receives
+			// only the selected row's canonical name.
+			if id == "" || name != resource.Name {
+				q.Set("name", resource.Name)
+				q.Set("resource_id", resource.ID)
+				r = r.Clone(r.Context())
+				r.URL.RawQuery = q.Encode()
+			}
+		case errors.Is(lookupErr, control.ErrNotFound) && id == "":
+			scopeStr, ok, err = s.bindingFromOwner(r.Context(), ns, kind, name)
+		case !errors.Is(lookupErr, control.ErrNotFound):
+			err = lookupErr
+		}
+	} else {
+		scopeStr, ok, err = s.bindingFromOwner(r.Context(), ns, kind, name)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "resource_lookup_failed", err.Error())
 		return cell.Scope{}, false
@@ -80,15 +120,12 @@ func (s *Server) resourceScope(w http.ResponseWriter, r *http.Request, kind stri
 	if !ok {
 		// Revoked resources are tombstoned: stats fail closed like every other
 		// binding resolution (ADR-156/157).
-		writeErr(w, http.StatusNotFound, "resource_not_found", "no registered "+kind+" resource named "+name)
+		writeErr(w, http.StatusNotFound, "resource_not_found", "no registered "+kind+" resource for the selector")
 		return cell.Scope{}, false
 	}
 	scope, err := cell.ParseScope(scopeStr)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "resource_scope_invalid", err.Error())
-		return cell.Scope{}, false
-	}
-	if !s.authorizeNS(w, r, ns) {
 		return cell.Scope{}, false
 	}
 	if kind == "kv" || kind == "queue" {
@@ -203,19 +240,35 @@ func (s *Server) r2Stats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	ns, bucket := q.Get("namespace"), q.Get("bucket")
+	ns, bucket, id := q.Get("namespace"), q.Get("bucket"), q.Get("resource_id")
 	if bucket == "" {
 		bucket = q.Get("name")
 	}
-	if ns == "" || bucket == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "namespace and bucket are required")
+	if ns == "" || (bucket == "" && id == "") {
+		writeErr(w, http.StatusBadRequest, "bad_request", "namespace and a bucket selector are required")
 		return
 	}
 	if !s.authorizeNS(w, r, ns) {
 		return
 	}
+	if err := s.claimForRead(r.Context(), control.Scope()); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "resource_lookup_failed", err.Error())
+		return
+	}
+	resource, err := s.statsResource(r.Context(), ns, "r2", bucket, id)
+	if errors.Is(err, control.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "resource_not_found", "no registered R2 bucket for the selector")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "resource_lookup_failed", err.Error())
+		return
+	}
+	if bucket == "" || id != "" {
+		bucket = resource.ID
+	}
 	if !truthy(q.Get("scan")) && !q.Has("prefix") && !q.Has("limit") {
-		usage, err := s.R2.Usage(r.Context(), ns, bucket)
+		usage, err := s.R2.Usage(r.Context(), ns, resource.ID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "r2_usage_failed", err.Error())
 			return
@@ -229,7 +282,7 @@ func (s *Server) r2Stats(w http.ResponseWriter, r *http.Request) {
 	if v := q.Get("limit"); v != "" {
 		limit, _ = strconv.Atoi(v)
 	}
-	st, err := s.R2.Stats(r.Context(), ns, bucket, r2.StatsOptions{Prefix: q.Get("prefix"), Limit: limit})
+	st, err := s.R2.Stats(r.Context(), ns, resource.ID, r2.StatsOptions{Prefix: q.Get("prefix"), Limit: limit})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "r2_stats_failed", err.Error())
 		return

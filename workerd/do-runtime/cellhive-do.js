@@ -26,6 +26,21 @@ function define(target, name, value) {
 export class DurableObject extends NativeDurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    const name = ctx.props?.cellObjectID;
+    const id = ctx.id;
+    if (id?.name === undefined && typeof name === "string" && name !== "" &&
+        !/^(?:[0-9a-f]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(name)) {
+      if (id !== null && typeof id === "object") {
+        define(id, "name", name);
+      } else {
+        // Native facets expose their facet ID as a string.
+        define(ctx, "id", Object.freeze({
+          name,
+          toString: () => String(id),
+          equals: other => String(other) === String(id),
+        }));
+      }
+    }
     const storage = ctx.storage;
     const rawGet = storage.get.bind(storage);
     const rawPut = storage.put.bind(storage);

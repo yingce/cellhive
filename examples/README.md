@@ -2,7 +2,7 @@
 
 The default examples route is English. The scenario-oriented feature table is below; the Chinese companion also has the code navigation map.
 
-Most directories are a single Worker project (`index.js` + `wrangler.jsonc`); `assets` and `react-static` are assets-only, and `services` / `worker-rpc` contain multiple Worker subdirectories. Examples cover KV, D1, R2, Queues, Cron, Durable Objects, Workflows, service bindings, assets, AI, Hyperdrive, and Vectorize.
+Most directories are a single Worker project (`index.js` + `wrangler.jsonc`); `assets` and `react-static` are assets-only, and `services` / `worker-rpc` contain multiple Worker subdirectories. Examples cover KV, D1, R2, Images, Queues, Cron, Durable Objects, Workflows, service bindings, assets, AI, Hyperdrive, and Vectorize.
 
 ## Run an example locally
 
@@ -11,7 +11,7 @@ cd cli && bun install
 bun run src/index.ts dev ../examples/kv
 ```
 
-The development CLI uses Miniflare and does not need a cell-agent. For the production path, create the resources first and deploy with the CellHive CLI; CellHive does not implicitly provision resources.
+The development CLI uses Miniflare and does not need a cell-agent. For the production path, create the resources first and deploy with the CellHive CLI; CellHive does not implicitly provision resources. For KV and D1, copy the IDs returned at creation into `kv_namespaces[].id` and `d1_databases[].database_id`, respectively. Keep the Worker binding names `KV` and `DB`. Run the Images example against local user-runtime and cell-agent. The Miniflare development CLI does not provide this binding.
 
 ## Feature table
 
@@ -22,6 +22,7 @@ The development CLI uses Miniflare and does not need a cell-agent. For the produ
 | KV | [`kv`](./kv) | Config, sessions, small objects, TTL, metadata | `kv KV` | `PUT /k`, `GET /k`, `DELETE /k` |
 | D1 | [`d1`](./d1) | Relational data, SQL queries, user/business tables | `d1 DB` | `POST /` insert; `GET /` query |
 | R2 | [`r2`](./r2) | Image/file uploads, object storage, downloads, metadata | `r2 FILES` | `PUT /k`, `HEAD /k`, `GET /k`, `GET /` |
+| Images | [`images`](./images) | Resize, overlay, render text, store and delete hosted images | — | `POST /transform`; `POST /images`, then `DELETE /images/ID` |
 | Queues | [`queues`](./queues) | Async jobs, load smoothing, background work, retries/DLQ | `queue JOBS`, `queue DLQ` | `GET /?n=1`; inspect consumer logs |
 | Cron | [`cron`](./cron) | Scheduled cleanup, reports, checks | — | Wait for `scheduled` (example runs every minute) |
 | Durable Object + SQLite | [`do-counter`](./do-counter) | Per-room/user serialized state, counters, sessions | — | `GET /?name=a` |
@@ -68,4 +69,4 @@ The development CLI uses Miniflare and does not need a cell-agent. For the produ
 
 See the [English documentation home](../docs/README.md), [module documentation](../docs/modules/README.md), and [Wrangler compatibility guide](../docs/en/wrangler-compat.md).
 
-_Last updated: 2026-10-15_
+_Last updated: 2026-12-01_

@@ -13,9 +13,14 @@ import (
 
 // Binding freezes a worker's resource binding to a physical id at deploy time.
 type Binding struct {
-	Type string `json:"type"` // kv|d1|r2|queue|workflow|do|service|ai
-	Name string `json:"name"`
-	ID   string `json:"id"`
+	Type          string `json:"type"` // kv|d1|r2|queue|workflow|do|service|ai
+	Name          string `json:"name"`
+	ID            string `json:"id"`
+	ResolveByName bool   `json:"resolve_by_name,omitempty"`
+	// Older D1/R2 versions routed DO calls by binding alias.
+	UseDOResourceID bool `json:"use_do_resource_id,omitempty"`
+	// Older workflow versions used the binding alias as the cell ID.
+	UseWorkflowID bool `json:"use_workflow_id,omitempty"`
 	// ClassName is the exported WorkflowEntrypoint class (workflow bindings).
 	ClassName string `json:"class_name,omitempty"`
 	// Entrypoint is the target worker's named entrypoint (service bindings).
@@ -64,6 +69,7 @@ type Version struct {
 
 // Consumer configures a queue consumer (Cloudflare queues.consumers subset).
 type Consumer struct {
+	ResolveByName     bool   `json:"resolve_by_name,omitempty"`
 	Queue             string `json:"queue"`
 	MaxRetries        int    `json:"max_retries,omitempty"`
 	RetryDelaySeconds int    `json:"retry_delay,omitempty"`
@@ -273,6 +279,7 @@ type App struct {
 
 // Resource is a control-plane-registered resource (no auto-provisioning).
 type Resource struct {
+	ID        string `json:"id,omitempty"`
 	Kind      string `json:"kind"` // kv|d1|r2|queue|workflow
 	Name      string `json:"name"`
 	Scope     string `json:"scope"` // cell scope or virtual bucket
@@ -418,7 +425,7 @@ func (p Projection) CronTargets() []CronTarget {
 type WorkflowTarget struct {
 	Namespace string
 	Worker    string
-	Name      string // workflow binding name (= __workflow__ cell id)
+	Name      string // __workflow__ cell ID
 	ClassName string
 	BundleSHA string
 	// Version is the definition's active version at dispatch time; the runtime
@@ -436,9 +443,13 @@ func (p Projection) WorkflowTargets() []WorkflowTarget {
 				if b.Type != "workflow" {
 					continue
 				}
+				id := b.Name
+				if b.UseWorkflowID {
+					id = b.ID
+				}
 				out = append(out, WorkflowTarget{
 					Namespace: app.Namespace, Worker: w.Worker,
-					Name: b.Name, ClassName: b.ClassName, BundleSHA: w.Version.BundleSHA,
+					Name: id, ClassName: b.ClassName, BundleSHA: w.Version.BundleSHA,
 					Version: w.Version.Number,
 				})
 			}

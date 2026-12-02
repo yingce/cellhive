@@ -5,14 +5,19 @@ source "$(dirname "$0")/lib.sh"
 export CELLHIVE_SERVICE_NATIVE=1
 export CELLHIVE_AI_URL="http://127.0.0.1:$((E2E_PORT_BASE+9))"
 export CELLHIVE_AI_KEY=example-fixture-key
+export CELLHIVE_IMAGES_PUBLIC_URL="http://127.0.0.1:$E2E_RT_PORT"
 export CELLHIVE_DO_RUNTIMES="http://127.0.0.1:$((E2E_PORT_BASE+6))"
 python3 "$E2E_ROOT/scripts/e2e/examples.py" ai "$((E2E_PORT_BASE+9))" > "$E2E_BASE/ai.log" 2>&1 &
 echo $! > "$E2E_BASE/ai.pid"
 e2e_start_agent examples "$E2E_AGENT_PORT" "$E2E_ADMIN_PORT" "http://127.0.0.1:$E2E_RT_INTERNAL" "$E2E_BASE/agent"
 e2e_start_runtime rt "http://127.0.0.1:$E2E_AGENT_PORT" "$E2E_RT_PORT" "$E2E_RT_INTERNAL"
 e2e_cli app create demo >/dev/null
-for spec in 'kv KV' 'd1 DB' 'r2 FILES'; do read -r kind name <<<"$spec"; e2e_cli resource create demo "$kind" "$name" >/dev/null; done
-for name in JOBS DLQ; do e2e_cli queue create demo "$name" >/dev/null; done
+E2E_KV_ID=$(e2e_cli resource create demo kv KV | jq -er .id)
+e2e_cli resource create demo r2 FILES >/dev/null
+E2E_D1_ID=$(e2e_cli resource create demo d1 DB | jq -er .id)
+E2E_QUEUE_ID=$(e2e_cli queue create demo JOBS | jq -er .id)
+e2e_cli queue create demo DLQ >/dev/null
+export E2E_KV_ID E2E_D1_ID E2E_QUEUE_ID
 e2e_cli workflow create demo report-builder >/dev/null
 e2e_cli vectorize create demo VEC --dimensions 3 --metric cosine >/dev/null
 e2e_cli resource create demo hyperdrive HYDR --connection-string 'postgres://example:example@127.0.0.1:5432/example' >/dev/null

@@ -4039,11 +4039,35 @@ export default { async fetch() { return new Response("t"); } };
 // TestUserRuntimeWorkflowNonRetryable covers NonRetryableError: the step fails
 // immediately (no retries) and the instance errors.
 func TestUserRuntimeWorkflowNonRetryable(t *testing.T) {
+	t.Run("single module", func(t *testing.T) {
+		testUserRuntimeWorkflowNonRetryable(t, workflowNonRetryableBundle)
+	})
+	t.Run("multipart", func(t *testing.T) {
+		chunk := strings.Replace(workflowNonRetryableBundle,
+			`import { WorkflowEntrypoint, NonRetryableError } from "cloudflare:workers";`,
+			`import { WorkflowEntrypoint } from "cloudflare:workers";
+import { NonRetryableError } from "cloudflare:workflows";`, 1)
+		payload, err := json.Marshal(map[string]any{
+			"main": "worker.js",
+			"modules": map[string]string{
+				"worker.js":          `export { W, default } from "./chunks/workflow.js";`,
+				"chunks/workflow.js": chunk,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		testUserRuntimeWorkflowNonRetryable(t, "// cellhive multipart bundle v1\n"+string(payload))
+	})
+}
+
+func testUserRuntimeWorkflowNonRetryable(t *testing.T, bundle string) {
+	t.Helper()
 	if _, err := FindWorkerd(); err != nil {
 		t.Skipf("workerd unavailable: %v", err)
 	}
 	agent := &workflowAgentStub{steps: map[string]string{}, finished: map[string]string{}, slept: map[string]int64{}, waits: map[string]int64{}}
-	stub := httptest.NewServer(agent.handler(workflowNonRetryableBundle))
+	stub := httptest.NewServer(agent.handler(bundle))
 	defer stub.Close()
 	internalPort, publicPort := freePort(t), freePort(t)
 	capnpPath, err := Render(t.TempDir(), Config{
@@ -4075,8 +4099,8 @@ func TestUserRuntimeWorkflowNonRetryable(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	out := runWorkflow(t, base, "W", "nr1")
-	if out["status"] != "errored" {
-		t.Fatalf("nonretryable run = %+v (want errored)", out)
+	if out["status"] != "errored" || out["error"] != "fatal" {
+		t.Fatalf("nonretryable run = %+v (want errored with fatal)", out)
 	}
 	cancel()
 	select {

@@ -5,6 +5,57 @@ import (
 	"testing"
 )
 
+func TestLegacyD1ScopeBindingRevocation(t *testing.T) {
+	for _, tc := range []struct {
+		name, scope    string
+		alreadyRevoked bool
+	}{
+		{"orders", "acme/__d1__/orders", true},
+		{"orders", "acme/__d1__/imported", false},
+	} {
+		t.Run(tc.scope, func(t *testing.T) {
+			ctx := t.Context()
+			s := newStore(t, false)
+			if _, err := s.CreateApp(ctx, "acme", "test"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.CreateResource(ctx, "acme", "d1", tc.name, tc.scope, "test"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Deploy(ctx, "acme", "api", DeploySpec{
+				BundleSHA: "deadbeef",
+				Bindings:  []Binding{{Type: "d1", Name: "DB", ID: tc.scope}},
+			}, "test"); err != nil {
+				t.Fatal(err)
+			}
+			if id, ok, err := s.Binding(ctx, "acme", "d1", "DB"); err != nil || !ok || id != tc.scope {
+				t.Fatalf("legacy binding = %q, %v, %v", id, ok, err)
+			}
+			if err := s.DeleteResource(ctx, "acme", "d1", tc.name, "test"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.alreadyRevoked {
+				c, err := s.cell(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.DB.ExecContext(ctx, `DELETE FROM revoked_resources WHERE ns='acme' AND kind='d1' AND name=?`, tc.scope); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if id, ok, err := s.Binding(ctx, "acme", "d1", "DB"); err != nil || ok {
+				t.Fatalf("revoked legacy binding = %q, %v, %v", id, ok, err)
+			}
+			if _, err := s.CreateCellResource(ctx, "acme", "d1", tc.name, nil, "test"); err != nil {
+				t.Fatal(err)
+			}
+			if id, ok, err := s.Binding(ctx, "acme", "d1", "DB"); err != nil || ok {
+				t.Fatalf("same-name replacement restored old binding = %q, %v, %v", id, ok, err)
+			}
+		})
+	}
+}
+
 // TestBindingResolvesResourceScope verifies a binding declaration resolves to
 // its resource scope (the resource id used to name the backing cell).
 func TestBindingResolvesResourceScope(t *testing.T) {

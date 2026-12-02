@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -12,7 +13,32 @@ import (
 	"cellhive/internal/cell"
 	"cellhive/internal/control"
 	"cellhive/internal/owner"
+	"cellhive/internal/scopedtoken"
 )
+
+func TestVersionlessCellAuthorizationReusesBindingCache(t *testing.T) {
+	s := newScopeServer(t)
+	s.Cfg.BindingCacheTTL = time.Minute
+	if _, err := s.Control.CreateApp(t.Context(), "acme", "test"); err != nil {
+		t.Fatal(err)
+	}
+	resource, err := s.Control.CreateCellResource(t.Context(), "acme", "d1", "database", nil, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := scopedtoken.Claims{Namespace: "acme", Kind: "d1", Name: "DB", Resource: resource.ID}
+	req := httptest.NewRequest(http.MethodPost, "/v1/d1/query?db="+resource.ID, nil)
+	if id, ok := s.authorizeBinding(httptest.NewRecorder(), req, "d1", claims); !ok || id != resource.Scope {
+		t.Fatalf("resolved %q, %v", id, ok)
+	}
+	if cached := s.bindCache["acme|d1|"+resource.ID]; !cached.ok || cached.id != resource.Scope {
+		t.Fatalf("fixed ID authorization was not cached: %+v", cached)
+	}
+	s.invalidateBindings("acme")
+	if _, ok := s.bindCache["acme|d1|"+resource.ID]; ok {
+		t.Fatal("namespace invalidation retained a cached D1 binding")
+	}
+}
 
 type delayedBindingOwnerGet struct {
 	bucket.Bucket

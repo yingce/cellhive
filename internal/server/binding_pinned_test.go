@@ -75,3 +75,52 @@ func TestPinnedKVScopeIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestPinnedKVRecreatedDisplayName(t *testing.T) {
+	s := newScopeServer(t)
+	ctx := t.Context()
+	claimSeededScope(t, s, control.Scope())
+	if _, err := s.Control.CreateApp(ctx, "acme", "test"); err != nil {
+		t.Fatal(err)
+	}
+	const name = "orders"
+	if _, err := s.Control.CreateResource(ctx, "acme", "kv", name, "acme/__kv__/orders", "test"); err != nil {
+		t.Fatal(err)
+	}
+	deploy := func(id string) string {
+		t.Helper()
+		v, err := s.Control.Deploy(ctx, "acme", "web", control.DeploySpec{
+			BundleSHA: id,
+			Bindings:  []control.Binding{{Type: "kv", Name: name, ID: id}},
+		}, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return jwtTestToken(t, s, "token/scope", bearertoken.Claims{
+			Type: "binding", Namespace: "acme", Kind: "kv", Name: name,
+			Worker: "web", Version: v.Number, Resource: id,
+		})
+	}
+	const path = "/v1/kv/put?ns=acme&key=witness"
+	old := deploy(name)
+	if got := kvReq(t, s, "POST", path, old, []byte("old")); got != 200 {
+		t.Fatalf("legacy write: %d", got)
+	}
+	if err := s.Control.DeleteResourceWithID(ctx, "acme", "kv", name, name, "test"); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := s.Control.CreateCellResource(ctx, "acme", "kv", name, nil, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := deploy(replacement.ID)
+	if err := s.Control.DeleteResourceWithID(ctx, "acme", "kv", name, name, "retry"); err != nil {
+		t.Fatal(err)
+	}
+	if got := kvReq(t, s, "POST", path, old, []byte("stale")); got != 403 {
+		t.Fatalf("old binding write: %d", got)
+	}
+	if got := kvReq(t, s, "POST", path, current, []byte("new")); got != 200 {
+		t.Fatalf("new binding with the same display name: %d", got)
+	}
+}
