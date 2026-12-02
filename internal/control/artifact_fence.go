@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,6 +87,33 @@ func artifactBusyTx(ctx context.Context, t *sql.Tx, kind, id string, deleted boo
 		return ErrArtifactUnavailable
 	}
 	return nil
+}
+
+// ConfirmBundleContent records a trusted, complete point-read verification.
+// Pending uploads remain pinned so an unknown late writer cannot race GC.
+func (s *Store) ConfirmBundleContent(ctx context.Context, sha string, size int64) error {
+	decoded, err := hex.DecodeString(sha)
+	if err != nil || len(decoded) != 32 || strings.ToLower(sha) != sha || size < 0 {
+		return ErrArtifactUnavailable
+	}
+	c, err := s.cell(ctx)
+	if err != nil {
+		return err
+	}
+	return tx(ctx, c, func(t *sql.Tx) error {
+		if err := artifactBusyTx(ctx, t, "bundle", sha, true); err != nil {
+			return err
+		}
+		var uploadOnly bool
+		if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artifact_ops WHERE kind='bundle' AND id=? AND mode='upload') AND NOT EXISTS(SELECT 1 FROM artifact_ops WHERE kind='bundle' AND id=? AND mode<>'upload')`, sha, sha).Scan(&uploadOnly); err != nil {
+			return err
+		}
+		if !uploadOnly {
+			return ErrArtifactUnavailable
+		}
+		_, err := t.ExecContext(ctx, `INSERT INTO artifact_receipts(id,path,sha,size,ns,worker) VALUES(?,'',?,?,'','') ON CONFLICT(id,path) DO UPDATE SET sha=excluded.sha,size=excluded.size`, "bundle/"+sha, sha, size)
+		return err
+	})
 }
 
 // BeginArtifact reserves a file upload or a whole-token seal. Different files
@@ -225,7 +253,15 @@ func checkArtifactReferenceTx(ctx context.Context, t *sql.Tx, kind, id string) e
 		return err
 	}
 	if busy {
-		return ErrArtifactUnavailable
+		var verified bool
+		if kind == "bundle" {
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artifact_receipts WHERE id=? AND path='' AND sha=?) AND NOT EXISTS(SELECT 1 FROM artifact_ops WHERE kind='bundle' AND id=? AND mode<>'upload')`, "bundle/"+id, id, id).Scan(&verified); err != nil {
+				return err
+			}
+		}
+		if !verified {
+			return ErrArtifactUnavailable
+		}
 	}
 	if kind == "asset" {
 		if err := checkPurgeFenceTx(ctx, t, ns, worker); err != nil {
@@ -320,6 +356,10 @@ func (s *Store) ClaimArtifactGC(ctx context.Context, kind, id, holder string, gr
 		}
 		if kind == "asset" {
 			if _, err := t.ExecContext(ctx, `DELETE FROM artifact_receipts WHERE id=?`, id); err != nil {
+				return err
+			}
+		} else {
+			if _, err := t.ExecContext(ctx, `DELETE FROM artifact_receipts WHERE id=?`, "bundle/"+id); err != nil {
 				return err
 			}
 		}
@@ -422,7 +462,7 @@ func (s *Store) ReclamationStatus(ctx context.Context) ([]map[string]string, err
 	if err != nil {
 		return nil, err
 	}
-	rows, err := c.DB.QueryContext(ctx, `SELECT 'purge',ns||'/'||worker,state,last_error FROM purges WHERE state NOT IN ('pending','failed') UNION ALL SELECT kind,id,state,last_error FROM artifact_state WHERE state IN ('deleting','uncertain') UNION ALL SELECT kind,id,'upload-or-seal','' FROM artifact_ops LIMIT 1000`)
+	rows, err := c.DB.QueryContext(ctx, `SELECT 'purge',ns||'/'||worker,state,last_error FROM purges WHERE state NOT IN ('pending','failed') UNION ALL SELECT kind,id,state,last_error FROM artifact_state WHERE state IN ('deleting','uncertain') UNION ALL SELECT kind,id,CASE WHEN kind='bundle' AND EXISTS(SELECT 1 FROM artifact_receipts r WHERE r.id='bundle/'||artifact_ops.id AND r.path='' AND r.sha=artifact_ops.id) THEN 'verified-upload-pinned' ELSE 'upload-or-seal' END,'' FROM artifact_ops LIMIT 1000`)
 	if err != nil {
 		return nil, err
 	}

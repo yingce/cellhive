@@ -21,6 +21,7 @@ func (s *Server) artifactStore() *artifacts.Store {
 	}
 	st := artifacts.New(s.Bucket)
 	st.Reserve = s.reserveArtifact
+	st.ReuseBundle = s.reuseVerifiedBundle
 	return st
 }
 
