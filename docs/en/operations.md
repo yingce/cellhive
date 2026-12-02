@@ -91,3 +91,8 @@ Roll each service according to `docs/deployment.md`; replace `do-runtime` elasti
 | Worker disappears again after being deleted and redeployed | purge job race; after ADR-135, purge only applies to entities that are still soft-deleted, and deploy cancels the job (if it still reproduces, report it as a bug) |
 
 _Last updated: 2026-09-25_
+
+
+### Bundle upload cancellation and retries
+
+After object I/O has a known outcome, `POST /v1/control/bundle` durably completes its upload exclusion with a separate budget of up to ten seconds. A retry for the same SHA can point-read and verify the complete existing bytes, then resume deployment references. `verified-upload-pinned` in `GET /v1/control/reclamation` means the content is verified and an unresolved upload exclusion still prevents GC. Publication can proceed in this state. Missing or mismatched content and uncertain deletion continue to reject publication. The GC exclusion remains until the original I/O is proven finished.

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -52,8 +53,25 @@ func (s *Server) reserveArtifact(ctx context.Context, kind, id, path, mode strin
 		return nil, err
 	}
 	return func(ctx context.Context, sha string, size int64, success bool) error {
-		return s.reclamationCommit(ctx, func() error { return s.Control.FinishArtifact(ctx, op, sha, size, success) })
+		// The caller invokes Finish only after a known I/O outcome. A client
+		// cancellation must not abandon an otherwise completed exclusion.
+		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		return s.reclamationCommit(commitCtx, func() error { return s.Control.FinishArtifact(commitCtx, op, sha, size, success) })
 	}, nil
+}
+
+func (s *Server) reuseVerifiedBundle(ctx context.Context, sha string, expected []byte) error {
+	actual, err := artifacts.New(s.Bucket).GetBundle(ctx, sha)
+	if err != nil {
+		return err
+	}
+	if artifacts.Hash(actual) != sha || !bytes.Equal(actual, expected) {
+		return fmt.Errorf("reclamation: bundle content mismatch")
+	}
+	return s.reclamationCommit(ctx, func() error {
+		return s.Control.ConfirmBundleContent(ctx, sha, int64(len(actual)))
+	})
 }
 
 type reclamationRefs struct {

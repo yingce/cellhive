@@ -31,6 +31,9 @@ type Store struct {
 	// Reserve is installed by the control-owner server. Low-level standalone
 	// stores have no coordination; they must not be used as production writers.
 	Reserve func(context.Context, string, string, string, string) (Finish, error)
+	// ReuseBundle verifies an existing immutable bundle when an earlier upload
+	// still holds its exclusion. It must retain that exclusion against GC.
+	ReuseBundle func(context.Context, string, []byte) error
 }
 
 type Finish func(context.Context, string, int64, bool) error
@@ -89,6 +92,11 @@ func (s *Store) PutBundle(ctx context.Context, data []byte) (sha string, size in
 	key := BundleKey(sha)
 	finish, err := s.reserve(ctx, "bundle", sha, "", "upload")
 	if err != nil {
+		if s.ReuseBundle != nil {
+			if reuseErr := s.ReuseBundle(ctx, sha, data); reuseErr == nil {
+				return sha, len(data), nil
+			}
+		}
 		return "", 0, err
 	}
 	if _, err := s.B.ConditionalCreate(ctx, key, data); err != nil {

@@ -333,3 +333,8 @@ GC 默认 `CELLHIVE_EPOCH_GC_INTERVAL=1h`、`CELLHIVE_EPOCH_GC_INITIAL=1m`；每
 `CELLHIVE_TRACE_LOG_UNTIL` 为 RFC3339 绝对截止时间，必须在未来 24 小时内；未设置、过期或无效时关闭。启用后原本未采样的 Go span 只做 RecordOnly 并输出到 stdout 的 `trace_span` JSON，不改变传给下游的 sampled 标记，也不将这些额外 span 发给 ARMS。记录 trace/span/parent ID、阶段、起始时间、耗时及白名单 scope/object key 等属性；不记录请求正文、header、完整 URL 或错误消息。独立 4096 条非阻塞队列防止日志背压阻塞请求；队列满会丢弃诊断日志。自动到期后恢复原采样行为。入口 function_request 总耗时包含 Worker 准备，JS http.server span 从准备完成后开始；两者差值可识别尚未细分的 Worker 准备耗时。
 
 2026-11-24：SG revision 153、USW revision 145 已按上述停写流程升级，运行源码 `7df788d3`；GZ 仍为 v2，不可混用其迁移状态。限时 trace 日志与业务验证见 [发布记录](reports/2026-11-24-sg-usw-recovery-v3-release.md)。
+
+
+### Bundle 上传取消与重试
+
+`POST /v1/control/bundle` 在对象 I/O 明确完成后，以独立的最长 10 秒预算持久结束上传占用。相同 SHA 的重试可以点读并校验已经完整存在的对象，然后恢复部署引用。`GET /v1/control/reclamation` 中的 `verified-upload-pinned` 表示内容已校验、旧上传仍占用 GC 排他记录。该状态允许正常发布。对象缺失、字节不匹配、删除结果不确定时，发布继续拒绝。确认旧上传 I/O 已结束前保留其 GC 占用。

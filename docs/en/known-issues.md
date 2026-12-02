@@ -22,3 +22,8 @@ The chronological issue log is preserved in [historical records](../archive/know
 7. Product compatibility and Hyperdrive/performance follow-ups remain in [TODO](../todo.md), [bindings](bindings.md) and [compatibility matrix](compatibility-matrix.md).
 
 See also [storage performance](../reports/2026-11-10-storage-performance.md) and [native DO import isolation](../reports/2026-11-10-native-do-import-exclusion.md).
+
+
+## 2026-12-02 bundle upload retry recovery
+
+A canceled client can leave an exclusion after complete object storage I/O. Completion of known I/O now has a separate bounded context. A same-content retry verifies the full bytes and SHA before allowing deployment. Historical unresolved uploads remain `verified-upload-pinned`, deferring physical GC until independent evidence proves the original I/O finished. Missing objects and uncertain deletion still require separate recovery.
