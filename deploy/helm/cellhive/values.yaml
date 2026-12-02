@@ -59,6 +59,7 @@ config:
   # tenant console output and uncaught exceptions.
   tenantLogCapture: "on"
   tenantOutbound: "public,private,local"
+  imagesPublicURL: ""
   # Multiple cell-agent replicas require a shared bucket. Supported schemes:
   # s3://, oss://, cos://. Put endpoint and credentials below or in existingSecret.
   bucket: s3://cellhive

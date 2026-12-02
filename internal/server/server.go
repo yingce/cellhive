@@ -403,6 +403,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /v1/control/status", s.auth(s.handleControlStatus))
 	mux.HandleFunc("GET /v1/internal/bundle", s.auth(s.handleBundleGet))
 	mux.HandleFunc("GET /v1/internal/bundle-url", s.auth(s.handleBundleURL))
+	mux.HandleFunc("/v1/internal/images/hosted/{operation}", s.auth(s.handleHostedImages))
 	mux.HandleFunc("GET /v1/internal/asset", s.auth(s.handleAssetGet))
 	mux.HandleFunc("GET /v1/internal/asset-url", s.auth(s.handleAssetURL))
 	mux.HandleFunc("GET /v1/kv/get", s.scopeAuth("kv")(s.handleKVGet))

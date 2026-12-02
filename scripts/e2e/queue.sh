@@ -9,15 +9,15 @@ e2e_start_runtime rt "http://127.0.0.1:$E2E_AGENT_PORT" "$E2E_RT_PORT" "$E2E_RT_
 
 e2e_cli app create e2eq >/dev/null
 e2e_cli domain add e2eq e2e-q.test >/dev/null
-e2e_cli resource create e2eq kv KV >/dev/null
-e2e_cli resource create e2eq r2 BUCKET >/dev/null
+KV_ID=$(e2e_cli resource create e2eq kv KV | jq -er .id) || e2e_fail "KV_ID registration"
+R2_ID=$(e2e_cli resource create e2eq r2 BUCKET | jq -er .id) || e2e_fail "R2_ID registration"
 # Keep binding names distinct from storage IDs, as in production registrations.
-e2e_cli queue create e2eq q1 --scope e2eq/__queue__/queue_1 >/dev/null
-e2e_cli queue create e2eq q1-dlq --scope e2eq/__queue__/queue_2 >/dev/null
+Q_ID=$(e2e_cli queue create e2eq q1 | jq -er .id) || e2e_fail "Q_ID registration"
+DLQ_ID=$(e2e_cli queue create e2eq q1-dlq | jq -er .id) || e2e_fail "DLQ_ID registration"
 SHA=$(e2e_upload "$E2E_ROOT/scripts/e2e/fixtures/queue.js")
 [[ -n "$SHA" && "$SHA" != "null" ]] || e2e_fail "bundle upload failed"
 cat >"$E2E_BASE/deploy.json" <<JSON
-{"namespace":"e2eq","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"kv","name":"KV","id":"KV"},{"type":"r2","name":"BUCKET","id":"BUCKET"},{"type":"queue","name":"QUEUE","id":"q1"}],"consumers":[{"queue":"q1","max_batch_size":1,"max_batch_timeout_seconds":1,"max_concurrency":1,"max_retries":1,"retry_delay":0,"dead_letter_queue":"q1-dlq"}]}
+{"namespace":"e2eq","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"kv","name":"KV","id":"$KV_ID"},{"type":"r2","name":"BUCKET","id":"$R2_ID"},{"type":"queue","name":"QUEUE","id":"$Q_ID"}],"consumers":[{"queue":"$Q_ID","max_batch_size":1,"max_batch_timeout_seconds":1,"max_concurrency":1,"max_retries":1,"retry_delay":0,"dead_letter_queue":"$DLQ_ID"}]}
 JSON
 OUT=$(e2e_deploy "$E2E_BASE/deploy.json")
 [[ "$(jq -r '.number // empty' <<<"$OUT")" = "1" ]] || e2e_fail "deploy: $OUT"
@@ -36,7 +36,7 @@ e2e_log "queue R2 metadata: text/x-queue"
 [[ "$(call /fail)" = "retried" ]] || e2e_fail "fail enqueue"
 dlq=0
 for i in $(seq 1 40); do
-  dlq=$(e2e_cli queue stats e2eq q1-dlq 2>/dev/null | jq -r '.stats.depth // 0' 2>/dev/null || echo 0)
+  dlq=$(e2e_cli queue stats e2eq "$DLQ_ID" 2>/dev/null | jq -r '.stats.depth // 0' 2>/dev/null || echo 0)
   [[ "$dlq" -ge 1 ]] && break
   sleep 1
 done

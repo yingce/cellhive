@@ -185,10 +185,6 @@ func (s *Server) handleCloudflareAssetsSession(w http.ResponseWriter, r *http.Re
 			}
 		}
 	}
-	if _, err := s.trySealCloudflareAssets(r.Context(), ns, worker, token, in.Manifest); err != nil {
-		writeErr(w, 409, "assets_not_sealed", err.Error())
-		return
-	}
 	claim := wranglerAssetsClaim{NS: ns, Worker: worker, Token: token, Exp: claims.ExpiresAt, Single: true, ParentIssuer: claims.ParentIssuer, Subject: claims.Subject, IssuedAt: claims.IssuedAt}
 	jwt, err := s.signAssetsClaim(claim)
 	if err != nil {
@@ -260,10 +256,6 @@ func (s *Server) handleCloudflareAssetsUpload(w http.ResponseWriter, r *http.Req
 				return
 			}
 		}
-	}
-	if _, err := s.trySealCloudflareAssets(r.Context(), claim.NS, claim.Worker, claim.Token, manifest); err != nil {
-		writeErr(w, 409, "assets_not_sealed", err.Error())
-		return
 	}
 	cloudflareResult(w, map[string]any{"jwt": token})
 }

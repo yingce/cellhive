@@ -61,7 +61,7 @@ export function prepareBindingEnv(env, config) {
   if (bindingEnvironments.has(env)) return bindingEnvironments.get(env);
   const wrapped = new Map();
   let needsProxy = false;
-  const names = new Set([...(config.tracedBindings || []), ...["kv", "d1", "do", "queue", "r2"].flatMap(kind => config[kind + "Bindings"] || [])]);
+  const names = new Set([...(config.tracedBindings || []), ...["kv", "d1", "do", "queue", "r2", "images"].flatMap(kind => config[kind + "Bindings"] || [])]);
   for (const name of names) {
     if (!env[name]) continue;
     if (preparedBindingValues.has(env[name])) { wrapped.set(name, env[name]); continue; }
@@ -71,6 +71,7 @@ export function prepareBindingEnv(env, config) {
     else if (config.doBindings?.includes(name)) value = makeDOFromStub(value);
     else if (config.queueBindings?.includes(name)) value = makeQueueFromStub(value);
     else if (config.r2Bindings?.includes(name)) value = wrapR2Metadata(value);
+    else if (config.imagesBindings?.includes(name)) value = makeImagesFromStub(value);
     preparedBindingValues.add(value);
     wrapped.set(name, value);
     try { Object.defineProperty(env, name, { value, configurable: true, writable: true, enumerable: true }); } catch (_) { needsProxy = true; }
@@ -203,9 +204,185 @@ function kvReadType(options) {
   return options && typeof options === "object" ? options.type : options;
 }
 
-// makeKVFromStub keeps micro-batching in the tenant isolate. A WorkerEntrypoint
-// may be instantiated once per JSRPC call, so batching inside the platform stub
-// cannot observe sibling Promise.all() calls.
+// Keep the fluent API in the tenant isolate and transfer only bounded streams.
+function makeImagesFromStub(stub) {
+  const descriptors = new WeakMap();
+  async function process(body, contentType) {
+    const response = await stub.process(body, contentType);
+    if (response.ok) return response;
+    const code = response.status === 422 ? 9412 : 9401;
+    const error = new Error("IMAGES_TRANSFORM_ERROR " + code + ": " + (await response.text()).trim());
+    error.code = code;
+    throw error;
+  }
+  function imageStream(source, encoding, allowBuffer = false) {
+    if (allowBuffer && source instanceof ArrayBuffer) source = new Blob([source]).stream();
+    if (!source || typeof source.getReader !== "function") throw new TypeError("Images input must be a ReadableStream");
+    if (encoding === undefined) return source;
+    if (encoding !== "base64") throw new TypeError("Images input encoding is unsupported");
+    return decodeImageBase64(source);
+  }
+  function handle(descriptor) {
+    const transformer = {
+      transform(options = {}) {
+        descriptor.operations.push({ transform: { ...options } });
+        return transformer;
+      },
+      draw(source, options = {}) {
+        const node = descriptors.get(source) || { stream: imageStream(source), operations: [] };
+        descriptor.operations.push({ draw: node, options: { ...options } });
+        return transformer;
+      },
+      async output(output) {
+        const boundary = "cellhive-images-" + crypto.randomUUID();
+        const sources = [];
+        const root = await materializeImageNode(descriptor, sources, new Set());
+        const body = imageMultipart(boundary, { root, output }, sources);
+        const r = await process(body, "multipart/form-data; boundary=" + boundary);
+        const type = r.headers.get("content-type");
+        return {
+          response(options) {
+            const headers = new Headers(options?.headers);
+            headers.set("content-type", type);
+            return new Response(r.body, { headers });
+          },
+          contentType() { return type; },
+          image(options) {
+            if (options?.encoding === undefined) return r.body;
+            if (options.encoding !== "base64") throw new TypeError("Images output encoding is unsupported");
+            return encodeImageBase64(r.body);
+          },
+        };
+      },
+    };
+    descriptors.set(transformer, descriptor);
+    return transformer;
+  }
+  return {
+    async info(body, options) { return (await process(imageStream(body, options?.encoding))).json(); },
+    input(body, options) { return handle({ stream: imageStream(body, options?.encoding), operations: [] }); },
+    text(content, options) {
+      if (typeof content !== "string" || !options?.font?.url) throw new TypeError("Images text requires content and a font URL");
+      const font = new URL(options.font.url);
+      if (!["http:", "https:"].includes(font.protocol)) throw new TypeError("Images font must use HTTP or HTTPS");
+      return handle({ font: font.toString(), text: { content, size: options.size, color: options.color }, operations: [] });
+    },
+    hosted: {
+      image(id) {
+        if (typeof id !== "string" || id.length === 0) throw new TypeError("Images image ID is required");
+        return {
+          details() { return stub.hostedCall("details", id); },
+          async bytes() { return (await stub.hostedCall("bytes", id))?.body ?? null; },
+          signedUrl(options) { return stub.hostedCall("signed", id, options); },
+          update(options) { return stub.hostedCall("update", id, options); },
+          delete() { return stub.hostedCall("delete", id); },
+        };
+      },
+      upload(body, options = {}) {
+        const { encoding, ...meta } = options;
+        return stub.hostedCall("upload", "", meta, imageStream(body, encoding, true));
+      },
+      list(options = {}) { return stub.hostedCall("list", "", options); },
+      createDirectUpload(options = {}) { return stub.hostedCall("direct", "", options); },
+    },
+  };
+}
+
+async function materializeImageNode(node, sources, parents) {
+  if (parents.has(node) || parents.size > 4 || sources.length >= 8 || node.operations.length > 12) {
+    throw new TypeError("Images pipeline exceeds limits");
+  }
+  const source = sources.length;
+  let stream = node.stream;
+  if (node.font) {
+    // This is tenant fetch, subject to the Worker's outbound policy.
+    const response = await fetch(node.font);
+    if (!response.ok || !response.body) throw new Error("Images font could not be fetched");
+    stream = response.body;
+  }
+  sources.push(stream);
+  parents.add(node);
+  const operations = [];
+  for (const op of node.operations) {
+    operations.push(op.draw ? { draw: await materializeImageNode(op.draw, sources, parents), options: op.options } : op);
+  }
+  parents.delete(node);
+  return { source, text: node.text, operations };
+}
+
+function imageMultipart(boundary, program, sources) {
+  const utf8 = new TextEncoder();
+  async function* parts() {
+    yield utf8.encode("--" + boundary + '\r\nContent-Disposition: form-data; name="program"\r\n\r\n' + JSON.stringify(program));
+    for (const source of sources) {
+      yield utf8.encode("\r\n--" + boundary + '\r\nContent-Disposition: form-data; name="source"\r\n\r\n');
+      const reader = source.getReader();
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          yield chunk.value;
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+    }
+    yield utf8.encode("\r\n--" + boundary + "--\r\n");
+  }
+  const iterator = parts();
+  return new ReadableStream({
+    async pull(controller) {
+      const { value, done } = await iterator.next();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    async cancel() { await iterator.return(); },
+  });
+}
+
+function decodeImageBase64(input) {
+  const dec = new TextDecoder();
+  let tail = "";
+  let ended = false;
+  function decode(chunk, controller, final = false) {
+    tail += chunk.replace(/[\t\n\f\r ]+/g, "");
+    if (ended && tail.length) throw new TypeError("invalid base64 image");
+    const n = final ? tail.length : tail.length - tail.length % 4;
+    if (n === 0) return;
+    const encoded = tail.slice(0, n);
+    const value = atob(encoded);
+    ended = encoded.includes("=");
+    tail = tail.slice(n);
+    if (ended && tail.length) throw new TypeError("invalid base64 image");
+    controller.enqueue(Uint8Array.from(value, char => char.charCodeAt(0)));
+  }
+  return input.pipeThrough(new TransformStream({
+    transform(chunk, controller) { decode(dec.decode(chunk, { stream: true }), controller); },
+    flush(controller) { decode(dec.decode(), controller, true); },
+  }));
+}
+
+function encodeImageBase64(input) {
+  const enc = new TextEncoder();
+  let tail = "";
+  function encode(chunk, controller, final = false) {
+    for (let i = 0; i < chunk.length; i += 4096) {
+      tail += String.fromCharCode(...chunk.subarray(i, i + 4096));
+      const n = tail.length - tail.length % 3;
+      if (n) controller.enqueue(enc.encode(btoa(tail.slice(0, n))));
+      tail = tail.slice(n);
+    }
+    if (final && tail.length) controller.enqueue(enc.encode(btoa(tail)));
+  }
+  return input.pipeThrough(new TransformStream({
+    transform(chunk, controller) { encode(chunk, controller); },
+    flush(controller) { encode(new Uint8Array(), controller, true); },
+  }));
+}
+
+// Keep micro-batching in the tenant isolate so it can observe sibling
+// Promise.all() calls across separate WorkerEntrypoint invocations.
 export function makeKVFromStub(stub) {
   // A batch has one transport trace and one quota context. Never mix requests,
   // even when they enqueue during the same microtask turn.
@@ -463,6 +640,8 @@ export function makeDO(platform, spec) {
     delete h.authorization;
     h["Upgrade"] = req.headers.get("Upgrade") || "websocket";
     h["Connection"] = "Upgrade";
+    const original = new URL(req.url);
+    h["x-cellhive-do-request-path"] = original.pathname + original.search;
     if (!info.ticket) throw new Error("do: owner ticket missing");
     h.authorization = "Bearer " + info.ticket;
     return await pfetch(platform, info.url, { headers: h });

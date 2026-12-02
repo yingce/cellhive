@@ -80,8 +80,8 @@ func TestValidateErrors(t *testing.T) {
 			field: "compatibility_flags",
 		},
 		{
-			name:  "rejected binding images",
-			in:    Input{BundleSHA: "x", Bindings: []Binding{{Type: "images", Name: "IMAGES"}}},
+			name:  "rejected binding browser",
+			in:    Input{BundleSHA: "x", Bindings: []Binding{{Type: "browser", Name: "BROWSER"}}},
 			code:  "unsupported_binding",
 			field: "bindings[0].type",
 		},
@@ -195,7 +195,7 @@ func TestWorkflowBindingRequiresClassName(t *testing.T) {
 // docs/compatibility-matrix.md cannot drift silently (P5 regression guard).
 func TestVendorMatrixContract(t *testing.T) {
 	// vectorize is supported as of ADR-158 (registered resource + exact KNN).
-	wantBindings := []string{"kv", "d1", "r2", "queue", "workflow", "do", "service", "ai", "hyperdrive", "vectorize", "assets"}
+	wantBindings := []string{"kv", "d1", "r2", "queue", "workflow", "do", "service", "ai", "hyperdrive", "images", "vectorize", "assets"}
 	if len(SupportedBindingKinds) != len(wantBindings) {
 		t.Fatalf("supported bindings = %v", SupportedBindingKinds)
 	}
@@ -204,7 +204,7 @@ func TestVendorMatrixContract(t *testing.T) {
 			t.Fatalf("missing supported binding kind %q", k)
 		}
 	}
-	for _, rejected := range []string{"browser", "images", "send_email"} {
+	for _, rejected := range []string{"browser", "send_email"} {
 		if SupportedBindingKinds[rejected] {
 			t.Fatalf("binding %q must not be supported", rejected)
 		}

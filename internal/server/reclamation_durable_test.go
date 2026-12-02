@@ -107,6 +107,11 @@ func TestReclamationCFFallbackSessionWithDurableProof(t *testing.T) {
 			if w.Code != 200 {
 				t.Fatalf("replacement upload: %d %s", w.Code, w.Body.String())
 			}
+			sealed, err := s.trySealCloudflareAssets(ctx, "acme", "api", claim.Token,
+				map[string]wranglerAsset{"index.html": {Hash: "hash1", Size: 5}})
+			if err != nil || !sealed {
+				t.Fatalf("seal before publishing: %v %v", sealed, err)
+			}
 			if err := s.reclamationCommit(ctx, func() error {
 				_, err := s.Control.Deploy(ctx, "acme", "api", control.DeploySpec{BundleSHA: "code", AssetsSHA: claim.Token}, "test")
 				return err

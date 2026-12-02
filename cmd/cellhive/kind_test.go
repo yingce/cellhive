@@ -6,6 +6,26 @@ import (
 	"testing"
 )
 
+func TestDomainDeleteCommandsUseResourceID(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	for _, args := range [][]string{
+		{"queue", "delete"},
+		{"kv", "namespace", "delete"},
+		{"d1", "delete"},
+		{"r2", "bucket", "delete"},
+		{"vectorize", "delete"},
+	} {
+		t.Run(strings.Join(args, "/"), func(t *testing.T) {
+			adminTestServer(t, http.MethodDelete, "/v1/"+args[0]+"/resources", map[string]string{
+				"namespace": "acme", "resource_id": id, "force": "1",
+			}, nil)
+			if _, _, err := executeRoot(t, append(args, "acme", id, "--id", "--force")...); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestKVCommandTreeUsesTypedRegistryFlags(t *testing.T) {
 	adminTestServer(t, http.MethodPost, "/v1/kv/resources", nil, map[string]string{
 		"namespace": "acme", "kind": "kv", "name": "KV", "scope": "acme/__kv__/main",

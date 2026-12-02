@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"cellhive/internal/imageformat"
 )
 
 // Config is the cell-agent runtime configuration.
@@ -349,6 +351,9 @@ type Config struct {
 	// BindingSigningKey signs platform binding JWTs; ScopeSecret retains its
 	// existing derivation for persisted database credentials.
 	BindingSigningKey string
+	// Hosted Images delivery settings are shared by all cell-agent replicas.
+	ImagesVariants    string
+	ImagesSigningKeys []string
 
 	// SecretKey is the control-plane secret root key (base64/hex, 32 bytes),
 	// derived from RootKey. It lives outside the cell and wraps per-secret data
@@ -651,6 +656,8 @@ func FromEnv() Config {
 		SecretKey:                    creds.SecretKey,
 		ScopeSecret:                  creds.Scope,
 		BindingSigningKey:            creds.Binding,
+		ImagesVariants:               env("CELLHIVE_IMAGES_VARIANTS", ""),
+		ImagesSigningKeys:            strings.FieldsFunc(env("CELLHIVE_IMAGES_SIGNING_KEYS", ""), func(r rune) bool { return r == ',' || r == ' ' }),
 		UploadShards:                 envInt("CELLHIVE_UPLOAD_SHARDS", 0),
 		UploadInterval:               envDuration("CELLHIVE_UPLOAD_INTERVAL", 30*time.Second),
 		MetricsNSMax:                 envInt("CELLHIVE_METRICS_NS_MAX", 1000),
@@ -891,6 +898,15 @@ func (c Config) ValidateStorageAuthority() error {
 
 // Validate checks required fields.
 func (c Config) Validate() error {
+	if _, err := imageformat.ParseVariants(c.ImagesVariants); err != nil {
+		return fmt.Errorf("CELLHIVE_IMAGES_VARIANTS: %w", err)
+	}
+	for _, name := range c.ImagesSigningKeys {
+		if !imageformat.ValidImageName(name) {
+			return fmt.Errorf("CELLHIVE_IMAGES_SIGNING_KEYS has an invalid key name")
+		}
+	}
+
 	if err := c.ValidateStorageAuthority(); err != nil {
 		return err
 	}

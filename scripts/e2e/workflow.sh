@@ -9,13 +9,16 @@ e2e_start_runtime rt "http://127.0.0.1:$E2E_AGENT_PORT" "$E2E_RT_PORT" "$E2E_RT_
 
 e2e_cli app create e2ewf >/dev/null
 e2e_cli domain add e2ewf e2e-wf.test >/dev/null
-e2e_cli resource create e2ewf kv KV >/dev/null
-e2e_cli resource create e2ewf r2 BUCKET >/dev/null
-for w in sleep timeout retry r2; do e2e_cli workflow create e2ewf "$w" >/dev/null; done
+KV_ID=$(e2e_cli resource create e2ewf kv KV | jq -er .id) || e2e_fail "KV_ID registration"
+R2_ID=$(e2e_cli resource create e2ewf r2 BUCKET | jq -er .id) || e2e_fail "R2_ID registration"
+WF_SLEEP=$(e2e_cli workflow create e2ewf sleep | jq -er .id) || e2e_fail "WF_SLEEP registration"
+WF_TIMEOUT=$(e2e_cli workflow create e2ewf timeout | jq -er .id) || e2e_fail "WF_TIMEOUT registration"
+WF_RETRY=$(e2e_cli workflow create e2ewf retry | jq -er .id) || e2e_fail "WF_RETRY registration"
+WF_R2=$(e2e_cli workflow create e2ewf r2 | jq -er .id) || e2e_fail "WF_R2 registration"
 SHA=$(e2e_upload "$E2E_ROOT/scripts/e2e/fixtures/workflow.js")
 [[ -n "$SHA" && "$SHA" != "null" ]] || e2e_fail "bundle upload failed"
 cat >"$E2E_BASE/deploy.json" <<JSON
-{"namespace":"e2ewf","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"kv","name":"KV","id":"KV"},{"type":"r2","name":"BUCKET","id":"BUCKET"},{"type":"workflow","name":"WF_SLEEP","id":"sleep","class_name":"SleepWorkflow"},{"type":"workflow","name":"WF_TIMEOUT","id":"timeout","class_name":"TimeoutWorkflow"},{"type":"workflow","name":"WF_RETRY","id":"retry","class_name":"RetryWorkflow"},{"type":"workflow","name":"WF_R2","id":"r2","class_name":"R2Workflow"}]}
+{"namespace":"e2ewf","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"kv","name":"KV","id":"$KV_ID"},{"type":"r2","name":"BUCKET","id":"$R2_ID"},{"type":"workflow","name":"WF_SLEEP","id":"$WF_SLEEP","class_name":"SleepWorkflow"},{"type":"workflow","name":"WF_TIMEOUT","id":"$WF_TIMEOUT","class_name":"TimeoutWorkflow"},{"type":"workflow","name":"WF_RETRY","id":"$WF_RETRY","class_name":"RetryWorkflow"},{"type":"workflow","name":"WF_R2","id":"$WF_R2","class_name":"R2Workflow"}]}
 JSON
 OUT=$(e2e_deploy "$E2E_BASE/deploy.json")
 [[ "$(jq -r '.number // empty' <<<"$OUT")" = "1" ]] || e2e_fail "deploy: $OUT"

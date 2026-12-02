@@ -47,7 +47,9 @@ func workflowInstanceQuery(r *http.Request) url.Values {
 
 func (s *Server) handleCloudflareWorkflowInstanceCreate(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("workflow_name")
-	if target := s.workflowTarget(r.Context(), r.PathValue("account_id"), name); target.Worker == "" {
+	ns := r.PathValue("account_id")
+	resource, err := s.BackgroundControl().ResourceByName(r.Context(), ns, "workflow", name)
+	if err != nil || s.workflowTarget(r.Context(), ns, resource.ID).Worker == "" {
 		writeErr(w, 400, "workflow_unbound", "workflow has no deployed Worker binding")
 		return
 	}
@@ -62,7 +64,7 @@ func (s *Server) handleCloudflareWorkflowInstanceCreate(w http.ResponseWriter, r
 		writeErr(w, 400, "invalid_params", "params must be JSON")
 		return
 	}
-	rec, err := s.cloudflareBindingCall(r, "workflow", name, http.MethodPost, "/v1/workflow/create", url.Values{"workflow": {name}, "id": {in.InstanceID}}, in.Params)
+	rec, err := s.cloudflareBindingCallByID(r, "workflow", resource.ID, http.MethodPost, "/v1/workflow/create", url.Values{"id": {in.InstanceID}}, in.Params)
 	if cloudflareBridgeError(w, rec, err) {
 		return
 	}

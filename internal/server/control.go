@@ -756,6 +756,7 @@ func (s *Server) handleControlResource(w http.ResponseWriter, r *http.Request) {
 }
 
 type deployReq struct {
+	inheritConsumerIDs bool
 	StageOnly          bool                  `json:"stage_only,omitempty"`
 	Namespace          string                `json:"namespace"`
 	Worker             string                `json:"worker"`
@@ -779,8 +780,58 @@ type deployReq struct {
 	DryRun bool `json:"dry_run,omitempty"`
 }
 
-// validateDeploy applies the platform compatibility gate server-side (ADR-065).
-// It returns the findings; the caller rejects the deploy when any are errors.
+// pinResourceDeclarations fixes name-based selectors to resource lifetimes.
+func (s *Server) pinResourceDeclarations(ctx context.Context, req *deployReq) error {
+	for i := range req.Bindings {
+		b := &req.Bindings[i]
+		if !control.CellResourceKind(b.Type) {
+			continue
+		}
+		ref := b.ID
+		if ref == "" {
+			ref = b.Name
+		}
+		if !b.ResolveByName && b.Type != "kv" {
+			if sc, err := cell.ParseScope(ref); err == nil && sc.Namespace == req.Namespace && sc.Class == "__"+b.Type+"__" {
+				ref = sc.ID
+			}
+		}
+		r, err := s.Control.ResolveResourceRef(ctx, req.Namespace, b.Type, ref, b.ResolveByName)
+		b.UseDOResourceID = false
+		if err == nil {
+			// Keep explicit legacy KV scope routing for ADR-302.
+			b.ID = r.ID
+			b.UseDOResourceID = (b.Type == "d1" || b.Type == "r2") && r.ID != r.Name
+			b.UseWorkflowID = b.Type == "workflow" && r.ID != r.Name
+			if b.Type == "kv" && r.ID == r.Name && r.Scope != "" {
+				b.ID = r.Scope
+			}
+		} else if b.ResolveByName || !errors.Is(err, control.ErrNotFound) {
+			return fmt.Errorf("%s binding %s: %w", b.Type, b.Name, err)
+		}
+		b.ResolveByName = false
+	}
+	if req.inheritConsumerIDs {
+		return nil
+	}
+	for i := range req.Consumers {
+		c := &req.Consumers[i]
+		for _, name := range []*string{&c.Queue, &c.DeadLetterQueue} {
+			if *name == "" {
+				continue
+			}
+			r, err := s.Control.ResolveResourceRef(ctx, req.Namespace, "queue", *name, c.ResolveByName)
+			if err == nil {
+				*name = r.ID
+			} else if c.ResolveByName || !errors.Is(err, control.ErrNotFound) {
+				return fmt.Errorf("queue consumer %s: %w", *name, err)
+			}
+		}
+		c.ResolveByName = false
+	}
+	return nil
+}
+
 func (s *Server) validateDeploy(ctx context.Context, req deployReq) (wranglercompat.Result, int64) {
 	in := wranglercompat.Input{
 		Namespace:          req.Namespace,
@@ -791,28 +842,22 @@ func (s *Server) validateDeploy(ctx context.Context, req deployReq) (wranglercom
 		CompatibilityFlags: req.CompatibilityFlags,
 		Vars:               req.Vars,
 		IsRegistered: func(kind, ref string) bool {
-			registered := func(id string) bool {
-				if id == "" {
-					return false
-				}
-				ok, err := s.Control.HasBinding(ctx, req.Namespace, kind, id)
+			if !control.CellResourceKind(kind) {
+				ok, err := s.Control.HasBinding(ctx, req.Namespace, kind, ref)
 				return err == nil && ok
 			}
-			if registered(ref) {
-				return true
-			}
-			// Native deploys historically used a full cell scope as the D1 id
-			// (acme/__d1__/DB). Resolve its final cell id as well; the resource
-			// itself is still keyed by name.
-			if sc, err := cell.ParseScope(ref); err == nil && sc.Namespace == req.Namespace && registered(sc.ID) {
-				return true
-			}
-			for _, declared := range req.Bindings {
-				if declared.Type == kind && declared.Name == ref && declared.ID != "" && registered(declared.ID) {
-					return true
+			if sc, err := cell.ParseScope(ref); err == nil {
+				if sc.Namespace != req.Namespace || sc.Class != "__"+kind+"__" {
+					return false
 				}
+				if kind == "kv" {
+					ok, err := s.Control.HasResourceScope(ctx, req.Namespace, kind, ref)
+					return err == nil && ok
+				}
+				ref = sc.ID
 			}
-			return false
+			_, err := s.Control.ResourceByID(ctx, req.Namespace, kind, ref)
+			return err == nil
 		},
 	}
 	for _, b := range req.Bindings {
@@ -857,6 +902,7 @@ func deployPlatformConsts(bindings []control.Binding) string {
 	d1Names := make([]string, 0)
 	r2Names := make([]string, 0)
 	doNames := make([]string, 0)
+	imagesNames := make([]string, 0)
 	for _, binding := range bindings {
 		switch binding.Type {
 		case "kv":
@@ -865,6 +911,8 @@ func deployPlatformConsts(bindings []control.Binding) string {
 			d1Names = append(d1Names, binding.Name)
 		case "r2":
 			r2Names = append(r2Names, binding.Name)
+		case "images":
+			imagesNames = append(imagesNames, binding.Name)
 		case "do":
 			doNames = append(doNames, binding.Name)
 		}
@@ -873,9 +921,14 @@ func deployPlatformConsts(bindings []control.Binding) string {
 	d1JSON, _ := json.Marshal(d1Names)
 	r2JSON, _ := json.Marshal(r2Names)
 	doJSON, _ := json.Marshal(doNames)
-	return ";const __cellhivePlatform = Object.freeze({ kvBindings: " + string(kvJSON) +
+	consts := ";const __cellhivePlatform = Object.freeze({ kvBindings: " + string(kvJSON) +
 		", d1Bindings: " + string(d1JSON) + ", r2Bindings: " + string(r2JSON) +
-		", doBindings: " + string(doJSON) + " });\n"
+		", doBindings: " + string(doJSON)
+	if len(imagesNames) > 0 {
+		imagesJSON, _ := json.Marshal(imagesNames)
+		consts += ", imagesBindings: " + string(imagesJSON)
+	}
+	return consts + " });\n"
 }
 
 func deployCodeInput(req deployReq, bundleSize int64) workerbudget.CodeInput {
@@ -1005,6 +1058,11 @@ func (s *Server) handleControlDeploy(w http.ResponseWriter, r *http.Request) {
 		if !found {
 			req.Bindings = append(req.Bindings, control.Binding{Type: "assets", Name: req.Assets.Binding, ID: req.AssetsSHA})
 		}
+	}
+	req.inheritConsumerIDs, _ = r.Context().Value(cloudflareInheritedConsumersKey{}).(bool)
+	if err := s.pinResourceDeclarations(r.Context(), &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "deploy_rejected", err.Error())
+		return
 	}
 	res, bundleSize := s.validateDeploy(r.Context(), req)
 	if !res.OK() {

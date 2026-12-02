@@ -113,19 +113,19 @@ cellhive dev  (Bun, one process, zero Go)
 **Binding plugins exposed by Miniflare 4.20260714 in testing** (`*_PLUGIN_NAME` exports):
 `kv, d1, r2, queues, do, cache, service(core), assets(worker-loader), workflows, ai, ai-search, vectorize, hyperdrive, images, media, browser-rendering, email, dispatch-namespace, analytics-engine, pipelines, secrets-store, ratelimit, mtls, stream, vpc-networks, vpc-services, websearch, flagship, agent-memory, artifacts, version-metadata, hello-world`.
 
-**This shows Miniflare "knows" far more than our platform** (still rejected: `ai_search/dispatch_namespaces/secrets_store/send_email/browser/images/containers/flagship/pipelines/vpc/placement/site`; `vectorize`/`hyperdrive` are already supported by ADR-158/129). Therefore:
+**This shows Miniflare "knows" far more than our platform** (still rejected: `ai_search/dispatch_namespaces/secrets_store/send_email/browser/containers/flagship/pipelines/vpc/placement/site`; `vectorize`/`hyperdrive` are already supported by ADR-158/129). Therefore:
 
 | Binding | Miniflare | Our Platform | Result |
 |---|---|---|---|
 | KV / D1 / R2 / Queue / DO / Cache / Service / Vars / Secrets / Assets | ✅ Local implementation | ✅ Supported | Consistent |
-| **`env.IMAGES`** | **Has `images` plugin + local `imagedelivery` worker path**; tested `images:{binding:"IMAGES"}` can be constructed and the worker **starts without credentials** (→ local implementation) | **❌ Rejected** (ADR-014) | **dev will actually "work", deploy is blocked** (the most dangerous class; must be covered by §8) |
+| **`env.IMAGES`** | Miniflare has an Images plugin. `cellhive dev` reports an unsupported-in-dev error for this binding. | Available in self-hosted user-runtime | Run the [Images example](../../examples/images/README.md) on a local CellHive stack. |
 | `env.AI` / `env.BROWSER` (browser-rendering) | Has plugins; **likely proxies to Cloudflare / requires account credentials** (`browser-rendering` has a localhost control path, needs spike confirmation) | ❌ Rejected (this phase) | dev may report "login/credentials required" |
 | `vectorize` | Only has configuration schema (workerd does not have this service; no local simulation) | ✅ Platform supported (ADR-158), **dev explicitly rejects** (`DEV_UNSUPPORTED_BINDINGS`) | Use `cellhive vectorize ...` against the real namespace |
 | `hyperdrive` | Has plugin (`localConnectionString`) | ✅ Supported (ADR-129) | dev uses Miniflare `hyperdrives` |
 | `send_email` / `secrets_store` / `dispatch_namespaces` / `containers` … | Some have plugins | ❌ Rejected | Explicitly rejected |
 
 **Conclusion**:
-1. When using Miniflare for dev, **users may "use" bindings locally that the platform does not support** (most typically `env.IMAGES`).
+1. When using Miniflare for dev, **users may "use" bindings locally that the platform does not support**.
 2. Therefore, the **§8 deploy server-side capability/compatibility interception** must be the fallback, and **CLI/dev must warn early** (same validation library).
 3. "Miniflare recognizes it" ≠ "it really runs locally": AI/Browser and similar bindings most likely require CF credentials; when encountered in dev, provide a clear "platform unsupported / credentials required" prompt instead of an ambiguous success.
 
@@ -137,7 +137,7 @@ The server validates the following in `POST /v1/control/deploy` (and bundle uplo
 1. **bundle**: `bundle_sha` exists in object storage (content-addressed object exists), and `assets` references exist.
 2. **Compatibility date**: `compatibility_date` ≤ the manifest-defined platform ceiling (currently **2026-09-23**, verified against the real binary); report an error and provide the ceiling if exceeded.
 3. **compatibility_flags**: Must be within the known set of the pinned workerd (unknown flags report an error like `No such compatibility flag`; known flags such as `nodejs_compat` are allowed).
-4. **Bindings**: The type of each binding must be in the **support matrix**; otherwise reject it (`images/browser-rendering/send_email/ai_search/dispatch_namespaces/secrets_store/containers/...`). Bindings supported by the platform but not simulatable in dev (currently only `vectorize`) are **explicitly errored** on dev startup.
+4. **Bindings**: The type of each binding must be in the **support matrix**; otherwise reject it (`browser-rendering/send_email/ai_search/dispatch_namespaces/secrets_store/containers/...`). Bindings supported by the platform but not simulatable in dev (such as `images` and `vectorize`) are **explicitly errored** on dev startup.
 5. **Resource references**: Resources referenced by bindings (KV/D1/R2/Queue…) must already be registered in the control plane (automatic provisioning is rejected, ADR-014); otherwise the error suggests the corresponding `cellhive <kind> create`.
 6. **DO lifecycle**: Only `created`/`sqlite` (including `new_classes/new_sqlite_classes`); rename/delete/transfer/`script_name` are rejected.
 7. **Unknown fields**: Explicitly report errors (field path + reason + "whether support is planned").
@@ -194,7 +194,7 @@ bindings: KV(kv) DB(d1) BUCKET(r2) QUEUE(queue)
 url:      http://localhost:8787/        (host form: http://api.acme.localhost:8787/)
 workerd:  1.20260916.1 (pinned; Miniflare bundled version overridden)
 persist:  ./.cellhive-dev/miniflare
-warning:  binding "IMAGES" is not supported by the CellHive platform; deploy will be rejected.
+warning:  binding "browser-rendering" is not supported by the CellHive platform; deploy will be rejected.
 ```
 
 ## 12. Differences from Production (Must Be Explicit)
@@ -219,7 +219,7 @@ warning:  binding "IMAGES" is not supported by the CellHive platform; deploy wil
 | Bun unavailable | Report an error and prompt to install Bun (or publish a `bun build --compile` single-file CLI) |
 | Miniflare cannot start on Bun (Node compatibility layer) | **Spike has passed** (Miniflare works normally since Bun 1.4.0); if a future Bun version regresses, fallback: run Miniflare with system Node (still zero Go), or `--platform` (connect to a real local cell-agent) |
 | Miniflare workerd version ≠ pinned | Override according to §3; if override is impossible, warn about drift in the banner + run contract tests on pinned |
-| Platform-unsupported binding (such as `IMAGES`) | dev warning; `cellhive deploy` server-side rejection (§8), error includes field path |
+| Platform-unsupported binding (such as `browser`) | dev warning; `cellhive deploy` server-side rejection (§8), error includes field path |
 | `compatibility_date` exceeds upper bound | CLI preflight + server-side rejection (currently ≤ 2026-09-23) |
 | Port occupied | Clear error + occupying PID |
 
@@ -243,7 +243,7 @@ warning:  binding "IMAGES" is not supported by the CellHive platform; deploy wil
 1. No dependencies other than Bun, **no Go process**: `cellhive dev` starts the service in a project containing `wrangler.jsonc` and prints the URL.
 2. `curl` examples for KV/D1/R2/Queue/DO work; after stopping and restarting, `persist` data is retained (`--clean` resets it).
 3. Edit `main` → Miniflare hot reload takes effect; syntax errors do not crash it, and the previous version is retained.
-4. When using a binding **not supported** by the platform (such as `IMAGES`): dev **warns**; `cellhive deploy` is **rejected by the server side** and returns a stable error code + field path.
+4. When using a binding **not supported** by the platform (such as `browser`): dev **warns**; `cellhive deploy` is **rejected by the server side** and returns a stable error code + field path.
 5. `compatibility_date` after 2026-09-23 / unknown flag: CLI preflight + server-side rejection.
 6. dev workerd version = platform pinned (override effective), or the banner clearly states drift.
 7. The §9 differential test set passes on Miniflare and the platform cell-agent (or all differences are classified as intentional differences in §12).

@@ -18,7 +18,9 @@ func (s *Store) PinnedBindingAllowed(ctx context.Context, ns, worker string, ver
  JOIN workers w ON w.ns=v.ns AND w.name=v.worker
  JOIN apps a ON a.ns=v.ns
  WHERE v.ns=? AND v.worker=? AND v.number=? AND w.deleted_ms=0 AND a.deleted_ms=0
- AND NOT EXISTS (SELECT 1 FROM revoked_resources r WHERE r.ns=v.ns AND r.kind='kv' AND r.name=?)`, ns, worker, version, name).Scan(&raw)
+ AND NOT EXISTS (SELECT 1 FROM revoked_resources r WHERE r.ns=v.ns AND r.kind='kv' AND (r.name=? OR (r.name=? AND NOT EXISTS (
+   SELECT 1 FROM resources x WHERE x.ns=v.ns AND x.kind='kv' AND x.id=? AND x.id<>x.name
+ ))))`, ns, worker, version, resource, name, resource).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

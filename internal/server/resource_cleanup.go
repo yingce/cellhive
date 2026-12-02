@@ -307,8 +307,9 @@ func (s *Server) resourceCleanupPass(ctx context.Context, maintenance bool) (tim
 		work, cancel := context.WithTimeout(ctx, 20*time.Second)
 		done, err := s.cleanupResourceData(work, j)
 		if err == nil && done && j.Kind == "queue" {
+			source, _ := cell.ParseScope(j.DataScope) // cleanupResourceData validates the scope.
 			for _, dlq := range j.DeadLetters {
-				if err = s.removeQueueSource(work, j.Namespace, dlq, j.Name, j.SourceGeneration); err != nil {
+				if err = s.removeQueueSource(work, j.Namespace, dlq, source.ID, j.SourceGeneration); err != nil {
 					break
 				}
 			}
@@ -492,6 +493,16 @@ func (s *Server) handleResourceCleanupData(w http.ResponseWriter, r *http.Reques
 	}
 	writeJSON(w, 200, map[string]any{"done": done})
 }
+
+type cleanupRPCError struct {
+	status int
+	body   []byte
+}
+
+func (e *cleanupRPCError) Error() string {
+	return fmt.Sprintf("cleanup owner returned %d: %s", e.status, e.body)
+}
+
 func (s *Server) cleanupRPC(ctx context.Context, address, path string, payload, out any) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -519,7 +530,7 @@ func (s *Server) cleanupRPC(ctx context.Context, address, path string, payload, 
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
 		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return fmt.Errorf("cleanup owner returned %d: %s", res.StatusCode, body)
+		return &cleanupRPCError{status: res.StatusCode, body: body}
 	}
 	if out != nil {
 		return json.NewDecoder(res.Body).Decode(out)

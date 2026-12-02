@@ -52,7 +52,9 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress:
     - ports: [{protocol: TCP, port: 8081}]
-    - from: [{podSelector: {matchLabels: {app: cell-agent}}}]
+    - from:
+        - podSelector: {matchLabels: {app: cell-agent}}
+        - podSelector: {matchLabels: {app: do-runtime}}
       ports: [{protocol: TCP, port: 8088}]
   egress:
     - to: [{podSelector: {}}]

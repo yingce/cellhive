@@ -13,14 +13,14 @@ e2e_start_runtime rt "http://127.0.0.1:$E2E_AGENT_PORT" "$E2E_RT_PORT" "$E2E_RT_
 
 e2e_cli app create e2ed >/dev/null
 e2e_cli domain add e2ed e2e-d1.test >/dev/null
-e2e_cli resource create e2ed d1 "$DB" >/dev/null
-e2e_cli d1 execute e2ed "$DB" \
+D1_ID=$(e2e_cli resource create e2ed d1 "$DB" | jq -er .id) || e2e_fail "D1 registration"
+e2e_cli d1 execute e2ed "$D1_ID" \
   --command 'CREATE TABLE store_inspections (id INTEGER);' \
   --command 'INSERT INTO store_inspections (id) VALUES (1);' >/dev/null
 SHA=$(e2e_upload "$E2E_ROOT/scripts/e2e/fixtures/d1-id.js")
 [[ -n "$SHA" && "$SHA" != "null" ]] || e2e_fail "bundle upload failed"
 cat >"$E2E_BASE/deploy.json" <<JSON
-{"namespace":"e2ed","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"d1","name":"DB","id":"$DB"}]}
+{"namespace":"e2ed","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"d1","name":"DB","id":"$D1_ID"}]}
 JSON
 OUT=$(e2e_deploy "$E2E_BASE/deploy.json")
 [[ "$(jq -r '.number // empty' <<<"$OUT")" = "1" ]] || e2e_fail "deploy: $OUT"

@@ -12,7 +12,6 @@ export { COMPAT_DATE_MAX, KNOWN_COMPAT_FLAGS, PINNED_WORKERD } from "./workerd-c
 // (BYO OpenAI-compatible) and `workflows` (self-built engine) ARE supported and
 // are therefore not listed here.
 export const UNSUPPORTED_BINDINGS: { key: string; kind: string }[] = [
-  { key: "images", kind: "images" },
   { key: "browser", kind: "browser-rendering" },
   { key: "send_email", kind: "send_email" },
   { key: "secrets_store_secrets", kind: "secrets_store" },
@@ -33,6 +32,7 @@ export type Diagnostic = { severity: "error" | "warning"; code: string; field_pa
 // env.INDEX would be missing at runtime. Fail loudly instead of pretending
 // (ADR-158).
 export const DEV_UNSUPPORTED_BINDINGS: { key: string; kind: string; hint: string }[] = [
+  { key: "images", kind: "images", hint: "deploy to user-runtime to use the Images binding" },
   {
     key: "vectorize",
     kind: "vectorize",

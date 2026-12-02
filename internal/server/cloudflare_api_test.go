@@ -401,31 +401,36 @@ func TestCloudflareQueueConsumerLifecycle(t *testing.T) {
 	if rr := call(http.MethodPost, "/client/v4/accounts/acme/queues", `{"name":"jobs"}`); rr.Code != 200 {
 		t.Fatalf("queue %d %s", rr.Code, rr.Body.String())
 	}
-	if rr := call(http.MethodPost, "/client/v4/accounts/acme/queues/jobs/consumers", `{"type":"worker","script_name":"worker","settings":{"batch_size":10,"max_retries":2,"retry_delay":7,"max_wait_time_ms":5000}}`); rr.Code != 200 {
+	jobs, err := s.Control.GetResource(t.Context(), "acme", "queue", "jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumersPath := "/client/v4/accounts/acme/queues/" + jobs.ID + "/consumers"
+	if rr := call(http.MethodPost, consumersPath, `{"type":"worker","script_name":"worker","settings":{"batch_size":10,"max_retries":2,"retry_delay":7,"max_wait_time_ms":5000}}`); rr.Code != 200 {
 		t.Fatalf("consumer create %d %s", rr.Code, rr.Body.String())
 	}
-	if rr := call(http.MethodGet, "/client/v4/accounts/acme/queues/jobs/consumers", ""); rr.Code != 200 || !bytes.Contains(rr.Body.Bytes(), []byte(`"consumer_id":"worker"`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"retry_delay":7`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"max_wait_time_ms":5000`)) {
+	if rr := call(http.MethodGet, consumersPath, ""); rr.Code != 200 || !bytes.Contains(rr.Body.Bytes(), []byte(`"consumer_id":"worker"`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"retry_delay":7`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"max_wait_time_ms":5000`)) {
 		t.Fatalf("consumer list %d %s", rr.Code, rr.Body.String())
 	}
 	for _, n := range []int{101, int(^uint(0) >> 1)} {
 		body := fmt.Sprintf(`{"type":"worker","script_name":"worker","settings":{"max_concurrency":%d}}`, n)
-		if rr := call(http.MethodPost, "/client/v4/accounts/acme/queues/jobs/consumers", body); rr.Code != http.StatusBadRequest {
+		if rr := call(http.MethodPost, consumersPath, body); rr.Code != http.StatusBadRequest {
 			t.Fatalf("concurrency %d: %d %s", n, rr.Code, rr.Body.String())
 		}
 	}
-	if rr := call(http.MethodPost, "/client/v4/accounts/acme/queues/jobs/consumers", `{"type":"worker","script_name":"worker","settings":{"max_concurrency":100}}`); rr.Code != 200 {
+	if rr := call(http.MethodPost, consumersPath, `{"type":"worker","script_name":"worker","settings":{"max_concurrency":100}}`); rr.Code != 200 {
 		t.Fatalf("boundary: %d %s", rr.Code, rr.Body.String())
 	}
-	if rr := call(http.MethodPost, "/client/v4/accounts/acme/queues/jobs/consumers", `{"type":"worker","script_name":"worker","settings":{"max_retries":0}}`); rr.Code != http.StatusBadRequest {
+	if rr := call(http.MethodPost, consumersPath, `{"type":"worker","script_name":"worker","settings":{"max_retries":0}}`); rr.Code != http.StatusBadRequest {
 		t.Fatalf("explicit zero max_retries = %d %s", rr.Code, rr.Body.String())
 	}
-	if rr := call(http.MethodPost, "/client/v4/accounts/acme/queues/jobs/consumers", `{"type":"worker","script_name":"worker","settings":{}}`); rr.Code != 200 {
+	if rr := call(http.MethodPost, consumersPath, `{"type":"worker","script_name":"worker","settings":{}}`); rr.Code != 200 {
 		t.Fatalf("default consumer create %d %s", rr.Code, rr.Body.String())
 	}
-	if rr := call(http.MethodGet, "/client/v4/accounts/acme/queues/jobs/consumers", ""); rr.Code != 200 || !bytes.Contains(rr.Body.Bytes(), []byte(`"max_retries":3`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"max_wait_time_ms":5000`)) {
+	if rr := call(http.MethodGet, consumersPath, ""); rr.Code != 200 || !bytes.Contains(rr.Body.Bytes(), []byte(`"max_retries":3`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"max_wait_time_ms":5000`)) {
 		t.Fatalf("default consumer settings %d %s", rr.Code, rr.Body.String())
 	}
-	if rr := call(http.MethodDelete, "/client/v4/accounts/acme/queues/jobs/consumers/worker", ""); rr.Code != 200 {
+	if rr := call(http.MethodDelete, consumersPath+"/worker", ""); rr.Code != 200 {
 		t.Fatalf("consumer delete %d %s", rr.Code, rr.Body.String())
 	}
 }

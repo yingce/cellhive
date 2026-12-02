@@ -119,6 +119,14 @@ func main() {
 		}
 		runtimeCfg.IsolateBytes = n
 	}
+	imagesAddr, imagesToken, imageProcessor, closeImages, err := userruntime.StartImages()
+	if err != nil {
+		log.Error("start Images service", "err", err)
+		os.Exit(1)
+	}
+	defer closeImages()
+	runtimeCfg.ImagesAddr, runtimeCfg.ImagesToken = imagesAddr, imagesToken
+	runtimeCfg.ImagesPublicURL = strings.TrimRight(getenv("CELLHIVE_IMAGES_PUBLIC_URL", ""), "/")
 	capnpPath, err := userruntime.Render(dataDir, runtimeCfg)
 	if err != nil {
 		log.Error("render config", "err", err)
@@ -135,7 +143,7 @@ func main() {
 		os.Exit(1)
 	}
 	if getenv("CELLHIVE_POOL_MODE", "") == "adaptive" {
-		if err := runAdaptivePool(runtimeCfg, workerd, dataDir, log); err != nil {
+		if err := runAdaptivePool(runtimeCfg, workerd, dataDir, imageProcessor, log); err != nil {
 			log.Error("adaptive user-runtime pool exited", "err", err)
 			os.Exit(1)
 		}
@@ -300,7 +308,7 @@ func serveAdaptiveLogEvents(w http.ResponseWriter, r *http.Request, handles []*w
 	_, _ = w.Write([]byte(`{"session":"","events":[]}`))
 }
 
-func runAdaptivePool(cfg userruntime.Config, workerd, dataDir string, log *slog.Logger) error {
+func runAdaptivePool(cfg userruntime.Config, workerd, dataDir string, imageProcessor http.Handler, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	manager, err := userruntimepool.NewManager(context.Background(), workerd, filepath.Join(dataDir, "pool"), cfg, workerdpool.Config{
@@ -321,16 +329,28 @@ func runAdaptivePool(cfg userruntime.Config, workerd, dataDir string, log *slog.
 	defer proxy.Close()
 	internalProxy := workerdpool.NewProxy(manager.Supervisor, router.Internal, manager.Acquire)
 	defer internalProxy.Close()
+	images := http.StripPrefix("/_cellhive/internal/images", userruntime.InternalImages(cfg.CellToken, imageProcessor))
 	internal := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/internal/logs/events" {
+		switch r.URL.Path {
+		case "/_cellhive/internal/images/info", "/_cellhive/internal/images/output":
+			images.ServeHTTP(w, r)
+		case "/v1/internal/logs/events":
+			serveAdaptiveLogEvents(w, r, manager.Supervisor.Handles(), &http.Client{Timeout: 2 * time.Second})
+		default:
 			internalProxy.ServeHTTP(w, r)
-			return
 		}
-		serveAdaptiveLogEvents(w, r, manager.Supervisor.Handles(), &http.Client{Timeout: 2 * time.Second})
 	})
 	var draining atomic.Bool
+	imageDelivery := userruntime.HostedImagesDelivery(cfg)
 	public := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/_cellhive/internal/images/") {
+			http.NotFound(w, r)
+			return
+		}
 		switch r.URL.Path {
+		case userruntime.ImageDeliveryPath:
+			imageDelivery.ServeHTTP(w, r)
+			return
 		case "/healthz":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("ok"))

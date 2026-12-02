@@ -10,6 +10,23 @@ function extract(start, end) {
   return source.slice(from, source.indexOf(end, from));
 }
 
+test('WebSocket requests get the original application URL without internal headers', () => {
+  const c = vm.createContext({ Request, Headers });
+  vm.runInContext(extract('function tenantRequest(', 'export class Host') +
+    '\nglobalThis.tenantRequest=tenantRequest;', c);
+  const incoming = new Request('http://host/v1/do/connect?owner_epoch=1', { headers: {
+    upgrade: 'websocket',
+    authorization: 'Bearer owner-ticket',
+    'x-cellhive-app-authorization': 'Bearer tenant-credential',
+    'x-cellhive-do-request-path': '/room?token=room%3Atoken&mode=edit',
+  } });
+  const request = c.tenantRequest(incoming);
+  assert.equal(request.url, 'http://do/room?token=room%3Atoken&mode=edit');
+  assert.equal(request.headers.get('upgrade'), 'websocket');
+  assert.equal(request.headers.get('authorization'), 'Bearer tenant-credential');
+  assert.equal(request.headers.has('x-cellhive-do-request-path'), false);
+});
+
 function responseHarness() {
   const c = vm.createContext({
     Response, Headers, ReadableStream, Uint8Array, TextEncoder, TextDecoder,

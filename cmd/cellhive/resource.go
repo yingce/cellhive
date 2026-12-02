@@ -26,7 +26,7 @@ func newResourceCommand() *cobra.Command {
 			return resourceCreate(args[0], args[1], args[2], scope, conn)
 		},
 	}
-	create.Flags().String("scope", "", "resource cell scope (default <ns>/__<kind>__/<name>)")
+	create.Flags().String("scope", "", "existing cell scope or scope for a non-cell resource")
 	create.Flags().String("connection-string", "", "hyperdrive origin URL (sealed server-side; kind=hyperdrive only)")
 
 	list := &cobra.Command{
@@ -41,16 +41,19 @@ func newResourceCommand() *cobra.Command {
 	list.Flags().String("kind", "", "filter by kind")
 
 	del := &cobra.Command{
-		Use:     "delete <namespace> <kind> <name>",
+		Use:     "delete <namespace> <kind> <name-or-id>",
 		Aliases: []string{"rm", "revoke"},
-		Short:   "revoke a resource (data kept)",
+		Short:   "revoke a registered resource",
 		Args:    cobra.ExactArgs(3),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			force, _ := cmd.Flags().GetBool("force")
-			return resourceDelete(args[0], args[1], args[2], force)
+			byID, _ := cmd.Flags().GetBool("id")
+			return resourceDelete(args[0], args[1], args[2], force, byID)
 		},
 	}
 	del.Flags().Bool("force", false, "revoke even while worker versions still bind the resource")
+
+	del.Flags().Bool("id", false, "treat the selector as an immutable resource ID")
 
 	resource.AddCommand(create, list, del)
 	return resource
@@ -87,8 +90,13 @@ func resourceList(namespace, kind string) error {
 	return nil
 }
 
-func resourceDelete(namespace, kind, name string, force bool) error {
-	q := url.Values{"namespace": {namespace}, "kind": {kind}, "name": {name}}
+func resourceDelete(namespace, kind, name string, force, byID bool) error {
+	q := url.Values{"namespace": {namespace}, "kind": {kind}}
+	if byID {
+		q.Set("resource_id", name)
+	} else {
+		q.Set("name", name)
+	}
 	if force {
 		q.Set("force", "1")
 	}

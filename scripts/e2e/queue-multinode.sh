@@ -13,13 +13,13 @@ e2e_start_runtime rt2 "http://127.0.0.1:$N2" "$R2" "$I2"
 
 e2e_cli app create e2emn >/dev/null
 e2e_cli domain add e2emn e2e-mn.test >/dev/null
-e2e_cli resource create e2emn kv KV >/dev/null
-e2e_cli queue create e2emn q1 --scope e2emn/__queue__/queue_1 >/dev/null
-e2e_cli queue create e2emn q1-dlq --scope e2emn/__queue__/queue_2 >/dev/null
+KV_ID=$(e2e_cli resource create e2emn kv KV | jq -er .id) || e2e_fail "KV_ID registration"
+Q_ID=$(e2e_cli queue create e2emn q1 | jq -er .id) || e2e_fail "Q_ID registration"
+DLQ_ID=$(e2e_cli queue create e2emn q1-dlq | jq -er .id) || e2e_fail "DLQ_ID registration"
 SHA=$(e2e_upload "$E2E_ROOT/scripts/e2e/fixtures/queue-multinode.js")
 [[ -n "$SHA" && "$SHA" != "null" ]] || e2e_fail "bundle upload failed"
 cat >"$E2E_BASE/deploy.json" <<JSON
-{"namespace":"e2emn","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"kv","name":"KV","id":"KV"},{"type":"queue","name":"QUEUE","id":"q1"}],"consumers":[{"queue":"q1","max_batch_size":2,"max_batch_timeout_seconds":1,"max_concurrency":1,"max_retries":1,"retry_delay":0,"dead_letter_queue":"q1-dlq"}]}
+{"namespace":"e2emn","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"kv","name":"KV","id":"$KV_ID"},{"type":"queue","name":"QUEUE","id":"$Q_ID"}],"consumers":[{"queue":"$Q_ID","max_batch_size":2,"max_batch_timeout_seconds":1,"max_concurrency":1,"max_retries":1,"retry_delay":0,"dead_letter_queue":"$DLQ_ID"}]}
 JSON
 OUT=$(e2e_deploy "$E2E_BASE/deploy.json")
 [[ "$(jq -r '.number // empty' <<<"$OUT")" = "1" ]] || e2e_fail "deploy: $OUT"
@@ -48,11 +48,11 @@ if [[ "$n" -lt 5 ]]; then
   echo "runtime2 status: $(call2 /status)"
   for port in "$N1" "$N2"; do
     echo "agent=$port direct KV"
-    curl -sS --max-time 15 -H "Authorization: Bearer $(e2e_token scope e2emn kv KV)" \
+    curl -sS --max-time 15 -H "Authorization: Bearer $(e2e_token scope e2emn kv "$KV_ID")" \
       "http://127.0.0.1:$port/v1/kv/get?ns=e2emn&key=consumed"
     echo
     curl -sS --max-time 15 -H "Authorization: Bearer $(e2e_token internal)" \
-      "http://127.0.0.1:$port/v1/internal/resolve?scope=e2emn/__kv__/KV"
+      "http://127.0.0.1:$port/v1/internal/resolve?scope=e2emn/__kv__/$KV_ID"
     echo
   done
   python3 - "$E2E_BASE" <<'PYDIAG'
@@ -65,10 +65,10 @@ for path in Path(sys.argv[1]).glob('n*/cells/*/__kv__/*.db'):
   db.close()
  except Exception as error: print('local KV diagnostic error',path,str(error))
 PYDIAG
-  e2e_cli queue stats e2emn q1 || true
-  e2e_cli queue stats e2emn q1-dlq || true
+  e2e_cli queue stats e2emn "$Q_ID" || true
+  e2e_cli queue stats e2emn "$DLQ_ID" || true
   curl -fsS --max-time 20 -H "Authorization: Bearer $(e2e_token admin)" \
-    "http://127.0.0.1:$A1/v1/control/queue/status?namespace=e2emn&queue=q1" \
+    "http://127.0.0.1:$A1/v1/control/queue/status?namespace=e2emn&queue=$Q_ID" \
     > "$E2E_BASE/queue-status.json" || true
   cat "$E2E_BASE/queue-status.json"
   e2e_fail "normal messages not consumed: $n"
@@ -78,7 +78,7 @@ e2e_log "consumed after 5: $n"
 call1 /fail >/dev/null
 dlq=0
 for i in $(seq 1 40); do
-  dlq=$(e2e_cli queue stats e2emn q1-dlq 2>/dev/null | jq -r '.stats.depth // 0' 2>/dev/null || echo 0)
+  dlq=$(e2e_cli queue stats e2emn "$DLQ_ID" 2>/dev/null | jq -r '.stats.depth // 0' 2>/dev/null || echo 0)
   [[ "$dlq" -ge 1 ]] && break
   sleep 1
 done

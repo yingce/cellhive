@@ -4,6 +4,18 @@ _更新：2026-11-15；历史验收按日期列出。当前数据安全修复已
 
 历史问题、逐轮修复与旧阶段清单已移到 [历史记录](archive/known-issues-history-2026-11-10.md)。其中“待实现/验证中”只描述当时状态，不应直接作为当前任务；归档也不等于把未核实事项自动关闭。设计契约见 [decisions](decisions.md)，产品边界见 [compatibility matrix](compatibility-matrix.md)。
 
+## EmDash D1 兼容（本地修订）
+
+D1 的语句校验支持 SQLite 触发器体内的分号和 `BEGIN … END`。Wrangler 上传按 `database_id` 绑定已登记数据库，保留旧 `id` 输入。EmDash 1.6.0 本地验收覆盖全新库和从 migration 061 续跑，两者均执行到 098，安装状态返回 HTTP 200。原版 Wrangler 4.169.1 已通过多模块和静态资源部署，验收覆盖 Passkey 注册、文章发布、全文搜索及 R2 媒体上传读回。显式启用 co-editing 后，两个已认证会话通过 DO/WebSocket 双向同步同一篇草稿。本轮修订尚未部署。
+
+## Workers Images Binding（本地修订）
+
+自托管 Images Binding 使用 Go user-runtime 处理图像，使用 CellHive 保存托管图像与直传状态。EmDash 1.6.0 的 `/_image` 本地实测可读取 R2 媒体并返回 WebP，启用 Astro 的 `cloudflare-binding` 图像适配器也可以转换静态源图。带 Images 绑定的 HTTP Worker 使用本地、易失的 `caches.default`。图像算法和上限见 [Bindings](bindings.md#images本地实现)。共享进程的解码加固已暂停 HEIC 解码与 WOFF2 字体处理。WOFF 解压使用固定上限并校验每张表的实际输出。
+
+## Cell 资源 ID（本地修订）
+
+D1、KV、Queue、R2、Workflow 和 Vectorize 新建时分配 UUID v4。控制库升级会将存量资源的空 ID 回填为原名称，保留原有物理 scope。旧绑定保留原 ID，同名重建会分配新的 scope。首次切换先停止所有旧 cell-agent，再启动新版。首个 UUID 分配后，回滚目标必须支持固定资源 ID。尚未部署。[切换步骤](operations.md#资源-id-切换短时停机)
+
 ## Workflow 步骤提前重试（本地）
 
 在退避期间收到事件可导致实例提前派发。新写入的重试记录保存绝对截止时间，提前派发时用原时间重新挂起；历史记录缺少该字段，升级时默认值为 0。

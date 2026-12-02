@@ -99,6 +99,8 @@ spec:
     - from:
         - podSelector:
             matchLabels: {app: cell-agent, app.kubernetes.io/instance: {{ $inst }}}
+        - podSelector:
+            matchLabels: {app: do-runtime, app.kubernetes.io/instance: {{ $inst }}}
       ports: [{protocol: TCP, port: 8088}]
   egress:
     - to:

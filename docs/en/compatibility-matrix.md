@@ -25,7 +25,7 @@ Status: **Supported** (available to regular applications) · **Partial** (with e
 | Wrangler Tail stream | Partial | Invocation events retain native outcome, logs, exceptions, trigger data and version. Stream URLs carry a 10-minute token scoped to namespace/worker/session instead of AdminToken (ADR-214). Optional OTLP logs export invocation records, raw arguments, event type, version and correlation IDs (ADR-215). Official Wrangler 4.133.0 received fetch, Queue, Cron, and Workflow Tail events across an A-executes/B-subscribes two-node run; after B restarted, Wrangler reconnected automatically and received new events. Stock workerd's asynchronous native Trace only carries `{rpcMethod}`; `event_type` is mapped from the trusted entrypoint, and the trusted dispatch wrapper supplies CF-shaped Queue/Cron event payloads, verified with official Wrangler and raw WebSocket (ADR-230). Only short reconnects are verified; seamless continuation after the 10-minute token expires remains untested. Each node keeps a bounded ring, and cross-node reads are best-effort; DELETE does not instantly revoke a signed token fleet-wide. |
 | Worker `limits` | Partial | Dynamic Worker invocation quotas enforce `subrequests`. Positive `cpuMs` / Wrangler `limits.cpu_ms` is accepted, saved with the immutable version and returned on readback, but stock workerd does **not enforce** a per-invocation CPU budget or guarantee `exceededCpu` (ADR-213). |
 | `nodejs_compat` | Supported | Provided by workerd; must be enabled |
-| Cache API | Rejected | No edge cache |
+| Cache API | Partial | Workers with Images bindings can cache GET responses in a bounded, volatile `caches.default` local to each isolate |
 | AI Search / Browser / Email / Analytics Engine | Rejected | Not provided by workerd; Vectorize is supplied by CellHive's SQLite vec1 facade (see below, ADR-158/159), while Hyperdrive is supported |
 | Python Workers | Rejected | Not supported |
 
@@ -62,7 +62,8 @@ These describe tenant runtime behavior. Parsing `queues.producers/consumers` or 
 | Automatic provisioning (create without id) | Rejected (must explicitly create) |
 | **Hyperdrive** | Supported (runtime configuration); bound as `connectionString` (+ host/port/user/password/database); origin URL is an **envelope-encrypted registered resource** (`resource create --connection-string`), resolved by `--hyperdrive NAME=<resource>` / `wrangler.jsonc hyperdrive[{binding,id}]` (ADR-129). **No platform connection pool**; official Wrangler management API is unavailable. Dev uses Miniflare `hyperdrives` (`localConnectionString`). |
 | **Vectorize** | Supported (runtime configuration, ADR-158/159); registered resource (`--dimensions`/`--metric`, immutable) + facade `env.<BINDING>` (`insert/upsert/query/queryById/getByIds/deleteByIds/describe`); SQLite **vec1** uses flat exact search by default, and `vectorize rebuild` builds ANN. **`dot-product` is unsupported**; metadata is filtered after retrieval; resource = `index_name`; dev is unsupported (Miniflare has no implementation). See the official Wrangler command scope above. |
-| `ai_search*` / `dispatch_namespaces` / `secrets_store_secrets` / `send_email` / `browser` / `images` / `containers` / `flagship` / `pipelines` / `vpc` / `placement` / `site` | Rejected |
+| `images.binding` | Partial (local implementation). Supports transformations, overlays, text, and hosted images. See [Images](bindings.md#images-local-implementation). |
+| `ai_search*` / `dispatch_namespaces` / `secrets_store_secrets` / `send_email` / `browser` / `containers` / `flagship` / `pipelines` / `vpc` / `placement` / `site` | Rejected |
 | Unknown fields | Rejected (explicit error) |
 
 ## Packaging
@@ -75,6 +76,6 @@ These describe tenant runtime behavior. Parsing `queues.producers/consumers` or 
 
 - **Exact `compatibility_flags` list**: authority is `internal/workerdcompat/manifest.json`, generated from a fixed upstream revision. Go's `KnownCompatibilityFlags` and Bun's `workerd-compat.generated.ts` both consume it. Unknown/experimental flags fail closed at deployment time; contract tests and the real-binary probe bind workerd pin `1.20260916.1`, compatibility ceiling `2026-09-23`, and the allowed list into one decision.
 - **Framework prebuilt artifact acceptance**: `internal/wrangler TestFrameworkPrebuiltLayouts` covers OpenNext (`.open-next/worker.js` + `.open-next/assets`), SvelteKit (`.svelte-kit/cloudflare/_worker.js` + colocated assets), Astro (`dist/_worker.js/index.js` + `dist/client`): configuration mapping + `bundler.Build` packaging.
-- **Out of scope**: see the rationale in the "Rejected" rows (Cache API/browser rendering/Email/Python, etc.); Vectorize is already supported (ADR-158/159).
+- **Out of scope**: see the rationale in the "Rejected" rows (browser rendering/Email/Python, etc.); Vectorize is already supported (ADR-158/159).
 
 _Last updated: 2026-09-23_

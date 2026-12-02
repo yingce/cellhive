@@ -995,6 +995,82 @@ export class WorkflowBridgeTarget extends RpcTarget {
 
 }
 
+export class Images extends TracedEntrypoint {
+  async process(body, contentType) {
+    const path = contentType === undefined ? "/info" : "/output";
+    const headers = new Headers();
+    if (contentType !== undefined) headers.set("content-type", contentType);
+    if (this.env.IMAGES_SERVICE) {
+      headers.set("authorization", "Bearer " + this.env.IMAGES_TOKEN);
+      return this.env.IMAGES_SERVICE.fetch("http://images" + path, { method: "POST", headers, body });
+    }
+    if (!this.env.IMAGES_RUNTIME_URL) throw new Error("Images service is unavailable");
+    headers.set("authorization", (await internalHeaders(this.env.CELL_TOKEN)).authorization);
+    return this.env.PLATFORM.fetch(this.env.IMAGES_RUNTIME_URL + "/_cellhive/internal/images" + path, {
+      method: "POST", headers, body, redirect: "manual",
+    });
+  }
+
+  async hostedCall(operation, id, options, input) {
+    const reads = ["details", "bytes"];
+    if (!reads.includes(operation) && !["upload", "list", "delete", "update", "direct", "signed"].includes(operation)) {
+      throw new TypeError("invalid hosted image operation");
+    }
+    let delivery;
+    if (operation === "direct" || operation === "signed") {
+      if (!this.env.IMAGES_PUBLIC_URL) throw new Error("Images delivery URL is not configured");
+      delivery = new URL(this.env.IMAGES_PUBLIC_URL + "/_cellhive/images/ticket");
+      if (!["http:", "https:"].includes(delivery.protocol) || delivery.username || delivery.password) {
+        throw new Error("Images delivery URL is invalid");
+      }
+    }
+    const path = "/v1/internal/images/hosted/" + operation + "?" +
+      q({ ns: this.ctx.props.ns, id });
+    const headers = await internalHeaders(this.env.CELL_TOKEN);
+    let body;
+    if (operation === "upload") {
+      headers["x-cellhive-hosted-options"] = toASCIIJSON(options);
+      body = input;
+    } else if (options !== undefined) {
+      headers["content-type"] = "application/json";
+      body = JSON.stringify(options);
+    }
+    const r = await this.env.PLATFORM.fetch(this.env.CELL_URL.replace(/\/$/, "") + path, {
+      method: reads.includes(operation) ? "GET" : "POST", headers, body,
+    });
+    if (r.status === 404 && reads.includes(operation)) {
+      await r.body?.cancel();
+      return null;
+    }
+    if (!r.ok) throw new Error("IMAGES_HOSTED_ERROR " + r.status + ": " + await r.text());
+    if (operation === "bytes") return r;
+    const result = await r.json();
+    if (delivery) {
+      delivery.searchParams.set("token", result.token);
+      if (operation === "signed") return delivery.toString();
+      return { id: result.id, uploadURL: delivery.toString() };
+    }
+    const publicBase = this.env.IMAGES_PUBLIC_URL;
+    function mapMetadata(meta) {
+      if (!meta || !Array.isArray(meta.variantTickets)) return meta;
+      const { variantTickets, ...rest } = meta;
+      rest.variants = publicBase ? variantTickets.map(token => {
+        const url = new URL(publicBase + "/_cellhive/images/ticket");
+        url.searchParams.set("token", token);
+        return url.toString();
+      }) : [];
+      return rest;
+    }
+    if (operation === "list") return { ...result, images: result.images.map(mapMetadata) };
+    return mapMetadata(result);
+  }
+}
+
+function toASCIIJSON(value) {
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/g, char =>
+    "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 // bindingStub materializes a binding spec as a props-bound entrypoint stub, or
 // undefined when the kind is not yet migrated to this architecture.
 export function bindingStub(ctx, spec) {
@@ -1012,6 +1088,8 @@ export function bindingStub(ctx, spec) {
       return ctx.exports.ServiceBinding({ props });
     case "ai":
       return ctx.exports.AI({ props });
+    case "images":
+      return ctx.exports.Images({ props });
     case "hyperdrive":
       return Hyperdrive(props);
     case "do":

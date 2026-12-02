@@ -1,6 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ByteLRU, CountLRU, Lifetime, RuntimeCapacity, SOURCE_CACHE_BYTES, cacheSource, sourceCache, quotaSource, managedModules } from './lifecycle.js';
+import { runInNewContext } from 'node:vm';
+import { ByteLRU, CountLRU, Lifetime, RuntimeCapacity, SOURCE_CACHE_BYTES, cacheSource, sourceCache, quotaSource, managedModules, tenantModules } from './lifecycle.js';
+
+test('Images default cache is local and stores only cacheable bounded responses', async () => {
+  const install = tenantModules('export default {};', true)['__cellhive-image-cache.js'];
+  const first = { caches: {}, Blob, URL, Request, Response };
+  const other = { caches: {}, Blob, URL, Request, Response };
+  runInNewContext(install, first);
+  runInNewContext(install, other);
+  const url = 'https://example.test/image';
+  const image = data => new Response(data, { headers: { 'cache-control': 'public, max-age=60' } });
+  await first.caches.default.put(url, image('transformed'));
+  assert.equal(await (await first.caches.default.match(url)).text(), 'transformed');
+  assert.equal(await other.caches.default.match(url), undefined);
+  assert.equal(await first.caches.default.match(new Request(url, { headers: { range: 'bytes=0-1' } })), undefined);
+  await first.caches.default.put(url + '?private', new Response('secret', {headers:{'cache-control':'private, max-age=60'}}));
+  await first.caches.default.put(url + '?large', image(new Uint8Array(600 * 1024)));
+  assert.equal(await first.caches.default.match(url + '?private'), undefined);
+  assert.equal(await first.caches.default.match(url + '?large'), undefined);
+  assert.equal(await first.caches.default.delete(url), true);
+  assert.equal(await first.caches.default.match(url), undefined);
+});
+
+test('Images default cache uses shared max-age before max-age', async () => {
+  let now = 0;
+  const context = { caches: {}, Blob, URL, Request, Response, Date: { now: () => now } };
+  runInNewContext(tenantModules('export default {};', true)['__cellhive-image-cache.js'], context);
+  const cache = context.caches.default;
+  const url = 'https://example.test/image';
+  await cache.put(url, new Response('stale', { headers: { 'cache-control': 'public, max-age=300, s-maxage=0' } }));
+  assert.equal(await cache.match(url), undefined);
+  await cache.put(url, new Response('stale', { headers: { 'cache-control': 'extension="a,s-maxage=300,b", max-age=0' } }));
+  assert.equal(await cache.match(url), undefined);
+  await cache.put(url, new Response('fresh', { headers: { 'cache-control': 's-maxage="5", max-age=300', age: '2' } }));
+  assert.equal(await (await cache.match(url)).text(), 'fresh');
+  now = 3000;
+  assert.equal(await cache.match(url), undefined);
+  await cache.put(url, new Response('fresh', { headers: { 'cache-control': 's-maxage=5' } }));
+  assert.equal(await (await cache.match(url)).text(), 'fresh');
+});
 
 test('quota wrapper invokes binding methods without RPC apply lookup', () => {
   const source = quotaSource(10, { CACHE: { kind: 'kv' } });

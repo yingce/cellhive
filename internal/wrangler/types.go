@@ -39,6 +39,8 @@ func EnvTypes(d *Deploy, interfaceName string) ([]byte, error) {
 			typ = "Fetcher"
 		case "ai":
 			typ = "Ai"
+		case "images":
+			typ = "ImagesBinding"
 		case "hyperdrive":
 			typ = "Hyperdrive"
 		case "vectorize":

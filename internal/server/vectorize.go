@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"cellhive/internal/control"
 	"cellhive/internal/vectorize"
 )
 
@@ -154,7 +155,6 @@ func (s *Server) requireVectorize(w http.ResponseWriter) bool {
 type vectorizeConfigEntry struct {
 	cfg     vectorize.Config
 	fetched time.Time
-	ok      bool
 }
 
 var vectorizeConfigTTL = 30 * time.Second
@@ -167,20 +167,25 @@ func (s *Server) vectorizeConfig(ctx context.Context, ns, index string) (vectori
 	s.vectorizeMu.Lock()
 	if e, ok := s.vectorizeCfg[key]; ok && time.Since(e.fetched) < vectorizeConfigTTL {
 		s.vectorizeMu.Unlock()
-		return e.cfg, e.ok
+		return e.cfg, true
 	}
 	s.vectorizeMu.Unlock()
 
-	raw, err := s.Control.ResourceConfig(ctx, ns, "vectorize", index)
-	cfg, perr := vectorize.ParseConfig(raw)
-	ok := err == nil && perr == nil
+	raw, err := s.BackgroundControl().ResourceConfig(ctx, ns, "vectorize", index)
+	if err != nil {
+		return vectorize.Config{}, false
+	}
+	cfg, err := vectorize.ParseConfig(raw)
+	if err != nil {
+		return vectorize.Config{}, false
+	}
 	s.vectorizeMu.Lock()
 	if s.vectorizeCfg == nil {
 		s.vectorizeCfg = map[string]vectorizeConfigEntry{}
 	}
-	s.vectorizeCfg[key] = vectorizeConfigEntry{cfg: cfg, fetched: time.Now(), ok: ok}
+	s.vectorizeCfg[key] = vectorizeConfigEntry{cfg: cfg, fetched: time.Now()}
 	s.vectorizeMu.Unlock()
-	return cfg, ok
+	return cfg, true
 }
 
 // invalidateVectorizeConfig drops a cached config (resource create/delete).
@@ -429,47 +434,69 @@ func (s *Server) handleVectorizeList(w http.ResponseWriter, r *http.Request) {
 
 // handleVectorizeStats reports cheap index metadata (ADR-157).
 func (s *Server) handleVectorizeStats(w http.ResponseWriter, r *http.Request) {
-	if !s.requireVectorize(w) {
+	if !s.requireVectorize(w) || !s.requireControl(w) {
 		return
 	}
-	ns, index := r.URL.Query().Get("namespace"), r.URL.Query().Get("name")
-	if ns == "" || index == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "namespace and name are required")
+	q := r.URL.Query()
+	ns, name, id := q.Get("namespace"), q.Get("name"), q.Get("resource_id")
+	if ns == "" || (name == "" && id == "") {
+		writeErr(w, http.StatusBadRequest, "bad_request", "namespace and an index selector are required")
 		return
 	}
 	if !s.authorizeNS(w, r, ns) {
 		return
 	}
-	// The index cell may be owned by another node: forward the read.
-	if s.forwardRead(w, r, vectorize.Scope(ns, index), nil) {
+	if err := s.claimForRead(r.Context(), control.Scope()); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "resource_lookup_failed", err.Error())
 		return
 	}
-	cfg, ok := s.vectorizeConfig(r.Context(), ns, index)
-	if !ok {
-		if !s.vectorizeRegistered(r.Context(), ns, index) {
-			writeErr(w, http.StatusNotFound, "resource_not_found", "no registered vectorize index named "+index)
-			return
-		}
+	resource, err := s.statsResource(r.Context(), ns, "vectorize", name, id)
+	if errors.Is(err, control.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "resource_not_found", "no registered Vectorize index for the selector")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "resource_lookup_failed", err.Error())
+		return
+	}
+	// Pin the selected resource across forwarding, even if its name is reused.
+	scope := vectorize.Scope(ns, resource.ID)
+	r = r.Clone(r.Context())
+	q.Set("resource_id", resource.ID)
+	q.Set("name", resource.ID)
+	r.URL.RawQuery = q.Encode()
+	if s.forwardRead(w, r, scope, nil) {
+		return
+	}
+	raw, err := s.BackgroundControl().ResourceConfig(r.Context(), ns, "vectorize", resource.ID)
+	if err != nil && !errors.Is(err, control.ErrNotFound) && !errors.Is(err, control.ErrNoEnvelope) {
+		writeErr(w, http.StatusServiceUnavailable, "resource_lookup_failed", err.Error())
+		return
+	}
+	cfg, parseErr := vectorize.ParseConfig(raw)
+	if err != nil || parseErr != nil {
 		writeErr(w, http.StatusBadRequest, "vectorize_index_unconfigured", "index has no valid config")
 		return
 	}
-	st, err := s.Vectorize.Stats(r.Context(), ns, index, cfg)
+	st, err := s.Vectorize.Stats(r.Context(), ns, resource.ID, cfg)
 	if err != nil {
 		s.vectorizeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"namespace": ns, "name": index, "kind": "vectorize",
-		"scope": vectorize.Scope(ns, index).String(), "stats": st,
+		"namespace": ns, "name": resource.ID, "kind": "vectorize",
+		"scope": scope.String(), "stats": st,
 	})
 }
 
-func (s *Server) vectorizeRegistered(ctx context.Context, ns, index string) bool {
-	if s.Control == nil {
-		return false
+func (s *Server) requireVectorizeMetadataResource(w http.ResponseWriter, r *http.Request, ns, id string) bool {
+	_, err := s.BackgroundControl().ResourceByID(r.Context(), ns, "vectorize", id)
+	if errors.Is(err, control.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "resource_not_found", "no registered Vectorize index with ID "+id)
+	} else if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "resource_lookup_failed", err.Error())
 	}
-	_, ok, err := s.Control.Binding(ctx, ns, "vectorize", index)
-	return err == nil && ok
+	return err == nil
 }
 
 type vectorizeMetadataIndexReq struct {
@@ -492,6 +519,9 @@ func (s *Server) handleVectorizeMetadataIndexes(w http.ResponseWriter, r *http.R
 			return
 		}
 		if !s.authorizeNS(w, r, ns) {
+			return
+		}
+		if !s.requireVectorizeMetadataResource(w, r, ns, index) {
 			return
 		}
 		// Metadata indexes live in the index's vectorize cell. Admin traffic is
@@ -518,6 +548,9 @@ func (s *Server) handleVectorizeMetadataIndexes(w http.ResponseWriter, r *http.R
 		return
 	}
 	if !s.authorizeNS(w, r, ns) {
+		return
+	}
+	if !s.requireVectorizeMetadataResource(w, r, ns, index) {
 		return
 	}
 	sc := vectorize.Scope(ns, index)

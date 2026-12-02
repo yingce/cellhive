@@ -56,7 +56,7 @@ func newVectorizeSimpleCommand(verb string, nargs int) *cobra.Command {
 	if nargs == 2 {
 		use += " <name>"
 	}
-	var force bool
+	var force, byID bool
 	cmd := &cobra.Command{
 		Use:   use,
 		Short: "vectorize " + verb,
@@ -66,7 +66,7 @@ func newVectorizeSimpleCommand(verb string, nargs int) *cobra.Command {
 			case "list":
 				return vectorizeListCore(args[0])
 			case "delete":
-				return vectorizeDeleteCore(args[0], args[1], force)
+				return kindDelete("vectorize", args[0], args[1], force, byID)
 			case "info", "stats":
 				return vectorizeInfoCore(args[0], args[1])
 			case "list-metadata-index":
@@ -81,6 +81,8 @@ func newVectorizeSimpleCommand(verb string, nargs int) *cobra.Command {
 	switch verb {
 	case "delete":
 		cmd.Aliases = []string{"rm"}
+		cmd.Use = "delete <namespace> <name-or-id>"
+		cmd.Flags().BoolVar(&byID, "id", false, "treat the selector as an immutable resource ID")
 		cmd.Flags().BoolVar(&force, "force", false, "revoke even while worker versions still bind the index")
 	case "list":
 		cmd.Aliases = []string{"ls"}

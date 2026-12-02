@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -443,5 +444,46 @@ func TestD1JSONByteArrayBindsAsBlob(t *testing.T) {
 	bytes, ok := got.Rows[0][1].([]int)
 	if !ok || len(bytes) != 3 || bytes[0] != 0 || bytes[1] != 127 || bytes[2] != 255 {
 		t.Fatalf("blob value = %#v, want [0 127 255]", got.Rows[0][1])
+	}
+}
+
+func TestD1TriggerStatementBoundaries(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	const trigger = `CREATE TRIGGER entries_audit AFTER INSERT ON entries BEGIN
+		INSERT INTO audit VALUES (CASE WHEN NEW.id = 1 THEN 'first;entry' ELSE 'other' END);
+		INSERT INTO audit VALUES ('done');
+	END`
+	if _, err := s.Exec(ctx, "triggers", "db", "CREATE TABLE entries(id); CREATE TABLE audit(v)", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Query(ctx, "triggers", "db", trigger, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Batch(ctx, "triggers", "db", []Statement{
+		{SQL: "DROP TRIGGER entries_audit"},
+		{SQL: trigger + "; /* trailing comment ; */"},
+		{SQL: "INSERT INTO entries VALUES (1)"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.Query(ctx, "triggers", "db", "SELECT v FROM audit ORDER BY rowid", nil)
+	if err != nil || !reflect.DeepEqual(rows.Rows, [][]any{{"first;entry"}, {"done"}}) {
+		t.Fatalf("trigger effects: %+v, %v", rows, err)
+	}
+	if got := SQLStatementCount(trigger + "; INSERT INTO entries VALUES (2)"); got != 2 {
+		t.Fatalf("count = %d, want 2", got)
+	}
+	if got := SQLStatementCount(`CREATE TABLE [a;b](id); SELECT 1`); got != 2 {
+		t.Fatalf("count for bracket-quoted identifier = %d, want 2", got)
+	}
+	for _, text := range []string{trigger + "; SELECT 1", "BEGIN TRANSACTION", "SELECT 1\x00; SELECT 2"} {
+		if _, err := s.Query(ctx, "triggers", "db", text, nil); err == nil {
+			t.Fatalf("accepted %q", text)
+		}
+	}
+	result, err := s.Exec(ctx, "triggers", "db", "DROP TRIGGER entries_audit; "+trigger+"; INSERT INTO entries VALUES (2)", nil)
+	if err != nil || result.StatementCount != 3 {
+		t.Fatalf("exec trigger script: %+v, %v", result, err)
 	}
 }

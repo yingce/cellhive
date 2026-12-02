@@ -9,10 +9,11 @@ fi
 e2e_start_runtime rt "http://127.0.0.1:$E2E_AGENT_PORT" "$E2E_RT_PORT" "$E2E_RT_INTERNAL"
 e2e_cli app create e2eperf >/dev/null
 e2e_cli domain add e2eperf e2eperf.test >/dev/null
-e2e_cli resource create e2eperf kv KV >/dev/null
+PERF_KV_ID=$(e2e_cli resource create e2eperf kv KV | jq -er .id) || e2e_fail "KV registration"
+export PERF_KV_ID
 SHA=$(e2e_upload "$E2E_ROOT/scripts/e2e/fixtures/kv-performance.js")
 cat > "$E2E_BASE/deploy.json" <<JSON
-{"namespace":"e2eperf","worker":"perf","bundle_sha":"$SHA","bindings":[{"type":"kv","name":"KV","id":"KV"}]}
+{"namespace":"e2eperf","worker":"perf","bundle_sha":"$SHA","bindings":[{"type":"kv","name":"KV","id":"$PERF_KV_ID"}]}
 JSON
 OUT=$(e2e_deploy "$E2E_BASE/deploy.json")
 [[ "$(jq -r '.number // empty' <<<"$OUT")" = 1 ]] || e2e_fail "initial deployment failed"

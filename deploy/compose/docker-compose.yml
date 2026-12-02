@@ -29,6 +29,7 @@ x-common-env: &common-env
   CELLHIVE_POOL_MODE: ${CELLHIVE_POOL_MODE:-}
   CELLHIVE_POOL_MEMORY_UTILIZATION: ${CELLHIVE_POOL_MEMORY_UTILIZATION:-0.70}
   CELLHIVE_POOL_MAX_SLOTS: ${CELLHIVE_POOL_MAX_SLOTS:-16}
+  CELLHIVE_IMAGES_PUBLIC_URL: ${CELLHIVE_IMAGES_PUBLIC_URL:-}
   # Hyperdrive default is direct origin; set CELLHIVE_HYPERDRIVE_MODE=proxy
   # and CELLHIVE_HYPERDRIVE_PROXY to route through an external pooler.
   # Bound cached cell handles so a long-lived node cannot grow its SQLite
@@ -127,6 +128,7 @@ services:
       CELLHIVE_DO_ADDR: "*:8788"
       CELLHIVE_DO_NODE: do-runtime-1
       CELLHIVE_DO_ADVERTISE: do-runtime:8788
+      CELLHIVE_DISPATCH_URL: http://user-runtime:8088
       CELLHIVE_DO_RUNTIME_JS: /app/workerd/do-runtime
       CELLHIVE_DATA_DIR: /data/state
     expose: ["8788"]
@@ -159,6 +161,7 @@ services:
       CELLHIVE_DO_ADDR: "*:8788"
       CELLHIVE_DO_NODE: do-runtime-gated-1
       CELLHIVE_DO_ADVERTISE: do-runtime-gated:8788
+      CELLHIVE_DISPATCH_URL: http://user-runtime:8088
       CELLHIVE_DO_RUNTIME_JS: /app/workerd/do-runtime
       CELLHIVE_DATA_DIR: /data/state
       CELLHIVE_DO_GATE_LISTEN: ":18901"

@@ -71,6 +71,12 @@ bin/cellhive vectorize drop-ann demo docs         # 回到 flat
 
 Roll each service according to `docs/deployment.md`; replace `do-runtime` elastic nodes one by one (wait for `restoring=0` first).
 
+### Resource ID cutover with brief downtime
+
+1. Pause incoming requests and control-plane changes. Drain and stop every old cell-agent. Verify the deployment controller will leave the old version stopped.
+2. Start the new cell-agents once all old processes have exited. Check `/readyz`, the control owner version, and reads and writes against existing resources before reopening traffic and resource creation.
+3. After the first UUID is allocated, rollbacks require a version that supports fixed resource IDs and their runtime routes.
+
 ## Bucket Failure/Migration
 
 - Bucket unreachable: the node self-fences and exits after the lease expires (supervisor restarts it);

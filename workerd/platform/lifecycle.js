@@ -53,8 +53,8 @@ export class ByteLRU {
 export const textWeight = v => typeof v==='string' ? v.length*2 : 0;
 export const jsonWeight = v => JSON.stringify(v).length*2;
 
-export function sourceCache(max) {
-  return new ByteLRU(max, SOURCE_CACHE_BYTES, textWeight, SOURCE_CACHE_BYTES);
+export function sourceCache(max, sizeOf = textWeight) {
+  return new ByteLRU(max, SOURCE_CACHE_BYTES, sizeOf, SOURCE_CACHE_BYTES);
 }
 
 // ByteLRU silently skips entries above maxEntry. Bundle admission must not
@@ -327,3 +327,113 @@ export function invocationSource() {
 // Evaluate before tenant.js so module-scope captures of imported env bindings
 // receive the local stream/trace facades too. Keep the static generator in sync.
 export const BINDING_INIT_SOURCE = 'import "__cellhive-quota.js"; import { env } from "cloudflare:workers"; import { prepareBindingEnv } from "facades.js"; prepareBindingEnv(env, __cellhivePlatform);';
+function installDefaultImageCache() {
+  const entries = new Map();
+  const maxEntry = 512 * 1024;
+  const maxBytes = 2 * 1024 * 1024;
+  let used = 0;
+  let pending = 0;
+  function drop(key) {
+    const entry = entries.get(key);
+    if (!entry) return false;
+    entries.delete(key);
+    used -= entry.size;
+    return true;
+  }
+  function cacheKey(input) {
+    const req = input instanceof Request ? input : new Request(input);
+    if (req.method !== "GET" || ["authorization", "range", "if-none-match", "if-modified-since",
+      "if-match", "if-unmodified-since", "cache-control"].some(name => req.headers.has(name))) return;
+    const url = new URL(req.url);
+    url.hash = "";
+    if (url.protocol === "http:" || url.protocol === "https:") return url.href;
+  }
+  const fallback = {
+    async match(input) {
+      const key = cacheKey(input);
+      const entry = entries.get(key);
+      if (!entry) return;
+      if (entry.expiry <= Date.now()) {
+        drop(key);
+        return;
+      }
+      entries.delete(key);
+      entries.set(key, entry);
+      return new Response(entry.body, { headers: entry.headers });
+    },
+    async put(input, response) {
+      const key = cacheKey(input);
+      if (!key || response.status !== 200 || response.headers.has("vary") || response.headers.has("set-cookie")) return;
+      const control = response.headers.get("cache-control") || "";
+      const directives = control.match(/(?:[^",]|"(?:[^"\\]|\\.)*")+/g) || [];
+      const ages = new Map();
+      for (const directive of directives) {
+        const separator = directive.indexOf("=");
+        const name = (separator === -1 ? directive : directive.slice(0, separator)).trim().toLowerCase();
+        if (name === "private" || name === "no-cache" || name === "no-store") return;
+        if (name !== "max-age" && name !== "s-maxage") continue;
+        if (ages.has(name)) return;
+        ages.set(name, separator === -1 ? "" : directive.slice(separator + 1).trim());
+      }
+      const maxAge = /^(?:"(\d+)"|(\d+))$/.exec(ages.get("s-maxage") ?? ages.get("max-age") ?? "");
+      if (!maxAge) return;
+      const ttl = Math.min(3600, Number(maxAge[1] ?? maxAge[2])) - Math.max(0, Number(response.headers.get("age") || 0));
+      if (!(ttl > 0)) return;
+      const headers = [...response.headers];
+      let size = 2 * (key.length + headers.reduce((n, [k, v]) => n + k.length + v.length, 0));
+      if (size > maxEntry || pending >= 4) return;
+      const blocks = [];
+      if (response.body) {
+        const reader = response.body.getReader();
+        pending++;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            size += value.byteLength;
+            if (size > maxEntry) {
+              await reader.cancel();
+              return;
+            }
+            blocks.push(value);
+          }
+        } finally {
+          reader.releaseLock();
+          pending--;
+        }
+      }
+      drop(key);
+      while (used + size > maxBytes || entries.size >= 128) drop(entries.keys().next().value);
+      entries.set(key, { body: new Blob(blocks), headers, expiry: Date.now() + ttl * 1000, size });
+      used += size;
+    },
+    async delete(input) {
+      return drop(cacheKey(input));
+    },
+  };
+  Object.defineProperty(caches, "default", { value: fallback, configurable: true, enumerable: true });
+}
+
+// Keep uploaded module names separate from the platform's generated modules.
+export function tenantModules(source, imageCache = false, transform = code => code) {
+  const prelude = imageCache ? 'import "./__cellhive-image-cache.js";\n' : "";
+  const modules = imageCache ? { "__cellhive-image-cache.js": `(${installDefaultImageCache.toString()})();` } : {};
+  const prefix = "// cellhive multipart bundle v1\n";
+  if (!source.startsWith(prefix)) {
+    modules["tenant.js"] = prelude + transform(source, "");
+    return modules;
+  }
+  const bundle = JSON.parse(source.slice(prefix.length));
+  const validPath = name => typeof name === "string" &&
+    !/[\\:\x00\r\n]/.test(name) && name.split("/").every(part => part && part !== "." && part !== "..");
+  if (!validPath(bundle.main) || !Object.hasOwn(bundle.modules, bundle.main)) {
+    throw new Error("Invalid tenant entry module");
+  }
+  for (const [name, code] of Object.entries(bundle.modules)) {
+    if (!validPath(name) || typeof code !== "string") throw new Error("Invalid tenant module");
+    modules["__cellhive-tenant/" + name] = { js: transform(code, name) };
+  }
+  const entry = JSON.stringify("./__cellhive-tenant/" + bundle.main);
+  modules["tenant.js"] = prelude + `import * as tenant from ${entry}; export * from ${entry}; export default tenant.default;`;
+  return modules;
+}

@@ -89,7 +89,7 @@ var knownKeys = map[string]bool{
 // cli/src/validate.ts and internal/wranglercompat). `ai` and `workflows` are
 // supported (BYO AI / self-built engine) and therefore absent here.
 var rejectedKeys = []string{
-	"images", "browser", "send_email",
+	"browser", "send_email",
 	"dispatch_namespaces", "secrets_store_secrets", "containers", "pipelines",
 	"flagship", "vpc_services", "vpc_networks", "cache", "analytics_engine_datasets",
 	"python_workers", "mtls_certificates", "artifacts", "cloudchamber",
@@ -127,6 +127,15 @@ func Load(path, envName string) (*Deploy, error) {
 	d.scalars(base)
 	if err := d.mapLimits(base); err != nil {
 		return nil, err
+	}
+	if raw, ok := base["images"]; ok {
+		images, ok := raw.(map[string]any)
+		if !ok || str(images["binding"]) == "" {
+			return nil, fmt.Errorf("images.binding: a binding name is required")
+		}
+		if _, ok := images["url_transformations"]; ok {
+			return nil, fmt.Errorf("images.url_transformations: not supported")
+		}
 	}
 	d.mapBindings(base)
 	d.mapBuild(base)
@@ -290,21 +299,22 @@ func (d *Deploy) mapBindings(m map[string]any) {
 	}
 	for _, b := range list(m["d1_databases"]) {
 		id := str(b["database_id"])
-		if id == "" {
+		byName := id == ""
+		if byName {
 			id = str(b["database_name"])
 		}
-		d.Bindings = append(d.Bindings, control.Binding{Type: "d1", Name: str(b["binding"]), ID: id})
+		d.Bindings = append(d.Bindings, control.Binding{Type: "d1", ResolveByName: byName, Name: str(b["binding"]), ID: id})
 	}
 	for _, b := range list(m["r2_buckets"]) {
 		id := str(b["bucket_name"])
 		if id == "" {
 			id = str(b["bucket"])
 		}
-		d.Bindings = append(d.Bindings, control.Binding{Type: "r2", Name: str(b["binding"]), ID: id})
+		d.Bindings = append(d.Bindings, control.Binding{Type: "r2", ResolveByName: true, Name: str(b["binding"]), ID: id})
 	}
 	if q, ok := m["queues"].(map[string]any); ok {
 		for _, p := range list(q["producers"]) {
-			d.Bindings = append(d.Bindings, control.Binding{Type: "queue", Name: str(p["binding"]), ID: str(p["queue"])})
+			d.Bindings = append(d.Bindings, control.Binding{Type: "queue", ResolveByName: true, Name: str(p["binding"]), ID: str(p["queue"])})
 		}
 		for _, c := range list(q["consumers"]) {
 			maxRetries := 3
@@ -316,6 +326,7 @@ func (d *Deploy) mapBindings(m map[string]any) {
 				batchTimeout = intOf(raw)
 			}
 			d.Consumers = append(d.Consumers, control.Consumer{
+				ResolveByName:          true,
 				Queue:                  str(c["queue"]),
 				MaxRetries:             maxRetries,
 				RetryDelaySeconds:      intOf(c["retry_delay"]),
@@ -333,7 +344,7 @@ func (d *Deploy) mapBindings(m map[string]any) {
 	}
 	for _, w := range list(m["workflows"]) {
 		d.Bindings = append(d.Bindings, control.Binding{
-			Type: "workflow", Name: str(w["binding"]), ID: str(w["name"]), ClassName: str(w["class_name"]),
+			Type: "workflow", ResolveByName: true, Name: str(w["binding"]), ID: str(w["name"]), ClassName: str(w["class_name"]),
 		})
 	}
 	if do, ok := m["durable_objects"].(map[string]any); ok {
@@ -342,10 +353,13 @@ func (d *Deploy) mapBindings(m map[string]any) {
 		}
 	}
 	for _, v := range list(m["vectorize"]) {
-		d.Bindings = append(d.Bindings, control.Binding{Type: "vectorize", Name: str(v["binding"]), ID: str(v["index_name"])})
+		d.Bindings = append(d.Bindings, control.Binding{Type: "vectorize", ResolveByName: true, Name: str(v["binding"]), ID: str(v["index_name"])})
 	}
 	for _, h := range list(m["hyperdrive"]) {
 		d.Bindings = append(d.Bindings, control.Binding{Type: "hyperdrive", Name: str(h["binding"]), ID: str(h["id"])})
+	}
+	if images, ok := m["images"].(map[string]any); ok {
+		d.Bindings = append(d.Bindings, control.Binding{Type: "images", Name: str(images["binding"])})
 	}
 	if ai, ok := m["ai"].(map[string]any); ok {
 		if name := str(ai["binding"]); name != "" {

@@ -144,17 +144,21 @@ func TestJWTCloudflareBindingBridgeRetainsSignatureBoundary(t *testing.T) {
 	if w := call("POST", base, `{"title":"CACHE"}`); w.Code != 200 {
 		t.Fatalf("create %d %s", w.Code, w.Body.String())
 	}
-	if w := call("PUT", base+"/CACHE/values/key", "value"); w.Code != 200 {
+	kv, err := s.Control.GetResource(t.Context(), "acme", "kv", "CACHE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := call("PUT", base+"/"+kv.ID+"/values/key", "value"); w.Code != 200 {
 		t.Fatalf("bridge write %d %s", w.Code, w.Body.String())
 	}
-	if w := call("GET", base+"/CACHE/values/key", ""); w.Code != 200 || w.Body.String() != "value" {
+	if w := call("GET", base+"/"+kv.ID+"/values/key", ""); w.Code != 200 || w.Body.String() != "value" {
 		t.Fatalf("bridge read %d %s", w.Code, w.Body.String())
 	}
-	if w := call("GET", "/client/v4/accounts/other/storage/kv/namespaces/CACHE/values/key", ""); w.Code != 403 {
+	if w := call("GET", "/client/v4/accounts/other/storage/kv/namespaces/"+kv.ID+"/values/key", ""); w.Code != 403 {
 		t.Fatalf("foreign bridge %d", w.Code)
 	}
 	token += "x"
-	if w := call("GET", base+"/CACHE/values/key", ""); w.Code != 401 {
+	if w := call("GET", base+"/"+kv.ID+"/values/key", ""); w.Code != 401 {
 		t.Fatalf("tampered bridge %d", w.Code)
 	}
 }

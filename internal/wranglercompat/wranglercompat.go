@@ -34,6 +34,7 @@ var SupportedBindingKinds = map[string]bool{
 	"do":       true,
 	"service":  true,
 	"ai":       true,
+	"images":   true,
 	// hyperdrive carries a connection string only; the platform does not pool
 	// connections (ADR-125).
 	"hyperdrive": true,
@@ -60,7 +61,6 @@ var ResourceKinds = map[string]bool{
 // RejectedBindingHints explains bindings that Miniflare may emulate locally but
 // the platform does not support (ADR-014). Kept for actionable error messages.
 var RejectedBindingHints = map[string]string{
-	"images":              "not supported",
 	"ai-search":           "not supported",
 	"browser":             "not supported",
 	"browser-rendering":   "not supported",
@@ -178,12 +178,9 @@ func Validate(in Input) Result {
 			})
 			continue
 		}
-		// The registered resource is normally the binding name. D1, R2, workflow and
-		// vectorize are different: the env key is arbitrary and Binding.ID is
-		// the actual database/bucket/index resource. They must not pass merely
-		// because a resource happens to share the binding name.
+		// An explicit cell resource ID is independent of the binding alias.
 		ref := b.Name
-		if (b.Type == "d1" || b.Type == "r2" || b.Type == "vectorize" || b.Type == "workflow") && b.ID != "" {
+		if (b.Type == "kv" || b.Type == "d1" || b.Type == "queue" || b.Type == "r2" || b.Type == "vectorize" || b.Type == "workflow") && b.ID != "" {
 			ref = b.ID
 		}
 		if ResourceKinds[b.Type] && in.IsRegistered != nil && !in.IsRegistered(b.Type, ref) {

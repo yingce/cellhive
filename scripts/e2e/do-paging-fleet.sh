@@ -171,12 +171,12 @@ PYPROOF
 }
 # HTTP readiness precedes remote-node discovery. Prove a follower can ACK
 # before measuring the DO workload; probe commits are outside its baseline.
-e2e_cli resource create e2epaging kv KV >/dev/null
+KV_ID=$(e2e_cli resource create e2epaging kv KV | jq -er .id)
 FLEET_PROBE_BEFORE=$(fleet_commits)
 FLEET_READY=0
 for attempt in $(seq 1 90); do
   curl --fail-with-body -sS --max-time 30 -X POST --data-binary ready \
-    -H "Authorization: Bearer $(e2e_token scope e2epaging kv KV)" \
+    -H "Authorization: Bearer $(e2e_token scope e2epaging kv "$KV_ID")" \
     "http://127.0.0.1:$E2E_AGENT_PORT/v1/kv/put?ns=e2epaging&key=fleet-ready" >/dev/null
   if (( $(fleet_commits) > FLEET_PROBE_BEFORE )); then FLEET_READY=1; break; fi
   sleep 1

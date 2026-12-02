@@ -9,7 +9,7 @@
 | ES module Workers / `fetch` | Supported | `workerLoader` 动态加载不可变版本 |
 | WebSocket | Supported | user-runtime 代理；DO 上迁移/部署时 1012，客户端重连（CF 兼容）；**`env.DO.get().fetch(升级请求)` 经 `/v1/do/connect` 直连 owner（`{owner,ticket}` 查询 + ticket 仅本 shard，ADR-175）** |
 | KV | Supported | 强一致（读也转发给 owner，ADR-120；cell SQLite）；无全局边缘复制；**`put` 接受 string/ArrayBuffer/ArrayBufferView/Blob/ReadableStream（ADR-174）**；`get`/`getWithMetadata` 支持字符串类型和 `{type:"text"|"json"|"arrayBuffer"}` 形态；`cacheTtl` 被接受但不提供边缘缓存语义；**写入校验：key≤512B、metadata≤1KiB、expiration 须在未来、expirationTtl≥60s、value≤25MiB（ADR-176）** |
-| Wrangler Cloudflare API 资源与命令 | Partial | 原版 Wrangler 4.133.0 / 4.151.3 的 `whoami`、KV/D1/R2/Queues `create/list/delete`、Worker deploy/secrets/routes、`deployments list/status`、`versions list`、Queue consumer add/list/purge、Vectorize V2 create/list/get/delete/info、Hyperdrive create/list/get/update/delete 已提供对应管理 API；资源先显式创建，deploy 不自动 provisioning。Hyperdrive `caching`/`mtls` 拒绝；legacy `deploy` 的 `Current Version ID` 已返回确定性 UUID 形状；新版 versions 路径仍可能为 null；支持 legacy `PUT /workers/scripts/{name}` 与 Wrangler `{new_tag,steps}` migrations；Vectorize 其余原版数据命令未对齐。`cellhive wrangler` 只是原生 CLI 命令翻译，范围见 [Wrangler 指南](wrangler-compat.md)。 |
+| Wrangler Cloudflare API 资源与命令 | Partial | 原版 Wrangler 4.133.0 / 4.151.3 的 `whoami`、KV/D1/R2/Queues `create/list/delete`、Worker deploy/secrets/routes、`deployments list/status`、`versions list`、Queue consumer add/list/purge、Vectorize V2 create/list/get/delete/info、Hyperdrive create/list/get/update/delete 已提供对应管理 API；原生部署引用已登记资源。Queue 配置按名，兼容 REST 管理路径按 ID。D1、KV 和其他资源的选择规则见 [资源名称与 ID](wrangler-compat.md#资源名称与-id)。Hyperdrive `caching`/`mtls` 拒绝；legacy `deploy` 的 `Current Version ID` 已返回确定性 UUID 形状；新版 versions 路径仍可能为 null；支持 legacy `PUT /workers/scripts/{name}` 与 Wrangler `{new_tag,steps}` migrations；Vectorize 其余原版数据命令未对齐。`cellhive wrangler` 只是原生 CLI 命令翻译，范围见 [Wrangler 指南](wrangler-compat.md)。 |
 | Wrangler Assets / Workflows API | Partial | Assets upload session + JWT 单文件或 multipart bulk 上传、Workflow create/list/get/delete 与 trigger/instances list/describe 已映射；`concurrency.limit`、`schedules`、`default_retention` 已持久化并执行；`limits` 与实例 `restart --from` 仍不支持。 |
 | D1 | Partial（核心 Supported） | SQL + `prepare`/`bind`/`all`/`first`/`run`/`raw`/`batch`/`exec`；`prepare()`/`bind()` 同步返回本地语句对象，Drizzle/Kysely 等 D1 adapter 的普通 CRUD 可用；`ArrayBuffer`/TypedArray 按 BLOB 绑定与回读；单写者；`batch()` 是原子事务边界；Sessions/bookmarks 与 Worker `dump()` API 形状已支持，但 bookmark 是 CellHive 强一致 txid、没有 CF read replica；dump 是受 32MiB 限制的脱敏 SQLite 快照；已补 SQL 100KiB、参数 100、单值/结果行 2MiB、查询 30s 的基础 D1 limits；显式 `BEGIN/COMMIT` 拒绝；`D1Result` 常用 meta/error 已对齐，完整 Cloudflare served/timing/replica meta 仍有边界（ADR-153/163） |
 | R2 | Supported | S3 兼容 + **presign（`createPresignedUrl`）** + **multipart（ADR-113）** + **cursor 分页 list（ADR-145）**；**R2Object 全字段 + `put` http/custom metadata/checksums + `head()`（ADR-163）**；**list 支持 `include`（按需回填逐对象 metadata）与 `delimiter`/`delimitedPrefixes`（ADR-168）**；**`R2ObjectBody.body` + `writeHttpMetadata`（ADR-174/175）**；`onlyIf` 的 exists/etagMatches/etagDoesNotMatch 已支持；无 SSE-C/jurisdiction、无 object versioning |
@@ -25,7 +25,7 @@
 | Wrangler Tail 流 | Partial | 已按调用保留真实 outcome、logs、exceptions、事件和版本；stream URL 用限定 namespace/worker/session 的 10 分钟凭据，不含 AdminToken（ADR-214）。可选 OTLP logs 导出调用记录、原始参数、事件类型、版本及关联 ID（ADR-215）。原版 Wrangler 4.133.0 在双节点 A 执行/B 订阅的 fetch、Queue、Cron、Workflow 均已通过；B 重启后 Wrangler 自动重连并收到新事件。cellhive-workerd 的异步原生 Trace 只有 `{rpcMethod}`，`event_type` 按可信入口映射；可信派发包装层已补齐 Queue/Cron 的 CF 载荷，并通过原版 Wrangler 与原始 WebSocket 验证（ADR-230）。仅验证短时重连，超过 10 分钟 token 有效期的无缝续接未验收。ring 在各节点本地有界保存，跨节点读取为 best-effort；DELETE 不会跨节点即时吊销已签凭据。 |
 | Worker `limits` | Partial | `subrequests` 由动态 Worker 的 invocation quota 执行；`cpuMs` / Wrangler `limits.cpu_ms` 接受正整数、写入不可变版本并可读回，当前运行时是 cellhive-workerd fork；fork 提供逐调用 CPU/subrequest/deadline 限额能力，但 CellHive 的启用/验收仍需按 fork 版本单独确认，暂不承诺 `exceededCpu`（ADR-213/264）。 |
 | `nodejs_compat` | Supported | 随 workerd；需开启 |
-| Cache API | Rejected | 无边缘缓存 |
+| Cache API | Partial | Images Worker 的 `caches.default` 支持本地、易失的 GET 响应缓存。缓存按 Worker isolate 隔离，没有共享边缘缓存 |
 | AI Search / Browser / Email / Analytics Engine | Rejected | workerd 未提供；Vectorize 由 CellHive 的 SQLite vec1 facade 提供（见下，ADR-158/159），Hyperdrive 已支持 |
 | Python Workers | Rejected | 不支持 |
 
@@ -59,10 +59,11 @@
 | `durable_objects` / `migrations` / `exports` | Supported（同 worker）：`tag`/`new_classes`/`new_sqlite_classes`/`renamed_classes`/`deleted_classes`/`transferred_classes`（**跨 worker transfer（`script_name`）拒绝**）；`enable_ctx_exports` 标志支持 `ctx.exports` |
 | `workers_dev` / `routes` / `custom_domain` | Partial：`workers_dev`→命名空间路径；自定义域可选；`preview_urls` 拒绝 |
 | `env.<name>` | Supported（每环境独立 app/ns） |
-| 自动 provisioning（无 id 创建） | Rejected（须显式 create） |
+| 自动 provisioning（无 ID 创建） | Partial。原生部署使用已登记资源，D1 可按名称选库。原版 Wrangler 可在上传前调用资源创建接口，兼容上传可登记随 Worker 声明的 Workflow。[资源名称与 ID](wrangler-compat.md#资源名称与-id) |
 | **Hyperdrive** | Supported（运行时配置）；绑定给 `connectionString`（+ host/port/user/password/database）；origin URL 作为**注册资源信封加密**存储（`resource create --connection-string`），`--hyperdrive NAME=<resource>` / `wrangler.jsonc hyperdrive[{binding,id}]` 按名解析（ADR-129）；**平台不做连接池**；原版 Wrangler 管理 API 已支持 create/list/get/update/delete（id=资源名，caching/mtls 拒绝）。dev 走 Miniflare `hyperdrives`（`localConnectionString`）。 |
 | **Vectorize** | Supported（运行时配置，ADR-158/159）；注册资源（`--dimensions`/`--metric`，不可变）+ facade `env.<BINDING>`（`insert/upsert/query/queryById/getByIds/deleteByIds/describe`）；SQLite **vec1** 默认 flat 精确，可用 `vectorize rebuild` 建 ANN；**`dot-product` 不支持**；metadata 后置过滤；资源 = `index_name`；dev 不支持（Miniflare 无实现，明确报错）。原版 Wrangler 命令范围见上表。 |
-| `ai_search*` / `dispatch_namespaces` / `secrets_store_secrets` / `send_email` / `browser` / `images` / `containers` / `flagship` / `pipelines` / `vpc` / `placement` / `site` | Rejected |
+| `images.binding` | Partial（本地修订）。支持变换、叠图、文字与 hosted API。本地算法、编码及容量上限与 Cloudflare 有差异。见 [Bindings](bindings.md) |
+| `ai_search*` / `dispatch_namespaces` / `secrets_store_secrets` / `send_email` / `browser` / `containers` / `flagship` / `pipelines` / `vpc` / `placement` / `site` | Rejected |
 | 未知字段 | Rejected（显式报错） |
 
 ## 打包
@@ -75,6 +76,6 @@
 
 - **`compatibility_flags` 精确列表**：权威是从固定上游 revision 生成的 `internal/workerdcompat/manifest.json`；Go 的 `KnownCompatibilityFlags` 与 Bun 的 `workerd-compat.generated.ts` 都消费该清单。未知/experimental flag 部署期失败关闭；契约测试和真实二进制 probe 把 workerd pin `1.20260916.1`、兼容上限 `2026-09-23` 与允许列表绑成一个决定。
 - **框架预构建产物验收**：`internal/wrangler TestFrameworkPrebuiltLayouts` 覆盖 OpenNext（`.open-next/worker.js` + `.open-next/assets`）、SvelteKit（`.svelte-kit/cloudflare/_worker.js` + 同目录资产）、Astro（`dist/_worker.js/index.js` + `dist/client`）：配置映射 + `bundler.Build` 打包。
-- **不做的项**：见"Rejected"行的原因说明（Cache API/浏览器渲染/Email/Python 等）；Vectorize 已支持（ADR-158/159）。
+- **不做的项**：见"Rejected"行的原因说明（浏览器渲染/Email/Python 等）；Vectorize 已支持（ADR-158/159）。
 
 _最后更新：2026-09-23_

@@ -68,66 +68,101 @@ type Result struct {
 	Bookmark       string   `json:"bookmark,omitempty"`
 }
 
-// SQLStatementCount counts top-level semicolon-delimited statements for the
-// D1 exec() result. It ignores semicolons in quoted strings and SQL comments.
+// SQLStatementCount counts executable SQLite statements, including triggers
+// whose bodies use semicolons as separators.
 func SQLStatementCount(sqlText string) int {
-	count, start := 0, false
-	quote, lineComment, blockComment := byte(0), false, false
-	for i := 0; i < len(sqlText); i++ {
-		c := sqlText[i]
-		if lineComment {
-			if c == '\n' {
-				lineComment = false
-			}
-			continue
-		}
-		if blockComment {
-			if c == '*' && i+1 < len(sqlText) && sqlText[i+1] == '/' {
-				blockComment = false
-				i++
-			}
-			continue
-		}
-		if quote != 0 {
-			if c == quote {
-				if i+1 < len(sqlText) && sqlText[i+1] == quote {
-					i++
-				} else {
-					quote = 0
-				}
-			}
-			continue
-		}
-		if c == '-' && i+1 < len(sqlText) && sqlText[i+1] == '-' {
-			lineComment = true
-			i++
-			continue
-		}
-		if c == '/' && i+1 < len(sqlText) && sqlText[i+1] == '*' {
-			blockComment = true
-			i++
-			continue
-		}
-		if c == '\'' || c == '"' || c == '`' {
-			quote = c
-			start = true
-			continue
-		}
-		if c == ';' {
-			if start {
-				count++
-				start = false
-			}
-			continue
-		}
-		if c > ' ' {
-			start = true
-		}
-	}
-	if start {
+	count := 0
+	for range sqlStatements(sqlText) {
 		count++
 	}
 	return count
+}
+
+// sqlStatements uses SQLite's completeness check at semicolon boundaries. If
+// the first semicolon is internal to a trigger, only a bare END following an
+// inner semicolon can complete it. This avoids reparsing the entire prefix at
+// each step in a long trigger body.
+func sqlStatements(text string) func(func(string) bool) {
+	return func(yield func(string) bool) {
+		start, partStart, partEnd := -1, -1, -1
+		incomplete := false
+		for i := 0; i < len(text); {
+			switch {
+			case strings.HasPrefix(text[i:], "\xEF\xBB\xBF"):
+				i += 3
+				continue
+			case text[i] <= ' ':
+				i++
+				continue
+			case strings.HasPrefix(text[i:], "--"):
+				end := strings.IndexByte(text[i:], '\n')
+				if end < 0 {
+					i = len(text)
+				} else {
+					i += end + 1
+				}
+				continue
+			case strings.HasPrefix(text[i:], "/*"):
+				end := strings.Index(text[i+2:], "*/")
+				if end < 0 {
+					i = len(text)
+				} else {
+					i += end + 4
+				}
+				continue
+			case text[i] == ';':
+				if start >= 0 {
+					canEnd := !incomplete || partStart >= 0 && strings.EqualFold(text[partStart:partEnd], "END")
+					if canEnd && sqliteStatementComplete(text[start:i+1]) {
+						if !yield(text[start : i+1]) {
+							return
+						}
+						start, incomplete = -1, false
+					} else {
+						incomplete = true
+					}
+				}
+				partStart, partEnd = -1, -1
+				i++
+				continue
+			}
+			if start < 0 {
+				start = i
+			}
+			if partStart < 0 {
+				partStart = i
+			}
+			if quote := text[i]; quote == '\'' || quote == '"' || quote == '`' || quote == '[' {
+				i = sqlQuotedEnd(text, i, quote)
+			} else {
+				i++
+			}
+			partEnd = i
+		}
+		if start >= 0 {
+			yield(text[start:])
+		}
+	}
+}
+
+// sqlQuotedEnd returns the byte following a quoted SQL value or identifier.
+func sqlQuotedEnd(text string, start int, quote byte) int {
+	if quote == '[' {
+		if end := strings.IndexByte(text[start+1:], ']'); end >= 0 {
+			return start + end + 2
+		}
+		return len(text)
+	}
+	for i := start + 1; i < len(text); i++ {
+		if text[i] != quote {
+			continue
+		}
+		if i+1 >= len(text) || text[i+1] != quote {
+			return i + 1
+		}
+		i++
+	}
+	return len(text)
 }
 
 // Query runs a single statement and returns its rows (or affected count for a
@@ -237,6 +272,9 @@ func (s *Store) Batch(ctx context.Context, ns, db string, stmts []Statement) ([]
 // SQLite sees the request. The limits prevent a large body from becoming an
 // unbounded SQLite/JS result allocation.
 func ValidateInput(sqlText string, params []any) error {
+	if strings.IndexByte(sqlText, 0) >= 0 {
+		return fmt.Errorf("d1: SQL statement contains a NUL byte")
+	}
 	if len(sqlText) > MaxSQLBytes {
 		return fmt.Errorf("d1: SQL statement exceeds %d bytes", MaxSQLBytes)
 	}
@@ -274,34 +312,44 @@ func ValidatePreparedSQL(sqlText string, params []any) error {
 	if err := ValidateInput(sqlText, params); err != nil {
 		return err
 	}
-	if SQLStatementCount(sqlText) != 1 {
+	var statement string
+	for part := range sqlStatements(sqlText) {
+		if statement != "" {
+			return fmt.Errorf("d1: prepared statement must contain exactly one SQL statement")
+		}
+		statement = part
+	}
+	if statement == "" {
 		return fmt.Errorf("d1: prepared statement must contain exactly one SQL statement")
 	}
-	words := sqlWords(sqlText)
-	for _, word := range words {
-		switch word {
-		case "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "ATTACH", "DETACH", "VACUUM":
-			return fmt.Errorf("d1: SQL statement %s is not supported", word)
-		case "LOAD_EXTENSION":
-			return fmt.Errorf("d1: load_extension is not supported")
-		}
-	}
-	for i := 0; i+1 < len(words); i++ {
-		if words[i] == "CREATE" && (words[i+1] == "TEMP" || words[i+1] == "TEMPORARY") {
-			return fmt.Errorf("d1: temporary objects are not supported")
-		}
-	}
-	return nil
+	return validateStatementPolicy(statement)
 }
 
 func ValidateExecSQL(sqlText string, params []any) error {
 	if err := ValidateInput(sqlText, params); err != nil {
 		return err
 	}
-	words := sqlWords(sqlText)
+	for statement := range sqlStatements(sqlText) {
+		if err := validateStatementPolicy(statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateStatementPolicy(statement string) error {
+	words := sqlWords(statement)
+	trigger := len(words) >= 2 && words[0] == "CREATE" && words[1] == "TRIGGER"
 	for _, word := range words {
 		switch word {
-		case "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "ATTACH", "DETACH", "VACUUM":
+		case "BEGIN":
+			if trigger {
+				// SQLite parses the trigger body, and the tenant authorizer
+				// independently denies transaction-control operations.
+				continue
+			}
+			return fmt.Errorf("d1: SQL statement %s is not supported", word)
+		case "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "ATTACH", "DETACH", "VACUUM":
 			return fmt.Errorf("d1: SQL statement %s is not supported", word)
 		case "LOAD_EXTENSION":
 			return fmt.Errorf("d1: load_extension is not supported")

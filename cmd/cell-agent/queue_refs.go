@@ -12,7 +12,7 @@ func resolveQueueRefs(resources []control.ResourceRef, targets []control.QueueTa
 	var out []queue.Ref
 	var failures []error
 	for _, t := range targets {
-		sc, err := control.QueueResourceScope(resources, t.Namespace, t.Queue)
+		sc, displayName, err := control.QueueResource(resources, t.Namespace, t.Queue)
 		if err != nil {
 			failures = append(failures, err)
 			continue
@@ -26,7 +26,7 @@ func resolveQueueRefs(resources []control.ResourceRef, targets []control.QueueTa
 			}
 			dlq = dest.ID
 		}
-		out = append(out, t.ResolvedRef(sc, dlq))
+		out = append(out, t.ResolvedRef(sc, dlq, displayName))
 	}
 	return out, errors.Join(failures...)
 }

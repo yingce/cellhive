@@ -76,6 +76,9 @@ type Config struct {
 	// AIURL/AIKey configure the BYO OpenAI-compatible AI binding endpoint.
 	AIURL string
 	AIKey string
+	// ImagesRuntimeURL targets the trusted user-runtime listener.
+	ImagesRuntimeURL string
+	ImagesPublicURL  string
 	// DoTicketSecret verifies short-lived DO owner tickets (ADR-105). Empty
 	// disables ticket auth (internal token only).
 	DoTicketSecret string
@@ -141,6 +144,8 @@ const config :Workerd.Config = (
         (name = "DO_TICKET_SECRET", fromEnvironment = "CELLHIVE_HOST_DO_TICKET_SECRET"),
         (name = "DO_LEASE_S", text = "{{.DoLeaseS}}"),
         (name = "DO_OBJECT_INDEX", text = "{{if .DOObjectIndex}}1{{end}}"),
+        (name = "IMAGES_RUNTIME_URL", text = {{printf "%q" .ImagesRuntimeURL}}),
+        (name = "IMAGES_PUBLIC_URL", text = {{printf "%q" .ImagesPublicURL}}),
         (name = "AI_URL", fromEnvironment = "CELLHIVE_HOST_AI_URL"),
         (name = "AI_KEY", fromEnvironment = "CELLHIVE_HOST_AI_KEY"),
         (name = "LOG_TOKEN", fromEnvironment = "CELLHIVE_HOST_LOG_TOKEN"),

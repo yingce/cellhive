@@ -13,9 +13,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -326,11 +328,14 @@ func (s *Server) handleCloudflareWorkerUpload(w http.ResponseWriter, r *http.Req
 			writeErr(w, http.StatusBadRequest, "invalid_assets", "asset manifest invalid")
 			return
 		}
-		for path := range manifest {
-			if _, err := st.GetAsset(r.Context(), ns, worker, claim.Token, path); err != nil {
-				writeErr(w, http.StatusBadRequest, "incomplete_assets", "asset "+path+" was not uploaded")
-				return
-			}
+		sealed, err := s.trySealCloudflareAssets(r.Context(), ns, worker, claim.Token, manifest)
+		if err != nil {
+			writeErr(w, http.StatusConflict, "assets_not_sealed", err.Error())
+			return
+		}
+		if !sealed {
+			writeErr(w, http.StatusBadRequest, "incomplete_assets", "asset upload session is incomplete")
+			return
 		}
 	}
 	sha, _, err := st.PutBundle(r.Context(), module)
@@ -372,7 +377,7 @@ func (s *Server) handleCloudflareWorkerUpload(w http.ResponseWriter, r *http.Req
 		}
 		if _, err := s.Control.GetResource(r.Context(), ns, "workflow", b.ID); err != nil {
 			if err := s.capturedWrite(r.Context(), control.Scope(), func() error {
-				_, err := s.Control.CreateResource(r.Context(), ns, "workflow", b.ID, defaultResourceScope(ns, "workflow", b.ID), "wrangler")
+				_, err := s.Control.CreateCellResource(r.Context(), ns, "workflow", b.ID, nil, "wrangler")
 				return err
 			}); err != nil {
 				writeErr(w, http.StatusBadRequest, "workflow_create_failed", err.Error())
@@ -434,7 +439,7 @@ func (s *Server) handleCloudflareWorkerUpload(w http.ResponseWriter, r *http.Req
 		Migrations: metadata.Migrations,
 	}
 	body, _ := json.Marshal(req)
-	inner := r.Clone(r.Context())
+	inner := r.Clone(context.WithValue(r.Context(), cloudflareInheritedConsumersKey{}, true))
 	inner.Method = http.MethodPost
 	inner.URL.Path = "/v1/control/deploy"
 	inner.URL.RawPath = ""
@@ -553,7 +558,8 @@ func parseCloudflareWorkerMultipart(r *http.Request) (cloudflareWorkerMetadata, 
 	if err != nil {
 		return out, nil, err
 	}
-	var modules = map[string][]byte{}
+	modules := map[string]string{}
+	remaining := int64(maxArtifactBytes)
 	for {
 		part, err := parts.NextPart()
 		if err == io.EOF {
@@ -562,11 +568,12 @@ func parseCloudflareWorkerMultipart(r *http.Request) (cloudflareWorkerMetadata, 
 		if err != nil {
 			return out, nil, err
 		}
-		data, err := io.ReadAll(io.LimitReader(part, maxArtifactBytes+1))
+		data, err := io.ReadAll(io.LimitReader(part, remaining+1))
 		if err != nil {
 			return out, nil, err
 		}
-		if len(data) > maxArtifactBytes {
+		remaining -= int64(len(data))
+		if remaining < 0 {
 			return out, nil, cfErr("payload_too_large", "artifact exceeds %d bytes", maxArtifactBytes)
 		}
 		name := part.FormName()
@@ -576,20 +583,57 @@ func parseCloudflareWorkerMultipart(r *http.Request) (cloudflareWorkerMetadata, 
 			}
 			continue
 		}
-		if filename := part.FileName(); filename != "" {
-			modules[filename] = data
+		// multipart.Part.FileName strips directories. Wrangler's module paths
+		// are relative specifiers and must retain their original directories.
+		_, disposition, _ := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+		if filename := disposition["filename"]; filename != "" {
+			mediaType, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
+			if mediaType == "application/source-map" {
+				continue
+			}
+			if !validCloudflareModulePath(filename) {
+				return out, nil, cfErr("invalid_module", "invalid module path %q", filename)
+			}
+			if _, exists := modules[filename]; exists {
+				return out, nil, cfErr("invalid_module", "duplicate module path %q", filename)
+			}
+			modules[filename] = string(data)
 		}
 	}
-	module := modules[out.MainModule]
-	if len(module) == 0 && out.MainModule == "" {
+	main := out.MainModule
+	if main == "" {
 		for _, name := range []string{"worker.js", "index.js"} {
 			if len(modules[name]) > 0 {
-				module = modules[name]
+				main = name
 				break
 			}
 		}
 	}
-	return out, module, nil
+	if len(modules[main]) == 0 || len(modules) == 1 {
+		return out, []byte(modules[main]), nil
+	}
+	for name := range modules {
+		if ext := path.Ext(name); ext != ".js" && ext != ".mjs" {
+			return out, nil, cfErr("unsupported_module", "multipart module %q is not JavaScript ESM", name)
+		}
+	}
+	data, err := json.Marshal(struct {
+		Main    string            `json:"main"`
+		Modules map[string]string `json:"modules"`
+	}{main, modules})
+	if err != nil {
+		return out, nil, err
+	}
+	const prefix = "// cellhive multipart bundle v1\n"
+	if len(data)+len(prefix) > maxArtifactBytes {
+		return out, nil, cfErr("payload_too_large", "artifact exceeds %d bytes", maxArtifactBytes)
+	}
+	return out, append([]byte(prefix), data...), nil
+}
+
+func validCloudflareModulePath(name string) bool {
+	return name != "." && name != ".." && path.Clean(name) == name &&
+		!strings.HasPrefix(name, "/") && !strings.HasPrefix(name, "../") && !strings.ContainsAny(name, "\\:\x00\r\n")
 }
 
 // decodeRunWorkerFirst accepts Wrangler's bool | string[] form.
@@ -682,22 +726,28 @@ func decodeCloudflareMetadata(data []byte, out *cloudflareWorkerMetadata) error 
 				return cfErr("invalid_binding", "inherited binding name is required")
 			}
 			out.Inherit = append(out.Inherit, name)
-		case "ai":
-			out.Bindings = append(out.Bindings, control.Binding{Type: "ai", Name: name})
+		case "ai", "images":
+			out.Bindings = append(out.Bindings, control.Binding{Type: typ, Name: name})
 		case "hyperdrive":
 			out.Bindings = append(out.Bindings, control.Binding{Type: "hyperdrive", Name: name, ID: stringValue(b["id"])})
 		case "vectorize":
-			out.Bindings = append(out.Bindings, control.Binding{Type: "vectorize", Name: name, ID: stringValue(b["index_name"])})
+			out.Bindings = append(out.Bindings, control.Binding{Type: "vectorize", Name: name, ResolveByName: true, ID: stringValue(b["index_name"])})
 		case "plain_text":
 			out.Vars[name] = stringValue(b["text"])
 		case "kv_namespace":
 			out.Bindings = append(out.Bindings, control.Binding{Type: "kv", Name: name, ID: stringValue(b["namespace_id"])})
 		case "d1":
-			out.Bindings = append(out.Bindings, control.Binding{Type: "d1", Name: name, ID: stringValue(b["id"])})
+			id, legacyID := stringValue(b["database_id"]), stringValue(b["id"])
+			if id == "" {
+				id = legacyID
+			} else if legacyID != "" && legacyID != id {
+				return cfErr("invalid_binding", "D1 binding %q has conflicting database IDs", name)
+			}
+			out.Bindings = append(out.Bindings, control.Binding{Type: "d1", Name: name, ID: id})
 		case "r2_bucket":
-			out.Bindings = append(out.Bindings, control.Binding{Type: "r2", Name: name, ID: stringValue(b["bucket_name"])})
+			out.Bindings = append(out.Bindings, control.Binding{Type: "r2", Name: name, ResolveByName: true, ID: stringValue(b["bucket_name"])})
 		case "queue":
-			out.Bindings = append(out.Bindings, control.Binding{Type: "queue", Name: name, ID: stringValue(b["queue_name"])})
+			out.Bindings = append(out.Bindings, control.Binding{Type: "queue", Name: name, ResolveByName: true, ID: stringValue(b["queue_name"])})
 		case "durable_object_namespace", "do":
 			class := stringValue(b["class_name"])
 			if class == "" {
@@ -707,7 +757,7 @@ func decodeCloudflareMetadata(data []byte, out *cloudflareWorkerMetadata) error 
 		case "service":
 			out.Bindings = append(out.Bindings, control.Binding{Type: "service", Name: name, ID: stringValue(b["service"]), Entrypoint: stringValue(b["entrypoint"])})
 		case "workflow":
-			out.Bindings = append(out.Bindings, control.Binding{Type: "workflow", Name: name, ID: stringValue(b["workflow_name"]), ClassName: stringValue(b["class_name"])})
+			out.Bindings = append(out.Bindings, control.Binding{Type: "workflow", Name: name, ResolveByName: true, ID: stringValue(b["workflow_name"]), ClassName: stringValue(b["class_name"])})
 		case "assets":
 			if out.Assets == nil {
 				return cfErr("invalid_binding", "assets binding %q requires assets config", name)
@@ -882,9 +932,14 @@ func (s *Server) handleCloudflareRouteDelete(w http.ResponseWriter, r *http.Requ
 	cloudflareResult(w, nil)
 }
 
+type cloudflareInheritedConsumersKey struct{}
+
 func (s *Server) cloudflareResource(ctx context.Context, ns, kind, name string) (control.Resource, error) {
 	if s.Control == nil {
 		return control.Resource{}, control.ErrNotFound
+	}
+	if control.CellResourceKind(kind) {
+		return s.Control.CreateCellResource(ctx, ns, kind, name, nil, "wrangler")
 	}
 	return s.Control.CreateResource(ctx, ns, kind, name, defaultResourceScope(ns, kind, name), "wrangler")
 }
@@ -920,13 +975,13 @@ func (s *Server) cloudflareResourceCreate(w http.ResponseWriter, r *http.Request
 	s.invalidateBindings(ns)
 	switch kind {
 	case "kv":
-		cloudflareResult(w, map[string]any{"id": res.Name, "title": res.Name})
+		cloudflareResult(w, map[string]any{"id": res.ID, "title": res.Name})
 	case "d1":
-		cloudflareResult(w, map[string]any{"uuid": res.Name, "name": res.Name, "version": "production"})
+		cloudflareResult(w, map[string]any{"uuid": res.ID, "name": res.Name, "version": "production"})
 	case "r2":
 		cloudflareResult(w, map[string]any{"name": res.Name, "creation_date": time.Now().UTC().Format(time.RFC3339)})
 	case "queue":
-		cloudflareResult(w, map[string]any{"queue_id": res.Name, "queue_name": res.Name, "created_on": time.Now().UTC().Format(time.RFC3339), "modified_on": time.Now().UTC().Format(time.RFC3339)})
+		cloudflareResult(w, map[string]any{"queue_id": res.ID, "queue_name": res.Name, "created_on": time.Now().UTC().Format(time.RFC3339), "modified_on": time.Now().UTC().Format(time.RFC3339)})
 	default:
 		cloudflareResult(w, res)
 	}
@@ -996,11 +1051,11 @@ func (s *Server) cloudflareResourceList(w http.ResponseWriter, r *http.Request, 
 	cloudflareResult(w, out)
 }
 func (s *Server) handleCloudflareKVList(w http.ResponseWriter, r *http.Request) {
-	s.cloudflareResourceList(w, r, "kv", func(x control.ResourceRef) any { return map[string]any{"id": x.Name, "title": x.Name} })
+	s.cloudflareResourceList(w, r, "kv", func(x control.ResourceRef) any { return map[string]any{"id": x.ID, "title": x.Name} })
 }
 func (s *Server) handleCloudflareD1List(w http.ResponseWriter, r *http.Request) {
 	s.cloudflareResourceList(w, r, "d1", func(x control.ResourceRef) any {
-		return map[string]any{"uuid": x.Name, "name": x.Name, "version": "production"}
+		return map[string]any{"uuid": x.ID, "name": x.Name, "version": "production"}
 	})
 }
 func (s *Server) handleCloudflareR2List(w http.ResponseWriter, r *http.Request) {
@@ -1034,14 +1089,20 @@ func (s *Server) handleCloudflareQueueList(w http.ResponseWriter, r *http.Reques
 	ns := r.PathValue("account_id")
 	out := make([]any, 0, len(items))
 	for _, item := range items {
-		out = append(out, cloudflareQueueResultFromTargets(ns, item.Name, targets))
+		q := cloudflareQueueResultFromTargets(ns, item.ID, targets)
+		q["queue_name"] = item.Name
+		out = append(out, q)
 	}
 	cloudflareResult(w, out)
 }
 func (s *Server) handleCloudflareResourceDelete(kind string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ns, name := r.PathValue("account_id"), r.PathValue("resource_id")
-		rec := s.cloudflareAdminBridge(r, http.MethodDelete, "/v1/"+kind+"/resources", url.Values{"namespace": {ns}, "name": {name}, "force": {"1"}}, nil)
+		query := url.Values{"namespace": {ns}, "name": {name}, "force": {"1"}}
+		if kind == "d1" || kind == "kv" || kind == "queue" {
+			query.Set("resource_id", name)
+		}
+		rec := s.cloudflareAdminBridge(r, http.MethodDelete, "/v1/"+kind+"/resources", query, nil)
 		if cloudflareBridgeError(w, rec, nil) {
 			return
 		}
@@ -1050,16 +1111,26 @@ func (s *Server) handleCloudflareResourceDelete(kind string) http.HandlerFunc {
 }
 
 func (s *Server) handleCloudflareD1Get(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("resource_id")
-	if err := s.requireCloudflareResource(r.Context(), r.PathValue("account_id"), "d1", name); err != nil {
-		writeCloudflareRegistryError(w, err, http.StatusNotFound, "not_found")
+	if s.forwardRead(w, r, control.Scope(), nil) {
 		return
 	}
-	cloudflareResult(w, map[string]any{"uuid": name, "name": name, "version": "production"})
+	if !s.requireControl(w) {
+		return
+	}
+	rsc, err := s.Control.D1ResourceByID(r.Context(), r.PathValue("account_id"), r.PathValue("resource_id"))
+	if errors.Is(err, control.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "resource_lookup_failed", err.Error())
+		return
+	}
+	cloudflareResult(w, map[string]any{"uuid": rsc.ID, "name": rsc.Name, "version": "production"})
 }
 func (s *Server) handleCloudflareR2Get(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("resource_id")
-	if err := s.requireCloudflareResource(r.Context(), r.PathValue("account_id"), "r2", name); err != nil {
+	if _, err := s.BackgroundControl().ResourceByName(r.Context(), r.PathValue("account_id"), "r2", name); err != nil {
 		writeCloudflareRegistryError(w, err, http.StatusNotFound, "not_found")
 		return
 	}
@@ -1074,7 +1145,11 @@ func (s *Server) handleCloudflareQueueGet(w http.ResponseWriter, r *http.Request
 		writeCloudflareRegistryError(w, err, http.StatusNotFound, "not_found")
 		return
 	}
-	cloudflareResult(w, s.cloudflareQueueResult(r, name))
+	q := s.cloudflareQueueResult(r, name)
+	if resource, err := s.Control.ResourceByID(r.Context(), r.PathValue("account_id"), "queue", name); err == nil {
+		q["queue_name"] = resource.Name
+	}
+	cloudflareResult(w, q)
 }
 
 func (s *Server) cloudflareQueueResult(r *http.Request, queue string) map[string]any {
@@ -1130,7 +1205,7 @@ func (s *Server) cloudflareQueueConsumerApply(w http.ResponseWriter, r *http.Req
 		return
 	}
 	ns, queue := r.PathValue("account_id"), r.PathValue("resource_id")
-	if _, err := s.Control.GetResource(r.Context(), ns, "queue", queue); err != nil {
+	if _, err := s.Control.ResourceByID(r.Context(), ns, "queue", queue); err != nil {
 		writeErr(w, 404, "queue_not_found", "queue does not exist")
 		return
 	}
@@ -1152,6 +1227,14 @@ func (s *Server) cloudflareQueueConsumerApply(w http.ResponseWriter, r *http.Req
 			writeErr(w, http.StatusBadRequest, "consumer_mismatch", "consumer_id must match script_name")
 			return
 		}
+	}
+	if name := in.DeadLetterQueue; name != "" {
+		dlq, err := s.Control.ResolveResourceRef(r.Context(), ns, "queue", name, false)
+		if err != nil {
+			writeErr(w, 400, "queue_not_found", "dead-letter queue does not exist")
+			return
+		}
+		in.DeadLetterQueue = dlq.ID
 	}
 	var nv control.Version
 	err := s.capturedWrite(r.Context(), control.ScopeFor(ns), func() error {

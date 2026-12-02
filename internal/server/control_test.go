@@ -188,7 +188,9 @@ func TestControlAdminDeployAndSecretRoundTrip(t *testing.T) {
 	s := newControlServer(t)
 	admin := s.AdminHandler()
 	mustAdmin(t, admin, http.MethodPost, "/v1/control/app", `{"namespace":"acme"}`)
-	mustAdmin(t, admin, http.MethodPost, "/v1/control/resource", `{"namespace":"acme","kind":"kv","name":"KV","scope":"acme/__kv__/main"}`)
+	if _, err := s.Control.CreateResource(t.Context(), "acme", "kv", "KV", "acme/__kv__/main", "fixture"); err != nil {
+		t.Fatal(err)
+	}
 	bundle := mustAdmin(t, admin, http.MethodPost, "/v1/control/bundle", "export default {}")
 	var bo struct {
 		Sha string `json:"sha"`
@@ -399,7 +401,9 @@ func TestControlDeployInterception(t *testing.T) {
 	s := newControlServer(t)
 	admin := s.AdminHandler()
 	mustAdmin(t, admin, http.MethodPost, "/v1/control/app", `{"namespace":"acme"}`)
-	mustAdmin(t, admin, http.MethodPost, "/v1/control/resource", `{"namespace":"acme","kind":"kv","name":"KV","scope":"acme/__kv__/main"}`)
+	if _, err := s.Control.CreateResource(t.Context(), "acme", "kv", "KV", "acme/__kv__/main", "fixture"); err != nil {
+		t.Fatal(err)
+	}
 	bundle := mustAdmin(t, admin, http.MethodPost, "/v1/control/bundle", "export default {}")
 	var bo struct {
 		Sha string `json:"sha"`
@@ -414,8 +418,8 @@ func TestControlDeployInterception(t *testing.T) {
 		status int
 	}{
 		{
-			name:   "unsupported images binding",
-			body:   `{"namespace":"acme","worker":"api","bundle_sha":"` + sha + `","bindings":[{"type":"images","name":"IMAGES"}]}`,
+			name:   "unsupported browser binding",
+			body:   `{"namespace":"acme","worker":"api","bundle_sha":"` + sha + `","bindings":[{"type":"browser","name":"BROWSER"}]}`,
 			code:   "unsupported_binding",
 			status: http.StatusBadRequest,
 		},
@@ -578,7 +582,9 @@ func TestControlDeployAssetsAndConsumersProjected(t *testing.T) {
 	s := newControlServer(t)
 	admin := s.AdminHandler()
 	mustAdmin(t, admin, http.MethodPost, "/v1/control/app", `{"namespace":"acme"}`)
-	mustAdmin(t, admin, http.MethodPost, "/v1/control/resource", `{"namespace":"acme","kind":"kv","name":"KV","scope":"acme/__kv__/main"}`)
+	if _, err := s.Control.CreateResource(t.Context(), "acme", "kv", "KV", "acme/__kv__/main", "fixture"); err != nil {
+		t.Fatal(err)
+	}
 	bundle := mustAdmin(t, admin, http.MethodPost, "/v1/control/bundle", "export default {}")
 	var bo struct {
 		Sha string `json:"sha"`
@@ -1019,14 +1025,34 @@ func TestInternalBindingsVersionPin(t *testing.T) {
 	}
 	if _, err := s.Control.Deploy(ctx, "acme", "w", control.DeploySpec{
 		BundleSHA: "sha1",
-		Bindings:  []control.Binding{{Type: "kv", Name: "KV", ID: "acme/__kv__/main"}},
-		Vars:      map[string]string{"MODE": "v1"},
+		Bindings: []control.Binding{
+			{Type: "kv", Name: "KV", ID: "acme/__kv__/main"},
+			{Type: "d1", Name: "DB", ID: "acme/__d1__/old-db"},
+			{Type: "r2", Name: "FILES", ID: "old-bucket"},
+		},
+		Vars: map[string]string{"MODE": "v1"},
 	}, "me"); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
+	resources := map[string]string{}
+	for _, kind := range []string{"d1", "r2"} {
+		resource, err := s.Control.CreateCellResource(ctx, "acme", kind, "new-"+kind, nil, "me")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resources[kind] = resource.ID
+	}
+	req := deployReq{Namespace: "acme", Bindings: []control.Binding{
+		{Type: "kv", Name: "KV", ID: "acme/__kv__/main"},
+		{Type: "d1", Name: "DB", ID: resources["d1"]},
+		{Type: "r2", Name: "FILES", ID: "new-r2", ResolveByName: true},
+	}}
+	if err := s.pinResourceDeclarations(ctx, &req); err != nil {
+		t.Fatal(err)
+	}
 	v2, err := s.Control.Deploy(ctx, "acme", "w", control.DeploySpec{
 		BundleSHA: "sha2",
-		Bindings:  []control.Binding{{Type: "kv", Name: "KV", ID: "acme/__kv__/main"}},
+		Bindings:  req.Bindings,
 		Vars:      map[string]string{"MODE": "v2"},
 	}, "me")
 	if err != nil {
@@ -1036,6 +1062,22 @@ func TestInternalBindingsVersionPin(t *testing.T) {
 		t.Fatalf("second deploy number = %d, want 2", v2.Number)
 	}
 
+	checkBinding := func(rr *httptest.ResponseRecorder, alias, want string) {
+		t.Helper()
+		var payload struct {
+			Bindings map[string]struct {
+				Name          string
+				Authorization struct{ Name string }
+			}
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		binding := payload.Bindings[alias]
+		if binding.Name != want || binding.Authorization.Name != want {
+			t.Fatalf("runtime binding %s = %+v, want route %q", alias, binding, want)
+		}
+	}
 	// Pinned older version: v1's immutable env, not the active v2.
 	rr := do(t, s.Handler(), http.MethodGet, "/v1/internal/worker/bindings?ns=acme&worker=w&version=1", "tok", nil)
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"MODE":"v1"`) {
@@ -1055,6 +1097,8 @@ func TestInternalBindingsVersionPin(t *testing.T) {
 	if identity.Version != 1 || identity.BundleSHA != "sha1" || identity.StorageID == "" {
 		t.Fatalf("pinned bindings lack immutable identity: %+v", identity)
 	}
+	checkBinding(rr, "DB", "DB")
+	checkBinding(rr, "FILES", "FILES")
 	// Absent version: active (v2). The do-runtime alias serves the same handler.
 	rr = do(t, s.Handler(), http.MethodGet, "/v1/internal/do/bindings?ns=acme&worker=w", "tok", nil)
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"MODE":"v2"`) {
@@ -1063,6 +1107,8 @@ func TestInternalBindingsVersionPin(t *testing.T) {
 	if !strings.Contains(rr.Body.String(), `"kind":"kv"`) {
 		t.Fatalf("active env lost bindings: %s", rr.Body.String())
 	}
+	checkBinding(rr, "DB", resources["d1"])
+	checkBinding(rr, "FILES", resources["r2"])
 	// Unknown version: 200 + empty spec (fail open; the runtime loads without
 	// bindings rather than wedging dispatch).
 	rr = do(t, s.Handler(), http.MethodGet, "/v1/internal/worker/bindings?ns=acme&worker=w&version=99", "tok", nil)
@@ -1275,8 +1321,9 @@ func TestResourceDeleteEndpoint(t *testing.T) {
 	s := newControlServer(t)
 	admin := s.AdminHandler()
 	mustAdmin(t, admin, http.MethodPost, "/v1/control/app", `{"namespace":"acme"}`)
-	mustAdmin(t, admin, http.MethodPost, "/v1/control/resource",
-		`{"namespace":"acme","kind":"kv","name":"KV","scope":"acme/__kv__/main"}`)
+	if _, err := s.Control.CreateResource(t.Context(), "acme", "kv", "KV", "acme/__kv__/main", "fixture"); err != nil {
+		t.Fatal(err)
+	}
 	b := mustAdmin(t, admin, http.MethodPost, "/v1/control/bundle", "export default {}")
 	var bo struct {
 		Sha string `json:"sha"`
@@ -1325,25 +1372,25 @@ func TestQueueStatusAndReplayDLQ(t *testing.T) {
 	s.Queue = queue.New(cs)
 	admin := s.AdminHandler()
 	mustAdmin(t, admin, http.MethodPost, "/v1/control/app", `{"namespace":"acme"}`)
-	mustAdmin(t, admin, http.MethodPost, "/v1/control/resource",
-		`{"namespace":"acme","kind":"queue","name":"q","scope":"acme/__queue__/q"}`)
-	mustAdmin(t, admin, http.MethodPost, "/v1/control/resource", `{"namespace":"acme","kind":"queue","name":"qdlq","scope":"acme/__queue__/qdlq"}`)
+	queueID := statsBody(t, mustAdmin(t, admin, http.MethodPost, "/v1/control/resource",
+		`{"namespace":"acme","kind":"queue","name":"q"}`))["id"].(string)
+	dlqID := statsBody(t, mustAdmin(t, admin, http.MethodPost, "/v1/control/resource", `{"namespace":"acme","kind":"queue","name":"qdlq"}`))["id"].(string)
 	b := mustAdmin(t, admin, http.MethodPost, "/v1/control/bundle", "export default {}")
 	var bo struct {
 		Sha string `json:"sha"`
 	}
 	_ = json.Unmarshal(b.Body.Bytes(), &bo)
 	mustAdmin(t, admin, http.MethodPost, "/v1/control/deploy",
-		`{"namespace":"acme","worker":"consumer","bundle_sha":"`+bo.Sha+`","bindings":[{"type":"queue","name":"q","id":"q"}],"consumers":[{"queue":"q","dead_letter_queue":"qdlq","max_retries":2}]}`)
+		`{"namespace":"acme","worker":"consumer","bundle_sha":"`+bo.Sha+`","bindings":[{"type":"queue","name":"q","id":"`+queueID+`"}],"consumers":[{"queue":"q","dead_letter_queue":"qdlq","max_retries":2}]}`)
 
-	claimSeededScope(t, s, queue.Scope("acme", "qdlq"))
+	claimSeededScope(t, s, queue.Scope("acme", dlqID))
 	for _, body := range []string{"m1", "m2"} {
-		if _, err := s.Queue.Send(ctx, "acme", "qdlq", []byte(body), "text/plain", 0, ""); err != nil {
+		if _, err := s.Queue.Send(ctx, "acme", dlqID, []byte(body), "text/plain", 0, ""); err != nil {
 			t.Fatalf("seed dlq: %v", err)
 		}
 	}
-	st := mustAdmin(t, admin, http.MethodGet, "/v1/control/queue/status?namespace=acme&queue=q", "")
-	for _, want := range []string{`"queue":"q"`, `"dead_letter_queue":"qdlq"`, `"dead_letter_depth":2`, `"depth":0`} {
+	st := mustAdmin(t, admin, http.MethodGet, "/v1/control/queue/status?namespace=acme&queue="+queueID, "")
+	for _, want := range []string{`"queue":"` + queueID + `"`, `"dead_letter_queue":"` + dlqID + `"`, `"dead_letter_depth":2`, `"depth":0`} {
 		if !strings.Contains(st.Body.String(), want) {
 			t.Fatalf("status %s missing %s", st.Body.String(), want)
 		}
@@ -1352,22 +1399,22 @@ func TestQueueStatusAndReplayDLQ(t *testing.T) {
 	// Production replay runs with an owner manager: the main queue may already
 	// have a live lease on this same node after normal consumer activity.
 	om := s.Owner
-	if _, err := om.Claim(ctx, queue.Scope("acme", "q"), time.Now()); err != nil {
+	if _, err := om.Claim(ctx, queue.Scope("acme", queueID), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := om.Claim(ctx, queue.Scope("acme", "qdlq"), time.Now()); err != nil {
+	if _, err := om.Claim(ctx, queue.Scope("acme", dlqID), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	rr := mustAdmin(t, admin, http.MethodPost, "/v1/control/queue/replay-dlq?namespace=acme&queue=q&limit=10", "")
+	rr := mustAdmin(t, admin, http.MethodPost, "/v1/control/queue/replay-dlq?namespace=acme&queue="+queueID+"&limit=10", "")
 	if !strings.Contains(rr.Body.String(), `"replayed":2`) {
 		t.Fatalf("replay = %s", rr.Body.String())
 	}
 	// The main queue has the two messages; the DLQ is drained.
-	main := mustAdmin(t, admin, http.MethodGet, "/v1/control/queue/status?namespace=acme&queue=q", "")
+	main := mustAdmin(t, admin, http.MethodGet, "/v1/control/queue/status?namespace=acme&queue="+queueID, "")
 	if !strings.Contains(main.Body.String(), `"depth":2`) || !strings.Contains(main.Body.String(), `"visible":2`) {
 		t.Fatalf("main queue after replay = %s", main.Body.String())
 	}
-	dlq := mustAdmin(t, admin, http.MethodGet, "/v1/control/queue/status?namespace=acme&queue=qdlq", "")
+	dlq := mustAdmin(t, admin, http.MethodGet, "/v1/control/queue/status?namespace=acme&queue="+dlqID, "")
 	if !strings.Contains(dlq.Body.String(), `"depth":0`) {
 		t.Fatalf("dlq after replay = %s", dlq.Body.String())
 	}

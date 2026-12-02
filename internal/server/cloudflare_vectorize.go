@@ -135,7 +135,12 @@ func (s *Server) handleCloudflareVectorizeDelete(w http.ResponseWriter, r *http.
 
 func (s *Server) handleCloudflareVectorizeInfo(w http.ResponseWriter, r *http.Request) {
 	ns, name := r.PathValue("account_id"), r.PathValue("index_name")
-	rec := s.cloudflareAdminBridge(r, http.MethodGet, "/v1/vectorize/stats", url.Values{"namespace": {ns}, "name": {name}}, nil)
+	resource, err := s.BackgroundControl().ResourceByName(r.Context(), ns, "vectorize", name)
+	if err != nil {
+		writeCloudflareRegistryError(w, err, http.StatusNotFound, "index_not_found")
+		return
+	}
+	rec := s.cloudflareAdminBridge(r, http.MethodGet, "/v1/vectorize/stats", url.Values{"namespace": {ns}, "resource_id": {resource.ID}}, nil)
 	if cloudflareBridgeError(w, rec, nil) {
 		return
 	}

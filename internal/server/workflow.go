@@ -80,7 +80,7 @@ func (s *Server) startWorkflowRun(ctx context.Context, ns, name, id string) {
 	if s.Workflows != nil {
 		limit := 0
 		if s.Control != nil {
-			if raw, err := s.Control.ResourceConfig(ctx, ns, "workflow", name); err == nil {
+			if raw, err := s.Control.ResourceConfigByID(ctx, ns, "workflow", name); err == nil {
 				var policy workflow.Policy
 				if json.Unmarshal(raw, &policy) == nil {
 					limit = policy.Concurrency

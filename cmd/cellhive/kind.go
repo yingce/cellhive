@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strconv"
 
+	"cellhive/internal/control"
+
 	"github.com/spf13/cobra"
 )
 
@@ -40,7 +42,7 @@ func newKindRegistryLeaves(kind string) []*cobra.Command {
 			return kindCreate(kind, args[0], args[1], scope, conn)
 		},
 	}
-	create.Flags().String("scope", "", "resource cell scope (default <ns>/__<kind>__/<name>)")
+	create.Flags().String("scope", "", "scope assertion for an existing cell resource")
 	create.Flags().String("connection-string", "", "hyperdrive origin URL (sealed server-side; kind=hyperdrive only)")
 
 	list := &cobra.Command{
@@ -60,10 +62,15 @@ func newKindRegistryLeaves(kind string) []*cobra.Command {
 		Args:    cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			force, _ := cmd.Flags().GetBool("force")
-			return kindDelete(kind, args[0], args[1], force)
+			byID, _ := cmd.Flags().GetBool("id")
+			return kindDelete(kind, args[0], args[1], force, byID)
 		},
 	}
 	del.Flags().Bool("force", false, "revoke even while worker versions still bind the resource")
+	if control.CellResourceKind(kind) {
+		del.Use = "delete <namespace> <name-or-id>"
+		del.Flags().Bool("id", false, "treat the selector as an immutable resource ID")
+	}
 
 	stats := &cobra.Command{
 		Use:     "stats <namespace> <name>",
@@ -167,8 +174,13 @@ func kindList(kind, namespace string) error {
 	return nil
 }
 
-func kindDelete(kind, namespace, name string, force bool) error {
-	q := url.Values{"namespace": {namespace}, "name": {name}}
+func kindDelete(kind, namespace, name string, force, byID bool) error {
+	q := url.Values{"namespace": {namespace}}
+	if byID {
+		q.Set("resource_id", name)
+	} else {
+		q.Set("name", name)
+	}
 	if force {
 		q.Set("force", "1")
 	}

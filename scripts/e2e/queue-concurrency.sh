@@ -11,12 +11,12 @@ e2e_start_runtime rt "http://127.0.0.1:$E2E_AGENT_PORT" "$E2E_RT_PORT" "$E2E_RT_
 
 e2e_cli app create e2econc >/dev/null
 e2e_cli domain add e2econc e2e-conc.test >/dev/null
-e2e_cli resource create e2econc d1 DB >/dev/null
-e2e_cli queue create e2econc q1 >/dev/null
+D1_ID=$(e2e_cli resource create e2econc d1 DB | jq -er .id)
+Q_ID=$(e2e_cli queue create e2econc q1 | jq -er .id) || e2e_fail "Q_ID registration"
 SHA=$(e2e_upload "$E2E_ROOT/scripts/e2e/fixtures/queue-concurrency.js")
 [[ -n "$SHA" && "$SHA" != "null" ]] || e2e_fail "bundle upload failed"
 cat >"$E2E_BASE/deploy.json" <<JSON
-{"namespace":"e2econc","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"d1","name":"DB","id":"DB"},{"type":"queue","name":"QUEUE","id":"q1"}],"consumers":[{"queue":"q1","max_batch_size":10,"max_batch_timeout_seconds":1,"max_concurrency":$CONC,"max_retries":0,"retry_delay":0}]}
+{"namespace":"e2econc","worker":"worker","bundle_sha":"$SHA","bindings":[{"type":"d1","name":"DB","id":"$D1_ID"},{"type":"queue","name":"QUEUE","id":"$Q_ID"}],"consumers":[{"queue":"$Q_ID","max_batch_size":10,"max_batch_timeout_seconds":1,"max_concurrency":$CONC,"max_retries":0,"retry_delay":0}]}
 JSON
 OUT=$(e2e_deploy "$E2E_BASE/deploy.json")
 [[ "$(jq -r '.number // empty' <<<"$OUT")" = "1" ]] || e2e_fail "deploy: $OUT"

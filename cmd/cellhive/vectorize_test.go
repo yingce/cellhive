@@ -36,9 +36,19 @@ func TestVectorizeCreateUsesTypedFlags(t *testing.T) {
 }
 
 func TestVectorizeQueryUsesTypedFlags(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	lookup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/vectorize/resources" ||
+			r.URL.Query().Get("namespace") != "acme" || r.URL.Query().Get("name") != "IDX" {
+			t.Errorf("unexpected lookup: %s %s", r.Method, r.URL)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+	}))
+	t.Cleanup(lookup.Close)
+	t.Setenv("CELLHIVE_ADMIN_URL", lookup.URL)
 	var body []byte
 	scopeTestServer(t, http.MethodPost, "/v1/vectorize/query", map[string]string{
-		"ns": "acme", "index": "IDX",
+		"ns": "acme", "index": id,
 	}, &body)
 	if _, _, err := executeRoot(t, "vectorize", "query", "acme", "IDX", "--vector", "1,2,3", "--top-k", "2", "--return-values"); err != nil {
 		t.Fatal(err)

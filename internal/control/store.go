@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -212,6 +213,7 @@ CREATE TABLE IF NOT EXISTS routes (
   PRIMARY KEY (host, path)
 );
 CREATE TABLE IF NOT EXISTS resources (
+  id         TEXT NOT NULL DEFAULT '',
   ns         TEXT NOT NULL,
   kind       TEXT NOT NULL,
   name       TEXT NOT NULL,
@@ -312,6 +314,7 @@ INSERT OR IGNORE INTO meta(k, v) VALUES ('rev', '0');
 // tables are applied by migrateColumns so an existing control cell upgrades in
 // place (no rebuild required).
 const schemaV2 = `
+CREATE UNIQUE INDEX IF NOT EXISTS resources_id ON resources(ns, kind, id) WHERE id<>'';
 CREATE TABLE IF NOT EXISTS hosts (
   host       TEXT PRIMARY KEY,
   ns         TEXT NOT NULL,
@@ -394,7 +397,8 @@ CREATE TABLE IF NOT EXISTS rollback_idempotency (
 
 -- Revoked resources (ADR-156): a tombstone that overrides version-derived
 -- binding declarations, so a revoke takes effect even though immutable version
--- metadata still mentions the binding. Re-registering clears it.
+-- metadata still mentions the binding. For UUID-backed resources the key is
+-- the immutable ID, so recreating a display name preserves the tombstone.
 CREATE TABLE IF NOT EXISTS revoked_resources (
   ns          TEXT NOT NULL,
   kind        TEXT NOT NULL,
@@ -416,6 +420,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS workers_host_label ON workers(host_label) WHER
 // cannot add a column that already exists, so the current set is read first.
 func migrateColumns(ctx context.Context, db *sql.DB) error {
 	cols := map[string][]string{
+		"resources":          {"id TEXT NOT NULL DEFAULT ''"},
 		"purges":             {"job_id TEXT NOT NULL DEFAULT ''", "op_id TEXT NOT NULL DEFAULT ''", "holder TEXT NOT NULL DEFAULT ''"},
 		"apps":               {"deleted_ms INTEGER NOT NULL DEFAULT 0"},
 		"workers":            {"host_label TEXT NOT NULL DEFAULT ''", "created_ms INTEGER NOT NULL DEFAULT 0", "deleted_ms INTEGER NOT NULL DEFAULT 0"},
@@ -525,6 +530,11 @@ func (s *Store) migrateCell(ctx context.Context, c *cellstore.Cell) error {
 	}
 	if _, err := c.DB.ExecContext(ctx, schemaV2); err != nil {
 		return fmt.Errorf("control: migrate: %w", err)
+	}
+	// Materialize the legacy effective ID. The same deterministic backfill
+	// runs after restoring a pre-migration snapshot, without moving any data scope.
+	if _, err := c.DB.ExecContext(ctx, `UPDATE resources SET id=name WHERE kind IN ('d1','kv','queue','r2','workflow','vectorize') AND id=''`); err != nil {
+		return fmt.Errorf("control: backfill cell resource IDs: %w", err)
 	}
 	if _, err := c.DB.ExecContext(ctx, artifactSchema); err != nil {
 		return fmt.Errorf("control: migrate artifacts: %w", err)
@@ -788,6 +798,13 @@ func purgeAppRowsTx(ctx context.Context, t *sql.Tx, ns string) error {
 	case deletedMs == 0:
 		return nil // resurrected since the job was queued
 	}
+	// Preserve registered cell identities across app removal and recreation.
+	if _, err := t.ExecContext(ctx, `INSERT INTO revoked_resources(ns,kind,name,revoked_ms)
+		SELECT ns, kind, id, ?
+		FROM resources WHERE ns=? AND id<>''
+		ON CONFLICT(ns,kind,name) DO NOTHING`, deletedMs, ns); err != nil {
+		return err
+	}
 	for _, stmt := range []string{
 		`DELETE FROM apps WHERE ns=?`,
 		`DELETE FROM workers WHERE ns=?`,
@@ -850,11 +867,24 @@ func (s *Store) CreateResourceWithConfig(ctx context.Context, ns, kind, name, sc
 		}
 	}
 	r := Resource{Kind: kind, Name: name, Scope: scope, CreatedMs: s.now().UnixMilli()}
+	if CellResourceKind(kind) {
+		r.ID = name
+	}
 	c, err := s.cell(ctx)
 	if err != nil {
 		return Resource{}, err
 	}
 	err = tx(ctx, c, func(t *sql.Tx) error {
+		if CellResourceKind(kind) {
+			existing, err := resourceByName(ctx, t, ns, kind, name)
+			if err == nil && existing.ID != name {
+				r = existing
+				return nil
+			}
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return err
+			}
+		}
 		// Registering clears any revoke tombstone (ADR-156).
 		if err := checkPurgeFenceTx(ctx, t, ns, ""); err != nil {
 			return err
@@ -878,11 +908,11 @@ func (s *Store) CreateResourceWithConfig(ctx context.Context, ns, kind, name, sc
 			return err
 		}
 		if _, err := t.ExecContext(ctx,
-			`INSERT INTO resources(ns, kind, name, scope, created_ms, cfg_dek, cfg_nonce, cfg_ct)
-			 VALUES (?,?,?,?,?,?,?,?)
+			`INSERT INTO resources(ns, kind, name, id, scope, created_ms, cfg_dek, cfg_nonce, cfg_ct)
+			 VALUES (?,?,?,?,?,?,?,?,?)
 			 ON CONFLICT(ns, kind, name) DO UPDATE SET scope=excluded.scope,
 			   cfg_dek=excluded.cfg_dek, cfg_nonce=excluded.cfg_nonce, cfg_ct=excluded.cfg_ct`,
-			ns, kind, name, scope, r.CreatedMs, dek, nil, ct); err != nil {
+			ns, kind, name, r.ID, scope, r.CreatedMs, dek, nil, ct); err != nil {
 			return err
 		}
 		return txAudit(ctx, t, ns, actor, "resource.create", kind+"/"+name)
@@ -899,20 +929,21 @@ func (s *Store) GetResource(ctx context.Context, ns, kind, name string) (Resourc
 	if err != nil {
 		return Resource{}, err
 	}
-	r := Resource{Kind: kind, Name: name}
-	err = c.DB.QueryRowContext(ctx,
-		`SELECT scope, created_ms FROM resources WHERE ns=? AND kind=? AND name=?`,
-		ns, kind, name).Scan(&r.Scope, &r.CreatedMs)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Resource{}, ErrNotFound
-	}
-	return r, err
+	return resourceByName(ctx, c.DB, ns, kind, name)
 }
 
 // ResourceConfig returns a decrypted resource config blob (e.g. a Hyperdrive
 // origin connection string). ErrNotFound when the resource or its config is
 // absent; ErrNoEnvelope when the root key is not configured (ADR-129).
 func (s *Store) ResourceConfig(ctx context.Context, ns, kind, name string) ([]byte, error) {
+	return s.resourceConfig(ctx, ns, kind, name, false)
+}
+
+func (s *Store) ResourceConfigByID(ctx context.Context, ns, kind, id string) ([]byte, error) {
+	return s.resourceConfig(ctx, ns, kind, id, true)
+}
+
+func (s *Store) resourceConfig(ctx context.Context, ns, kind, name string, byID bool) ([]byte, error) {
 	if s.env == nil {
 		return nil, ErrNoEnvelope
 	}
@@ -921,8 +952,12 @@ func (s *Store) ResourceConfig(ctx context.Context, ns, kind, name string) ([]by
 		return nil, err
 	}
 	var dek, ct []byte
+	key := "name=?"
+	if byID {
+		key = "id<>'' AND id=?"
+	}
 	err = c.DB.QueryRowContext(ctx,
-		`SELECT cfg_dek, cfg_ct FROM resources WHERE ns=? AND kind=? AND name=?`,
+		`SELECT cfg_dek, cfg_ct FROM resources WHERE ns=? AND kind=? AND `+key,
 		ns, kind, name).Scan(&dek, &ct)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -938,6 +973,7 @@ func (s *Store) ResourceConfig(ctx context.Context, ns, kind, name string) ([]by
 
 // ResourceRef is a compact resource reference.
 type ResourceRef struct {
+	ID        string `json:"id,omitempty"`
 	Namespace string `json:"namespace"`
 	Kind      string `json:"kind"`
 	Name      string `json:"name"`
@@ -950,7 +986,7 @@ func (s *Store) Resources(ctx context.Context, ns, kind string) ([]ResourceRef, 
 	if err != nil {
 		return nil, err
 	}
-	q := `SELECT ns, kind, name, scope FROM resources WHERE ns=?`
+	q := `SELECT ns, kind, name, scope, id FROM resources WHERE ns=?`
 	args := []any{ns}
 	if kind != "" {
 		q += ` AND kind=?`
@@ -967,7 +1003,7 @@ func (s *Store) ResourcesByKind(ctx context.Context, kind string) ([]ResourceRef
 		return nil, err
 	}
 	return s.scanResources(ctx, c,
-		`SELECT ns, kind, name, scope FROM resources WHERE kind=? ORDER BY ns, name`, kind)
+		`SELECT ns, kind, name, scope, id FROM resources WHERE kind=? ORDER BY ns, name`, kind)
 }
 
 func (s *Store) scanResources(ctx context.Context, c *cellstore.Cell, q string, args ...any) ([]ResourceRef, error) {
@@ -979,7 +1015,7 @@ func (s *Store) scanResources(ctx context.Context, c *cellstore.Cell, q string, 
 	var out []ResourceRef
 	for rows.Next() {
 		var r ResourceRef
-		if err := rows.Scan(&r.Namespace, &r.Kind, &r.Name, &r.Scope); err != nil {
+		if err := rows.Scan(&r.Namespace, &r.Kind, &r.Name, &r.Scope, &r.ID); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -1013,8 +1049,28 @@ func (s *Store) Binding(ctx context.Context, ns, kind, name string) (string, boo
 		return "", false, rerr
 	}
 	var scope string
-	err = c.DB.QueryRowContext(ctx,
-		`SELECT scope FROM resources WHERE ns=? AND kind=? AND name=?`, ns, kind, name).Scan(&scope)
+	if CellResourceKind(kind) {
+		var r Resource
+		r, err = resourceByID(ctx, c.DB, ns, kind, name)
+		if err == nil {
+			return r.Scope, true, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return "", false, err
+		}
+		// A UUID-backed display name is not an alternate ID for an old token.
+		_, err = resourceByName(ctx, c.DB, ns, kind, name)
+		if err == nil {
+			return "", false, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return "", false, err
+		}
+		err = sql.ErrNoRows
+	} else {
+		err = c.DB.QueryRowContext(ctx,
+			`SELECT scope FROM resources WHERE ns=? AND kind=? AND name=?`, ns, kind, name).Scan(&scope)
+	}
 	switch {
 	case err == nil:
 		return scope, true, nil
@@ -1023,6 +1079,15 @@ func (s *Store) Binding(ctx context.Context, ns, kind, name string) (string, boo
 	}
 	// Declared by a deployed worker version: the normalized bindings table first
 	// (ADR-131), falling back to the JSON column for pre-migration versions.
+	registeredDeclaration := func(id string) (string, bool, error) {
+		if !CellResourceKind(kind) || id == "" || id == name {
+			return id, true, nil
+		}
+		var revoked bool
+		err := c.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM revoked_resources WHERE ns=? AND kind=? AND name IN (?,?))`,
+			ns, kind, id, legacyResourceScopeID(ns, kind, id)).Scan(&revoked)
+		return id, err == nil && !revoked, err
+	}
 	var declared string
 	err = c.DB.QueryRowContext(ctx,
 		`SELECT b.id FROM bindings b JOIN workers w
@@ -1030,7 +1095,7 @@ func (s *Store) Binding(ctx context.Context, ns, kind, name string) (string, boo
 		 WHERE b.ns=? AND b.type=? AND b.name=?`, ns, kind, name).Scan(&declared)
 	switch {
 	case err == nil:
-		return declared, true, nil
+		return registeredDeclaration(declared)
 	case !errors.Is(err, sql.ErrNoRows):
 		return "", false, err
 	}
@@ -1053,7 +1118,8 @@ func (s *Store) Binding(ctx context.Context, ns, kind, name string) (string, boo
 		}
 		for _, b := range bindings {
 			if b.Type == kind && b.Name == name {
-				return b.ID, true, nil
+				rows.Close()
+				return registeredDeclaration(b.ID)
 			}
 		}
 	}
@@ -2562,9 +2628,14 @@ func (s *Store) ResourceReferencedBy(ctx context.Context, ns, kind, name, scope 
 	if err != nil {
 		return nil, err
 	}
-	rows, err := c.DB.QueryContext(ctx,
-		`SELECT DISTINCT worker FROM bindings WHERE ns=? AND type=? AND (name=? OR id=?) ORDER BY worker`,
-		ns, kind, name, scope)
+	query := `SELECT DISTINCT worker FROM bindings WHERE ns=? AND type=? AND (name=? OR id=?) ORDER BY worker`
+	args := []any{ns, kind, name, scope}
+	if CellResourceKind(kind) {
+		query = `SELECT DISTINCT worker FROM bindings WHERE ns=? AND type=?
+			AND (id=? OR (id=? AND id<>'') OR (id='' AND name=?)) ORDER BY worker`
+		args = []any{ns, kind, name, scope, name}
+	}
+	rows, err := c.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2585,7 +2656,11 @@ func (s *Store) ResourceReferencedBy(ctx context.Context, ns, kind, name, scope 
 // the asynchronous owner-routed job subsequently removes data. Repeats preserve
 // the same job and are safe even when the original acknowledgement was lost.
 func (s *Store) DeleteResource(ctx context.Context, ns, kind, name, actor string) error {
-	intent, err := s.deleteResourceIntent(ctx, ns, kind, name, actor)
+	return s.deleteResource(ctx, ns, kind, name, "", actor)
+}
+
+func (s *Store) deleteResource(ctx context.Context, ns, kind, name, expectedID, actor string) error {
+	intent, err := s.deleteResourceIntent(ctx, ns, kind, name, expectedID, actor)
 	if err != nil {
 		return err
 	}
@@ -2602,7 +2677,7 @@ func (s *Store) DeleteResource(ctx context.Context, ns, kind, name, actor string
 
 // deleteResourceIntent serializes only local mutation; callbacks may reenter
 // control lifecycle APIs and must never inherit resourceMu.
-func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, actor string) (ResourceCleanup, error) {
+func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, expectedID, actor string) (ResourceCleanup, error) {
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
 	if err := validateNS(ns); err != nil {
@@ -2615,7 +2690,31 @@ func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, actor 
 	if err != nil {
 		return ResourceCleanup{}, err
 	}
+	cleanupID := name
 	err = tx(ctx, c, func(t *sql.Tx) error {
+		var registered Resource
+		if CellResourceKind(kind) {
+			registered, err = resourceByName(ctx, t, ns, kind, name)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			if expectedID != "" && (err != nil || expectedID != registered.ID) {
+				// Only an existing cleanup journal can authorize a retry after
+				// deletion. The current registration is never mutated here.
+				cleanupID = expectedID
+				var pending bool
+				if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM resource_cleanups WHERE ns=? AND kind=? AND name=?)`, ns, kind, cleanupID).Scan(&pending); err != nil {
+					return err
+				}
+				if !pending {
+					return ErrNotFound
+				}
+				return nil
+			}
+			if registered.ID != "" {
+				cleanupID = registered.ID
+			}
+		}
 		dataScope, generation := "", ""
 		cleanupScope := false
 		deadLetters := []string{}
@@ -2640,7 +2739,7 @@ func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, actor 
 					return lookup
 				}
 			}
-			physical, perr := ResourceDataScope(ns, kind, name, ref)
+			physical, perr := ResourceDataScope(ns, kind, cleanupID, ref)
 			// A malformed registration predating the name/scope validation
 			// (ADR-269) never addressed a physical cell: revoke the registry
 			// entry and tombstone without a data-cleanup job instead of making
@@ -2648,7 +2747,7 @@ func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, actor 
 			if perr == nil {
 				dataScope = physical.String()
 				cleanupScope = true
-				rows, err := t.QueryContext(ctx, `SELECT name,scope FROM resources WHERE ns=? AND kind=? AND name<>?`, ns, kind, name)
+				rows, err := t.QueryContext(ctx, `SELECT id,scope FROM resources WHERE ns=? AND kind=? AND name<>?`, ns, kind, name)
 				if err != nil {
 					return err
 				}
@@ -2677,7 +2776,8 @@ func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, actor 
 				}
 			}
 		}
-		if kind == "queue" {
+		if kind == "queue" && cleanupScope {
+			source, _ := cell.ParseScope(dataScope)
 			rows, err := t.QueryContext(ctx, `SELECT consumers FROM versions WHERE ns=?`, ns)
 			if err != nil {
 				return err
@@ -2696,9 +2796,22 @@ func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, actor 
 				}
 				for _, consumer := range consumers {
 					dlq := consumer.DeadLetterQueue
-					if consumer.Queue == name && dlq != "" && dlq != name && !seen[dlq] {
+					if consumer.Queue == cleanupID && dlq != "" && dlq != cleanupID && !seen[dlq] {
 						seen[dlq] = true
-						deadLetters = append(deadLetters, dlq)
+						dst, err := resourceByID(ctx, t, ns, kind, dlq)
+						if err == nil {
+							sc, err := ResourceDataScope(ns, kind, dst.ID, dst.Scope)
+							if err == nil && sc.ID != source.ID {
+								deadLetters = append(deadLetters, sc.ID)
+							}
+						} else if errors.Is(err, ErrNotFound) {
+							if sc := (cell.Scope{Namespace: ns, Class: "__queue__", ID: dlq}); sc.Validate() == nil && sc.ID != source.ID {
+								deadLetters = append(deadLetters, sc.ID)
+							}
+						} else {
+							rows.Close()
+							return err
+						}
 					}
 				}
 			}
@@ -2707,7 +2820,7 @@ func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, actor 
 				return err
 			}
 			rows.Close()
-			edges, err := t.QueryContext(ctx, `SELECT destination_queue FROM queue_transfer_destinations WHERE ns=? AND source_queue=? AND source_generation=?`, ns, name, generation)
+			edges, err := t.QueryContext(ctx, `SELECT destination_queue FROM queue_transfer_destinations WHERE ns=? AND source_queue=? AND source_generation=?`, ns, source.ID, generation)
 			if err != nil {
 				return err
 			}
@@ -2717,8 +2830,7 @@ func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, actor 
 					edges.Close()
 					return err
 				}
-				if dlq != name && !seen[dlq] {
-					seen[dlq] = true
+				if dlq != source.ID && !slices.Contains(deadLetters, dlq) {
 					deadLetters = append(deadLetters, dlq)
 				}
 			}
@@ -2728,26 +2840,39 @@ func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, actor 
 			}
 			edges.Close()
 		}
+		// Record a tombstone (immutable versions still declare the binding) and
+		// drop the derived index rows so resolution fails closed and a queue
+		// consumer stops (ADR-156). Replacement UUIDs keep this tombstone.
+		if _, err := t.ExecContext(ctx,
+			`INSERT INTO revoked_resources(ns, kind, name, revoked_ms) VALUES(?,?,?,?)
+			 ON CONFLICT(ns, kind, name) DO UPDATE SET revoked_ms=excluded.revoked_ms`,
+			ns, kind, cleanupID, s.now().UnixMilli()); err != nil {
+			return err
+		}
+		if (kind == "d1" || kind == "r2") && cleanupID == name &&
+			legacyResourceScopeID(ns, kind, registered.Scope) != registered.Scope {
+			if _, err := t.ExecContext(ctx, `INSERT INTO revoked_resources(ns,kind,name,revoked_ms) VALUES(?,?,?,?)
+				ON CONFLICT(ns,kind,name) DO UPDATE SET revoked_ms=excluded.revoked_ms`,
+				ns, kind, registered.Scope, s.now().UnixMilli()); err != nil {
+				return err
+			}
+		}
 		if _, err := t.ExecContext(ctx,
 			`DELETE FROM resources WHERE ns=? AND kind=? AND name=?`, ns, kind, name); err != nil {
 			return err
 		}
-		// Record a tombstone (immutable versions still declare the binding) and
-		// drop the derived index rows so resolution fails closed and a queue
-		// consumer stops (ADR-156). Re-registering clears the tombstone.
-		if _, err := t.ExecContext(ctx,
-			`INSERT INTO revoked_resources(ns, kind, name, revoked_ms) VALUES(?,?,?,?)
-			 ON CONFLICT(ns, kind, name) DO UPDATE SET revoked_ms=excluded.revoked_ms`,
-			ns, kind, name, s.now().UnixMilli()); err != nil {
-			return err
-		}
-		if _, err := t.ExecContext(ctx,
+		if CellResourceKind(kind) && (kind == "d1" || cleanupID != name) {
+			if _, err := t.ExecContext(ctx, `DELETE FROM bindings WHERE ns=? AND type=?
+				AND (id=? OR (id=? AND id<>'') OR (id='' AND name=?))`, ns, kind, cleanupID, registered.Scope, cleanupID); err != nil {
+				return err
+			}
+		} else if _, err := t.ExecContext(ctx,
 			`DELETE FROM bindings WHERE ns=? AND type=? AND name=?`, ns, kind, name); err != nil {
 			return err
 		}
 		if (kind == "kv" || kind == "queue") && cleanupScope {
 			dlqs, _ := json.Marshal(deadLetters)
-			if _, err := t.ExecContext(ctx, `INSERT INTO resource_cleanups(ns,kind,name,job_id,data_scope,source_generation,dead_letters,state,requested_ms,updated_ms) VALUES(?,?,?,?,?,?,?,'pending',?,?) ON CONFLICT(ns,kind,name) DO UPDATE SET job_id=excluded.job_id,data_scope=excluded.data_scope,source_generation=excluded.source_generation,dead_letters=excluded.dead_letters,state='pending',requested_ms=excluded.requested_ms,updated_ms=excluded.updated_ms,attempts=0,last_error='',next_retry_ms=0,lease_token='',lease_until_ms=0`, ns, kind, name, newStorageID(), dataScope, generation, string(dlqs), s.now().UnixMilli(), s.now().UnixMilli()); err != nil {
+			if _, err := t.ExecContext(ctx, `INSERT INTO resource_cleanups(ns,kind,name,job_id,data_scope,source_generation,dead_letters,state,requested_ms,updated_ms) VALUES(?,?,?,?,?,?,?,'pending',?,?) ON CONFLICT(ns,kind,name) DO UPDATE SET job_id=excluded.job_id,data_scope=excluded.data_scope,source_generation=excluded.source_generation,dead_letters=excluded.dead_letters,state='pending',requested_ms=excluded.requested_ms,updated_ms=excluded.updated_ms,attempts=0,last_error='',next_retry_ms=0,lease_token='',lease_until_ms=0`, ns, kind, cleanupID, newStorageID(), dataScope, generation, string(dlqs), s.now().UnixMilli(), s.now().UnixMilli()); err != nil {
 				return err
 			}
 		}
@@ -2757,7 +2882,7 @@ func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, actor 
 		return ResourceCleanup{}, err
 	}
 	if kind == "kv" || kind == "queue" {
-		intent, err := s.ResourceCleanup(ctx, ns, kind, name)
+		intent, err := s.ResourceCleanup(ctx, ns, kind, cleanupID)
 		if !errors.Is(err, ErrNotFound) {
 			return intent, err
 		}

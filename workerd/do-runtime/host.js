@@ -26,9 +26,9 @@ import {
 } from "rpc-codec.js";
 import { startSpan, endSpan, flushSpans, traceparentForSpan, postTelemetry } from "telemetry.js";
 import { budgetErrorBody, checkedWorkerGet, workerLimits } from "budget.js";
-import { BINDING_INIT_SOURCE, CountLRU, cacheSource, sourceCache, quotaSource } from "lifecycle.js";
+import { BINDING_INIT_SOURCE, CountLRU, cacheSource, sourceCache, quotaSource, tenantModules } from "lifecycle.js";
 
-export { KV, D1Database, R2Bucket, QueueProducer, ServiceBinding, AI , DurableObjectNamespace, WorkflowBinding, Vectorize } from "bindings.js";
+export { KV, D1Database, R2Bucket, QueueProducer, ServiceBinding, AI, Images, DurableObjectNamespace, WorkflowBinding, Vectorize } from "bindings.js";
 export { TenantTail } from "log-tail.js";
 import { tailQuery, readLogCapture } from "log-tail.js";
 
@@ -685,7 +685,9 @@ async function connect(req, env, url, ticket) {
 // URLs/tokens remain in the trusted host and never enter dynamic WorkerCode.
 function platformConsts(spec) {
   const names = (kind) => Object.entries(spec || {}).filter(([, b]) => b && b.kind === kind).map(([n]) => n);
-  return `;const __cellhivePlatform = Object.freeze({ tracedBindings: ${JSON.stringify(Object.entries(spec || {}).filter(([, s]) => s.kind !== "hyperdrive").map(([name]) => name))}, kvBindings: ${JSON.stringify(names("kv"))}, d1Bindings: ${JSON.stringify(names("d1"))}, r2Bindings: ${JSON.stringify(names("r2"))}, doBindings: ${JSON.stringify(names("do"))} });\n`;
+  const imagesNames = names("images");
+  const images = imagesNames.length ? `, imagesBindings: ${JSON.stringify(imagesNames)}` : "";
+  return `;const __cellhivePlatform = Object.freeze({ tracedBindings: ${JSON.stringify(Object.entries(spec || {}).filter(([, s]) => s.kind !== "hyperdrive").map(([name]) => name))}, kvBindings: ${JSON.stringify(names("kv"))}, d1Bindings: ${JSON.stringify(names("d1"))}, r2Bindings: ${JSON.stringify(names("r2"))}${images}, doBindings: ${JSON.stringify(names("do"))} });\n`;
 }
 
 function buildFacetEnv(ctx, hostEnv, bs, spec) {
@@ -737,6 +739,8 @@ async function proxyConnect(env, address, req, url) {
     }
     const appAuthorization = req.headers.get("x-cellhive-app-authorization");
     if (appAuthorization !== null) headers.set("x-cellhive-app-authorization", appAuthorization);
+    const appPath = req.headers.get("x-cellhive-do-request-path");
+    if (appPath !== null) headers.set("x-cellhive-do-request-path", appPath);
     headers.set("authorization", (await internalHeaders(env.CELL_TOKEN)).authorization);
     headers.set("Upgrade", req.headers.get("Upgrade") || "websocket");
     headers.set("Connection", "Upgrade");
@@ -1065,6 +1069,7 @@ function renderFacetModule(classes) {
 // is tenant-visible.
 function tenantRequest(req) {
   const headers = new Headers(req.headers);
+  const path = headers.get("x-cellhive-do-request-path");
   const appAuthorization = headers.get("x-cellhive-app-authorization");
   headers.delete("authorization");
   if (appAuthorization !== null) headers.set("authorization", appAuthorization);
@@ -1076,7 +1081,7 @@ function tenantRequest(req) {
     init.body = req.body;
     init.duplex = "half";
   }
-  return new Request(req.url, init);
+  return new Request(path?.startsWith("/") ? "http://do" + path : req.url, init);
 }
 
 export class Host extends DurableObject {
@@ -1448,10 +1453,7 @@ export class Host extends DurableObject {
     const loaderId = `${spec.namespace}/${spec.worker}@${buildKey}`;
     let bundle = this.#bundles.get(spec.bundle_sha);
     if (bundle === undefined) {
-      const raw = await fetchBundle(this.env, spec.bundle_sha);
-      // Route the tenant's `cloudflare:workers` import to the platform base
-      // class that installs the alarm shim (ADR-079).
-      bundle = raw.replaceAll('"cloudflare:workers"', '"cellhive-do.js"').replaceAll("'cloudflare:workers'", "'cellhive-do.js'");
+      bundle = await fetchBundle(this.env, spec.bundle_sha);
       cacheSource(this.#bundles, spec.bundle_sha, bundle);
     }
     // Facet id is class-scoped within the host so distinct classes never collide.
@@ -1512,9 +1514,10 @@ export class Host extends DurableObject {
       const facetSrc = renderFacetModule(doClasses);
       const tailOn = policyLoaded && tailEnabled(this.env, spec.namespace, spec.worker);
       const facetMain = facetSrc ? "cellhive-facet.js" : "bindings-wrapper.js";
+      const buildPolicy = bs.bundle_sha === spec.bundle_sha ? bs : spec;
       const workerCode = {
-        compatibilityDate: spec.compat_date || "2026-06-15",
-        compatibilityFlags: [...new Set([...(spec.compat_flags || []).filter(f => f !== "no_nodejs_als"), "nodejs_als"])],
+        compatibilityDate: buildPolicy.compat_date || "2026-06-15",
+        compatibilityFlags: [...new Set([...(buildPolicy.compat_flags || []).filter(f => f !== "no_nodejs_als"), "nodejs_als"])],
         limits: workerLimits(spec.limits),
         // Keep the lifecycle entrypoint alongside the DO exports so the host
         // can retire the loaded Worker after its last facet is released.
@@ -1528,7 +1531,13 @@ export class Host extends DurableObject {
             // remain in the host worker (ADR-186).
             "bindings-wrapper.js": platformConsts(bs.bindings) + this.env.BINDINGS_WRAPPER_SRC,
             "__cellhive-bindings.js": platformConsts(bs.bindings) + BINDING_INIT_SOURCE,
-            "tenant.js": bundle,
+            // Apply the alarm base-class import rewrite to each decoded
+            // module so the artifact envelope remains intact.
+            ...tenantModules(bundle, false, (code, name) => {
+              const base = (name ? "../".repeat(name.split("/").length) : "") + "cellhive-do.js";
+              return code.replaceAll('"cloudflare:workers"', JSON.stringify(base))
+                .replaceAll("'cloudflare:workers'", JSON.stringify(base));
+            }),
             "cellhive-do.js": this.env.CELLHIVE_DO_SRC,
             "facades.js": this.env.FACADES_SRC,
             "rpc-codec.js": this.env.RPC_CODEC_SRC,
@@ -1548,6 +1557,7 @@ export class Host extends DurableObject {
       const cls = loaded.getDurableObjectClass(spec.class, {
         props: {
           namespace: spec.namespace, worker: spec.worker, class: spec.class, shard: spec.shard,
+          cellObjectID: spec.id,
           alarmBridge: this.ctx.exports.AlarmScheduler({ props: {
             namespace: spec.namespace, worker: spec.worker, class: spec.class,
             shard: spec.shard, id: spec.id, storage_class: spec.storage_class, storage_id: spec.storage_id,

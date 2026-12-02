@@ -2,6 +2,8 @@
 
 目标：让用户沿用 Workers 编程模型；原版 Wrangler 可使用 `wrangler.jsonc`/`wrangler.toml`，Go 版 `cellhive deploy --config` 当前解析 JSONC/JSON，本地打包并发布到 CellHive 平台，**绝不触碰 Cloudflare**。
 
+Wrangler 的并发静态资源上传逐文件记录收据。发布 Worker 时校验完整清单并封存，再登记版本。多模块 ESM 上传按原路径保存模块，在 Worker 和 DO 中加载。
+
 ## 三板斧
 
 1. **配置解析**：Go CLI 解析 `wrangler.jsonc`/`.json`，应用环境覆盖与兼容校验，再映射到平台元数据；原版 Wrangler 和 Bun dev CLI 可读取 TOML；
@@ -36,8 +38,9 @@
 | 路由 | `workers_dev` `route`/`routes` `custom_domain` `preview_urls` | `workers_dev` → `<ns>.<domain>/<worker>/`；自定义域/routes 可选映射到 Traefik host 路由（由 user-runtime 解析 ns/worker），否则拒绝；`preview_urls` 拒绝 |
 | 观测/限制 | `observability` `logpush` `limits` `tail_consumers` | `limits.cpu_ms` 与 `limits.subrequests` 接受正整数并保存在版本；`cpu_ms` 当前不执行 CPU 限额（ADR-213）。其余字段部分映射或拒绝 |
 | 环境 | `env.<name>` | 每环境独立 app/namespace |
-| 自动 provisioning | 无 id 自动创建资源 | **拒绝**；生产资源先通过 Wrangler 资源命令显式创建，再把返回 ID 写入配置；部署不会隐式创建资源 |
-| 不支持 | `ai_search*` `dispatch_namespaces` `secrets_store_secrets` `send_email` `browser` `images` `containers` `flagship` `pipelines` `vpc` `placement` `site` | 显式拒绝 + 错误码 |
+| 自动 provisioning | Wrangler 部署时查找、继承或创建资源 | CellHive 原生部署要求资源已登记。D1 省略 `database_id` 时可用 `database_name` 查已有库。原版 Wrangler 可能在上传前另发资源创建请求，兼容上传入口也会登记随 Worker 声明的 Workflow |
+| Images | `images.binding` | 支持 Go user-runtime 的图片变换、叠图、文字和 CellHive 托管。详见 [Bindings](bindings.md) |
+| 不支持 | `ai_search*` `dispatch_namespaces` `secrets_store_secrets` `send_email` `browser` `containers` `flagship` `pipelines` `vpc` `placement` `site` | 显式拒绝 + 错误码 |
 | `vectorize` | **支持**（ADR-158）：`vectorize[{binding,index_name}]` → 注册资源（kind `vectorize`，配置 dims/metric）；`cellhive wrangler vectorize ...` 前缀透传原生命令；原版 Wrangler API 已提供 V2 `create/list/get/delete/info`，其余原版 Vectorize 数据面命令尚未对齐。原生 `--deprecated-v1` 接受但按 V2 处理，无 V1 兼容模式 |
 
 ## `cellhive wrangler` 前缀（ADR-138）
@@ -92,8 +95,31 @@
   ```
   `account_id` 由 `authorizeNS` 校验；`/accounts`、`/memberships` 只返回允许的 namespace。不接受静态 admin token、OIDC 或旧 `cellhive_ns` claims；签名 key 本身不是 Bearer 凭据，JWT 到期前须刷新。Wrangler 4 的 `assets` binding 已接受（4.133 的 metadata 常把绑定名只放在 `bindings` 里、省略 `assets.config.binding`，服务端会采用该绑定名）；assets-only 和重复部署继承 active asset token 也已覆盖；`wrangler pages` 仍然不支持。
 - **CF-API 错误码**：真实 multipart 解析失败仍为 `invalid_multipart`；未知 binding type 为 `unsupported_binding`；assets binding 缺 `assets.config.binding` 或名字不一致为 `invalid_binding`；超出单文件限制为 `payload_too_large`。错误 message 带类型/名字，便于 Wrangler 透出。
-- **原版 Wrangler API 资源语义**：管理员兼容端点同时提供 KV/D1/R2/Queues 的 create/list/delete（分别映射到 `storage/kv/namespaces`、`d1/database`、`r2/buckets`、`queues`），以及 Workflow 的 create/list/get/delete。Worker 版本 list/get、Cron schedules、secret get 也已覆盖。Workflow 的 `concurrency.limit`、`schedules`、`default_retention.success_retention/error_retention` 会持久化并执行；`limits` 仍显式拒绝。Assets 使用 Wrangler 的 `assets-upload-session` + JWT 单文件或 multipart bulk 上传协议，上传内容进入版本资产 token。资源端点只登记 CellHive 资源，不改变“资源先创建、部署引用 ID”的控制面约束；绑定 ID 与资源登记名均可用于部署校验。Secrets 和 Workers routes 也提供 Cloudflare 形状的 CRUD。
+- **原版 Wrangler API 资源语义**：管理员兼容端点同时提供 KV/D1/R2/Queues 的 create/list/delete（分别映射到 `storage/kv/namespaces`、`d1/database`、`r2/buckets`、`queues`），以及 Workflow 的 create/list/get/delete。Worker 版本 list/get、Cron schedules、secret get 也已覆盖。Workflow 的 `concurrency.limit`、`schedules`、`default_retention.success_retention/error_retention` 会持久化并执行；`limits` 仍显式拒绝。Assets 使用 Wrangler 的 `assets-upload-session` + JWT 单文件或 multipart bulk 上传协议，上传内容进入版本资产 token。Secrets 和 Workers routes 也提供 Cloudflare 形状的 CRUD。
 - **兼容边界**：复杂多模块上传、官方 Wrangler 的本地 dev/login 及未列出的 Cloudflare 专有资源 API 不属于当前兼容端点；`wrangler deploy` 已可返回发布成功，但 CLI 显示的 `Current Version ID` 仍可能为 `null`（`versions list` 有真实版本）。账号发现、Worker 删除、版本查询与按版本发布已提供；tail 有短期 session 和 WebSocket 日志推送。Workflow/Queue/Vectorize/Hyperdrive 的命令级边界见上文和兼容矩阵。
+
+### 资源名称与 ID
+
+D1、KV、Queue、R2、Workflow 和 Vectorize 新建资源时分配无前缀的 UUID v4。控制 cell 的 `resources.id` 保存固定 ID，`resources.name` 保存显示名，`resources.scope` 保存物理 scope。同一 namespace 和 kind 内，显示名在有效登记中唯一。删除后可用同名创建新资源，新资源获得独立 ID 和 scope。升级时将存量空 ID 回填为原注册名，原有 scope 和引用继续有效。
+
+| 资源 | Wrangler 配置 | Cloudflare 兼容 REST 资源路径 |
+|---|---|---|
+| D1 | `database_id` 用数据库 ID，`database_name` 填显示名 | `/d1/database/{database_id}` 用创建或列表返回的 `uuid` |
+| KV | `kv_namespaces[].id` 用 namespace ID | `/storage/kv/namespaces/{namespace_id}` 用创建或列表返回的 `id` |
+| Queue | `queues.producers[].queue`、`queues.consumers[].queue` 和 `dead_letter_queue` 用队列名 | `/queues/{queue_id}` 用创建或列表返回的 `queue_id` |
+| R2 | `bucket_name` 用桶名 | `/r2/buckets/{bucket_name}` 用桶名 |
+| Workflow | `workflows[].name` 用 Workflow 名 | `/workflows/{workflow_name}` 用 Workflow 名 |
+| Vectorize | `index_name` 用索引名 | `/vectorize/v2/indexes/{index_name}` 用索引名 |
+
+显式填写 D1 的 `database_id` 时，CellHive 在当前 namespace 的 D1 登记中按 ID 精确查找。即使 `database_name` 填 `a`，只要 `database_id` 是库 `b` 的有效 ID，绑定就指向 `b`。无效或已撤销的 ID 会使发布失败。Worker 内通过 `binding` 指定的变量访问数据库。兼容上传接口还接受旧 `id` 字段，同时发送 `database_id` 和 `id` 时，两者必须相同。
+
+`cellhive deploy --config` 省略 `database_id` 时会用 `database_name` 查已有登记，查不到就报错。原版 Wrangler 省略 ID 时可能先检查已有绑定、按名称查库，或发起资源创建，再上传 Worker。[Cloudflare Wrangler 自动创建资源](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning)
+
+按名称发布时，绑定、Queue 消费者和 DLQ 引用会解析到当时在册的 ID。后续按名称发起的新操作会选中同名新资源。已发布的绑定、已撤销的 ID 和待执行的清理任务保持原目标。旧 Worker 要切换到同名新资源，需要重新发布。
+
+原生 Queue CLI 中，`queue status` 和 `queue replay-dlq` 接受名称或 ID，`queue delete` 默认按名称查找，并支持 `--id`。当前 `queue stats` 接受显示名称或 ID，`queue consumer` 和 `queue purge` 使用资源 ID。存量队列的 ID 可能恰好等于旧名称，重建后按 ID 操作需要使用新 ID。KV/Queue 清理重试使用旧资源 ID。 KV、D1、R2 和 Vectorize 的删除子命令也支持 `--id`。Vectorize 查询、写入、统计、ANN 和元数据索引命令会先解析当前注册名称，再以固定 ID 请求目标索引。 原生 KV、D1、Queue、R2 和 Workflow 统计按显示名称查询当前资源。统计 API 的 `resource_id` 指定固定代际，优先于名称。
+
+D1 的 prepared statement 和 batch 项各接受一条 SQLite 语句，包括带内部语句分隔符的 `CREATE TRIGGER … BEGIN … END`。脚本执行沿用单个宿主事务，SQL 授权仍由 D1 连接执行。
 
 ## `compatibility_flags` authority（ADR-153/186）
 
@@ -137,7 +163,7 @@ Next/OpenNext、SvelteKit、Astro、Nuxt(nitro)、Qwik、SolidStart 等通常自
 - 提供自带 `cellhive dev`：**Bun CLI + Miniflare**（真实 workerd + 本地模拟绑定），不需要 Docker/云 bucket，dev 机器零 Go 进程（ADR-065）；
 - 版本 pin：Miniflare 自带 workerd override 到平台 pinned 版本；
 - 预览/环境选择与 `env.*` 对齐；
-- deploy 有**服务端功能/兼容性拦截**（支持矩阵；`images/ai/browser/...` 拒绝），dev/CLI 提前警告；
+- deploy 有**服务端功能/兼容性拦截**（支持矩阵；未实现的 binding 拒绝），dev/CLI 提前警告；
 - 完整设计（进程模型/版本 pin/契约对拍/用户代码兼容/CLI/差异/验收）见 [`dev-mode.md`](./dev-mode.md)。
 
 ## Pin 与契约测试
@@ -156,7 +182,7 @@ Next/OpenNext、SvelteKit、Astro、Nuxt(nitro)、Qwik、SolidStart 等通常自
 
 - SSR：继承 workerd 生态，但平台必须**开启 `nodejs_compat`（含 v2）**并补齐资产管道；
 - `nodejs_compat` 默认在 compatibility date ≥ 2026-08-04 时启用；需要关闭的 worker 须同时设 `no_nodejs_compat` 与 `no_nodejs_compat_v2`；
-- 不支持：Python Workers、Cache API、Browser Rendering、Email Workers 等（与 workerd 暴露面一致）；Vectorize/Hyperdrive 由平台自实现（ADR-158/129）。
+- Python Workers、Browser Rendering 和 Email Workers 暂不支持。带 Images 绑定的 HTTP Worker 提供本地 `caches.default` 子集。Vectorize 和 Hyperdrive 由平台实现（ADR-158/129）。
 
 _最后更新：2026-09-18_
 

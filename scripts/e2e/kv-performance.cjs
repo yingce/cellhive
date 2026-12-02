@@ -21,7 +21,7 @@ async function measure(layer, mode, concurrency, n, round, label='warm') {
       const i=index++;
       const base=layer==='worker'?process.env.PERF_RUNTIME:layer==='forwarded'?process.env.PERF_PEER:process.env.PERF_AGENT;
       const path=layer!=='worker'?`/v1/kv/${mode}?ns=${encodeURIComponent(process.env.PERF_NS)}&key=k${i%32}`:`/${mode}?key=k${i%32}`;
-      const headers=layer!=='worker'?{authorization:'Bearer '+token('scope',{ns:process.env.PERF_NS,kind:'kv',name:'KV'})}:{host:process.env.PERF_HOST};
+      const headers=layer!=='worker'?{authorization:'Bearer '+token('scope',{ns:process.env.PERF_NS,kind:'kv',name:process.env.PERF_KV_ID})}:{host:process.env.PERF_HOST};
       const trace=crypto.randomBytes(16).toString('hex');
       if(process.env.PERF_TRACE || process.env.PERF_TAIL_DIAG) headers.traceparent=`00-${trace}-${crypto.randomBytes(8).toString('hex')}-01`;
       if(mode==='put') headers['content-length']=Buffer.byteLength(value);
@@ -63,7 +63,7 @@ async function commitCounts() {
 (async()=>{
   await measure('direct','put',1,1,0,'first-write');
   if(process.env.PERF_PEER) {
-    const resolution=JSON.parse(await read(process.env.PERF_AGENT+'/v1/internal/resolve?scope='+encodeURIComponent(process.env.PERF_NS+'/__kv__/KV'),{authorization:'Bearer '+token('internal')}));
+    const resolution=JSON.parse(await read(process.env.PERF_AGENT+'/v1/internal/resolve?scope='+encodeURIComponent(process.env.PERF_NS+'/__kv__/'+process.env.PERF_KV_ID),{authorization:'Bearer '+token('internal')}));
     if(!resolution.owned) throw new Error('initial node did not own KV cell');
     console.log(JSON.stringify({event:'owner-verified',owner:resolution.owner,entry:process.env.PERF_AGENT,peer:process.env.PERF_PEER}));
     let ready=false;

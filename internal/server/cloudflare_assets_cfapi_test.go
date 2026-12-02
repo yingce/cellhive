@@ -2,15 +2,68 @@ package server
 
 import (
 	"bytes"
-	"cellhive/internal/bearertoken"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"strings"
 	"testing"
 	"time"
+
+	"cellhive/internal/artifacts"
+	"cellhive/internal/bearertoken"
 )
+
+func TestCloudflareMultipartPreservesModuleGraph(t *testing.T) {
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	if err := form.WriteField("metadata", `{"main_module":"entry.mjs"}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []struct{ name, kind, content string }{
+		{"entry.mjs", "application/javascript+module", `export { default } from "./chunks/feature.mjs";`},
+		{"chunks/feature.mjs", "application/javascript+module", `export default {};`},
+		{"other/feature.mjs", "application/javascript+module", `export const other = true;`},
+		{"entry.mjs.map", "application/source-map", "{}"},
+	} {
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", `form-data; name="`+part.name+`"; filename="`+part.name+`"`)
+		h.Set("Content-Type", part.kind)
+		w, err := form.CreatePart(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(part.content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPut, "/scripts/api", &body)
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	_, data, err := parseCloudflareWorkerMultipart(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, ok := bytes.CutPrefix(data, []byte("// cellhive multipart bundle v1\n"))
+	if !ok {
+		t.Fatal("expected a multipart bundle")
+	}
+	var got struct {
+		Main    string            `json:"main"`
+		Modules map[string]string `json:"modules"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Main != "entry.mjs" || len(got.Modules) != 3 ||
+		got.Modules["chunks/feature.mjs"] != "export default {};" ||
+		got.Modules["other/feature.mjs"] != "export const other = true;" {
+		t.Fatalf("multipart bundle = %+v", got)
+	}
+}
 
 func cfUploadMetadata(t *testing.T, s *Server, metadata string, includeModule bool) *httptest.ResponseRecorder {
 	t.Helper()
@@ -31,19 +84,21 @@ func cfUploadMetadata(t *testing.T, s *Server, metadata string, includeModule bo
 	return rr
 }
 
-func seedAssets(t *testing.T, s *Server, ns, worker, token string) {
+func seedAssets(t *testing.T, s *Server, ns, worker string) string {
 	t.Helper()
 	st := s.artifactStore()
 	if st == nil {
 		t.Fatal("artifact store unavailable")
 	}
 	manifest := []byte(`{"index.html":{"hash":"h1","size":5}}`)
+	token := artifacts.Hash(manifest)
 	if _, err := st.PutAssetAt(t.Context(), ns, worker, token, wranglerManifestPath, manifest); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.PutAssetAt(t.Context(), ns, worker, token, "index.html", []byte("hello")); err != nil {
 		t.Fatal(err)
 	}
+	return token
 }
 
 func TestCloudflareAssetsBindingDeploys(t *testing.T) {
@@ -51,8 +106,7 @@ func TestCloudflareAssetsBindingDeploys(t *testing.T) {
 	if _, err := s.Control.CreateApp(t.Context(), "acme", "test"); err != nil {
 		t.Fatal(err)
 	}
-	const token = "asset-token"
-	seedAssets(t, s, "acme", "api", token)
+	token := seedAssets(t, s, "acme", "api")
 	jwt, err := s.signAssetsClaim(wranglerAssetsClaim{NS: "acme", Worker: "api", Token: token, Exp: time.Now().Add(time.Hour).Unix(), IssuedAt: time.Now().Unix(), Subject: "test", ParentIssuer: "token/admin"})
 	if err != nil {
 		t.Fatal(err)
@@ -93,8 +147,7 @@ func TestCloudflareAssetsOnlyDeploys(t *testing.T) {
 	if _, err := s.Control.CreateApp(t.Context(), "acme", "test"); err != nil {
 		t.Fatal(err)
 	}
-	const token = "asset-only"
-	seedAssets(t, s, "acme", "api", token)
+	token := seedAssets(t, s, "acme", "api")
 	jwt, err := s.signAssetsClaim(wranglerAssetsClaim{NS: "acme", Worker: "api", Token: token, Exp: time.Now().Add(time.Hour).Unix(), IssuedAt: time.Now().Unix(), Subject: "test", ParentIssuer: "token/admin"})
 	if err != nil {
 		t.Fatal(err)

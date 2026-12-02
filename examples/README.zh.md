@@ -1,6 +1,6 @@
 # CellHive 示例
 
-大多数目录是单 Worker 小项目（`index.js` + `wrangler.jsonc`）；`assets` 与 `react-static` 是 assets-only，`services` 与 `worker-rpc` 包含多个 Worker 子目录。示例既是**用法文档**，也是**兼容性对拍**：都能通过 CellHive 的生产部署链路，也能用开发 CLI（Miniflare）本地跑。`services` 展示 service binding 的 fetch + 入口类 RPC；`worker-rpc` 专门展示 native JSRPC 的结构化克隆边界。
+大多数目录是单 Worker 小项目（`index.js` + `wrangler.jsonc`）；`assets` 与 `react-static` 是 assets-only，`services` 与 `worker-rpc` 包含多个 Worker 子目录。示例既是**用法文档**，也是**兼容性对拍**：使用 CellHive 部署链路运行。开发 CLI（Miniflare）支持部分示例，Images 示例使用真实 user-runtime 和 cell-agent。`services` 展示 service binding 的 fetch + 入口类 RPC；`worker-rpc` 专门展示 native JSRPC 的结构化克隆边界。
 
 > 示例是演示，不是生产产物。配置里的 `compatibility_date` 取 `2026-01-01`（≤ 平台上限）。
 
@@ -19,7 +19,7 @@ bun run src/index.ts dev ../examples/kv
 
 ### B. 生产链路（真实 cell-agent + workerd）
 
-CellHive **不做自动 provisioning**：binding 名必须等于已登记的资源名，先建资源再 deploy。
+CellHive **不自动创建资源**，先登记资源再部署。KV 和 D1 示例分别把创建返回的 `id` 填到 `kv_namespaces[].id` 和 `d1_databases[].database_id`。Worker 的 binding 名继续使用 `KV` 和 `DB`。
 
 ```bash
 export CELLHIVE_ADMIN_URL=http://127.0.0.1:8082
@@ -38,7 +38,7 @@ cellhive workflow create demo report-builder
 cellhive vectorize create demo VEC --dimensions 3 --metric cosine
 cellhive resource create demo hyperdrive HYDR --connection-string 'postgres://user:pass@host:5432/db'
 
-# 部署（worker 名取自 wrangler.jsonc 的 name）
+# 把 KV 的 UUID 填入 examples/kv/wrangler.jsonc 后部署
 cellhive deploy demo - --config examples/kv/wrangler.jsonc
 cellhive domain add demo kv.example.test
 cellhive route add demo kv.example.test kv
@@ -53,6 +53,7 @@ cellhive route add demo kv.example.test kv
 | KV | [`kv`](./kv) | 配置、会话、小对象、TTL、metadata | `kv KV` | `PUT /k`、`GET /k`、`DELETE /k` |
 | D1 | [`d1`](./d1) | 关系型数据、SQL 查询、用户/业务表 | `d1 DB` | `POST /` 插入；`GET /` 查询 |
 | R2 | [`r2`](./r2) | 图片/文件上传、对象存储、下载、metadata | `r2 FILES` | `PUT /k`、`HEAD /k`、`GET /k`、`GET /` |
+| Images | [`images`](./images) | 缩图、叠图、文字、托管上传与删除 | — | `POST /transform`；`POST /images` 后 `DELETE /images/ID` |
 | Queues | [`queues`](./queues) | 异步任务、削峰、后台处理、重试/DLQ | `queue JOBS`、`queue DLQ` | `GET /?n=1`，查看 consumer 日志 |
 | Cron | [`cron`](./cron) | 定时清理、报表、巡检 | — | 等待 `scheduled` 触发（示例为每分钟） |
 | Durable Object + SQLite | [`do-counter`](./do-counter) | 按房间/用户串行状态、计数器、会话 | — | `GET /?name=a` |
@@ -105,6 +106,7 @@ cellhive route add demo kv.example.test kv
 | KV | `kv` | `internal/cellstore/`、`internal/server/`（`/v1/kv/*`）、`workerd/platform/bindings.js` | [`bindings.md`](../docs/bindings.md)、[`modules/bindings.md`](../docs/modules/bindings.md) |
 | D1 | `d1` | `internal/d1/`、`internal/server/`（`/v1/d1/*`） | 同上 |
 | R2 | `r2` | `internal/r2/`、`internal/server/r2.go` | 同上 |
+| Images | `images` | `internal/userruntime/images.go`、`internal/server/images_hosted.go` | [`bindings.md`](../docs/bindings.md#images本地实现) |
 | Queues | `queues` | `internal/queue/`、`internal/dispatch/`、`workerd/user-runtime/queue-wrapper.js` | [`timers-and-dispatch.md`](../docs/timers-and-dispatch.md) |
 | Cron | `cron` | `internal/cron/`、`internal/timer/` | 同上 |
 | Durable Objects（storage/alarm/WS/路由） | `do-counter`、`do-alarm`、`do-websocket`、`router`、`async` | `internal/doruntime/`、`workerd/do-runtime/{host.js,cellhive-do.js}` | [`durable-objects.md`](../docs/durable-objects.md)、[`modules/do-runtime.md`](../docs/modules/do-runtime.md) |
@@ -125,4 +127,4 @@ cellhive route add demo kv.example.test kv
 - 兼容矩阵（Supported / Partial / Rejected）：[`docs/compatibility-matrix.md`](../docs/compatibility-matrix.md)
 - 贡献者阅读路径：[`docs/contributing.md`](../docs/contributing.md)
 
-_最后更新：2026-10-15_
+_最后更新：2026-12-01_

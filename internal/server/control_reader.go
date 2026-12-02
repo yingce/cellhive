@@ -1,19 +1,21 @@
 package server
 
 import (
-	"cellhive/internal/bucket"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
+	"cellhive/internal/bucket"
 	"cellhive/internal/cell"
 	"cellhive/internal/control"
 	"cellhive/internal/owner"
+	"cellhive/internal/ownerclient"
 	"cellhive/internal/queue"
 )
 
@@ -21,11 +23,12 @@ import (
 // It never claims ownership, refreshes local SQLite files, or serves a stale
 // local fallback. Successful view caching belongs to the scheduling caller.
 type ControlReader struct {
-	s          *Server
-	mu         sync.Mutex
-	calls      map[controlReadQuery]*controlReadCall
-	authority  string
-	generation uint64
+	s                   *Server
+	mu                  sync.Mutex
+	calls               map[controlReadQuery]*controlReadCall
+	authority           string
+	generation          uint64
+	legacyResourceOwner cell.Owner
 }
 
 type controlReadQuery struct {
@@ -101,6 +104,24 @@ func (r *ControlReader) ResourcesByKindWithAuthority(ctx context.Context, kind s
 	key, err := r.read(ctx, controlReadQuery{Op: "resources", Kind: kind}, &out, false)
 	return out, key, err
 }
+func (r *ControlReader) ResourceByName(ctx context.Context, ns, kind, name string) (control.Resource, error) {
+	var out control.Resource
+	_, err := r.read(ctx, controlReadQuery{Op: "resource-name", Namespace: ns, Kind: kind, Name: name}, &out, true)
+	return out, err
+}
+
+func (r *ControlReader) ResourceByID(ctx context.Context, ns, kind, id string) (control.Resource, error) {
+	var out control.Resource
+	_, err := r.read(ctx, controlReadQuery{Op: "resource-id", Namespace: ns, Kind: kind, Name: id}, &out, true)
+	return out, err
+}
+
+func (r *ControlReader) AppActive(ctx context.Context, ns string) (bool, error) {
+	var active bool
+	_, err := r.read(ctx, controlReadQuery{Op: "app-active", Namespace: ns}, &active, true)
+	return active, err
+}
+
 func (r *ControlReader) ResourceConfig(ctx context.Context, ns, kind, name string) ([]byte, error) {
 	var out []byte
 	_, err := r.read(ctx, controlReadQuery{Op: "config", Namespace: ns, Kind: kind, Name: name}, &out, true)
@@ -146,7 +167,7 @@ func (r *ControlReader) QueueConsumer(ctx context.Context, ns, id string) (queue
 		if target.Namespace != ns {
 			continue
 		}
-		sc, err := control.QueueResourceScope(resources, ns, target.Queue)
+		sc, displayName, err := control.QueueResource(resources, ns, target.Queue)
 		if err != nil || sc.ID != id {
 			continue
 		}
@@ -158,7 +179,7 @@ func (r *ControlReader) QueueConsumer(ctx context.Context, ns, id string) (queue
 			}
 			dest = dlq.ID
 		}
-		return target.ResolvedRef(sc, dest), true, nil
+		return target.ResolvedRef(sc, dest, displayName), true, nil
 	}
 	return queue.Ref{}, false, nil
 }
@@ -283,7 +304,17 @@ func (r *ControlReader) load(ctx context.Context, q controlReadQuery) (value con
 			if before.Address == "" {
 				return value, owner.ErrNotOwner
 			}
-			err = r.s.cleanupRPC(ctx, before.Address, "/v1/internal/control/read", q, &result)
+			resourceLookup := q.Op == "resource-name" || q.Op == "resource-id"
+			r.mu.Lock()
+			legacy := resourceLookup && sameCleanupControlOwner(before, r.legacyResourceOwner)
+			r.mu.Unlock()
+			if !legacy {
+				err = r.s.cleanupRPC(ctx, before.Address, "/v1/internal/control/read", q, &result)
+				legacy = resourceLookup && unsupportedControlRead(err)
+			}
+			if legacy {
+				result, err = r.readLegacyResource(ctx, before, q)
+			}
 			if err != nil {
 				return value, err
 			}
@@ -293,6 +324,11 @@ func (r *ControlReader) load(ctx context.Context, q controlReadQuery) (value con
 			}
 			if !sameCleanupControlOwner(before, after) || !sameCleanupControlOwner(before, result.Owner) {
 				return value, owner.ErrNotOwner
+			}
+			if legacy {
+				r.mu.Lock()
+				r.legacyResourceOwner = before
+				r.mu.Unlock()
 			}
 		}
 	}
@@ -304,6 +340,82 @@ func (r *ControlReader) load(ctx context.Context, q controlReadQuery) (value con
 	}
 	value.data = result.Data
 	return value, nil
+}
+
+func unsupportedControlRead(err error) bool {
+	var rpc *cleanupRPCError
+	if !errors.As(err, &rpc) || rpc.status != http.StatusServiceUnavailable {
+		return false
+	}
+	var detail struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	return json.Unmarshal(rpc.body, &detail) == nil && detail.Error == "control_read_unavailable" &&
+		detail.Message == "unsupported background control read"
+}
+
+// The legacy list contains only registry rows, unlike binding authorization's
+// lookup which can also resolve declarations from a deployed version. The
+// caller verifies that this same authority still owns control after the read.
+func (r *ControlReader) readLegacyResource(ctx context.Context, authority cell.Owner, q controlReadQuery) (controlReadReply, error) {
+	if !control.CellResourceKind(q.Kind) || q.Namespace == "" || q.Name == "" {
+		return controlReadReply{}, control.ErrNotFound
+	}
+	query := url.Values{"namespace": {q.Namespace}}
+	target := ownerclient.OwnerURL(ownerclient.Hint{Address: authority.Address}) + "/v1/" + q.Kind + "/resources?" + query.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return controlReadReply{}, err
+	}
+	if err := r.s.setInternalAuthorization(req, "internal"); err != nil {
+		return controlReadReply{}, err
+	}
+	client := r.s.ForwardClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return controlReadReply{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return controlReadReply{}, fmt.Errorf("legacy control registry returned %d", resp.StatusCode)
+	}
+	const maxLegacyRegistryBytes = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxLegacyRegistryBytes+1))
+	if err != nil {
+		return controlReadReply{}, err
+	}
+	if len(raw) > maxLegacyRegistryBytes {
+		return controlReadReply{}, errors.New("legacy control registry response too large")
+	}
+	var listed struct {
+		Namespace string                `json:"namespace"`
+		Kind      string                `json:"kind"`
+		Resources []control.ResourceRef `json:"resources"`
+	}
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		return controlReadReply{}, err
+	}
+	if listed.Namespace != q.Namespace || listed.Kind != q.Kind || listed.Resources == nil {
+		return controlReadReply{}, errors.New("legacy control registry returned a different identity")
+	}
+	for _, entry := range listed.Resources {
+		if entry.Namespace != q.Namespace || entry.Kind != q.Kind {
+			return controlReadReply{}, errors.New("legacy control registry returned a different resource identity")
+		}
+		id := entry.ID
+		if id == "" {
+			id = entry.Name
+		}
+		if (q.Op == "resource-name" && entry.Name == q.Name) || (q.Op == "resource-id" && id == q.Name) {
+			body, err := json.Marshal(control.Resource{ID: id, Name: entry.Name, Kind: entry.Kind, Scope: entry.Scope})
+			return controlReadReply{Owner: authority, Data: body}, err
+		}
+	}
+	return controlReadReply{Owner: authority, NotFound: true}, nil
 }
 
 func (s *Server) readLocalControl(ctx context.Context, q controlReadQuery) (controlReadReply, error) {
@@ -357,10 +469,16 @@ func (s *Server) readLocalControlOwned(ctx context.Context, q controlReadQuery, 
 		}
 	case q.Op == "projection":
 		value, err = s.Control.Projection(ctx)
+	case q.Op == "app-active" && q.Namespace != "":
+		value, err = s.Control.AppActive(ctx, q.Namespace)
 	case q.Op == "resources" && q.Kind == "queue":
 		value, err = s.Control.ResourcesByKind(ctx, q.Kind)
-	case q.Op == "config" && q.Kind == "workflow" && q.Namespace != "":
-		value, err = s.Control.ResourceConfig(ctx, q.Namespace, q.Kind, q.Name)
+	case q.Op == "resource-name" && control.CellResourceKind(q.Kind) && q.Namespace != "" && q.Name != "":
+		value, err = s.Control.GetResource(ctx, q.Namespace, q.Kind, q.Name)
+	case q.Op == "resource-id" && control.CellResourceKind(q.Kind) && q.Namespace != "" && q.Name != "":
+		value, err = s.Control.ResourceByID(ctx, q.Namespace, q.Kind, q.Name)
+	case q.Op == "config" && (q.Kind == "workflow" || q.Kind == "vectorize") && q.Namespace != "":
+		value, err = s.Control.ResourceConfigByID(ctx, q.Namespace, q.Kind, q.Name)
 	case q.Op == "binding" && q.Kind == "queue" && q.Namespace != "" && q.Name != "":
 		var exists bool
 		_, exists, err = s.Control.Binding(ctx, q.Namespace, q.Kind, q.Name)

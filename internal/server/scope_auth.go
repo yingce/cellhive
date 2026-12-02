@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"cellhive/internal/bearertoken"
+	"cellhive/internal/control"
 	"cellhive/internal/scopedtoken"
 )
 
@@ -89,6 +90,12 @@ func (s *Server) authorizeBinding(w http.ResponseWriter, r *http.Request, kind s
 		var cerr error
 		if claims.Worker != "" || claims.Version != 0 {
 			ok, cerr = s.pinnedBindingAllowed(r.Context(), claims, false)
+		} else if control.CellResourceKind(kind) && kind != "kv" {
+			id := claims.Name
+			if claims.Resource != "" {
+				id = claims.Resource
+			}
+			ok, resolved, cerr = s.bindingInfo(r.Context(), claims.Namespace, kind, id)
 		} else if claims.Resource != "" {
 			// Resource is a signed, immutable routing claim. The loader issued
 			// it after resolving the binding; avoid a control-cell lookup on
