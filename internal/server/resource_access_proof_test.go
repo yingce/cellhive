@@ -1,16 +1,69 @@
 package server
 
 import (
-	"cellhive/internal/cell"
-	"cellhive/internal/lease"
-	"cellhive/internal/scopedtoken"
 	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"cellhive/internal/bearertoken"
+	"cellhive/internal/cell"
+	"cellhive/internal/control"
+	"cellhive/internal/lease"
+	"cellhive/internal/scopedtoken"
 )
+
+func TestKVAdmissionRejectsFailedScopeResolution(t *testing.T) {
+	dir := t.TempDir()
+	_, authority, _ := newControlForwardServer(t, dir, "control")
+	data, _, _ := newControlForwardServer(t, dir, "data")
+	var reads atomic.Int32
+	controlHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/control/binding" {
+			http.NotFound(w, r)
+			return
+		}
+		if reads.Add(1) == 1 {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": "acme/__kv__/physical"})
+	}))
+	t.Cleanup(controlHTTP.Close)
+	authority.Advertise = controlHTTP.URL
+	if _, err := authority.Claim(t.Context(), control.Scope(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	scope := cell.Scope{Namespace: "acme", Class: "__kv__", ID: "physical"}
+	if err := data.resourceReplica().BlockResource(t.Context(), scope, "retirement-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	token := rawIssuerJWT(t, data, "issuer/acme", "issuer/acme",
+		bearertoken.Claims{Type: "binding", Namespace: "acme", Kind: "kv", Name: "CACHE"})
+	handler := data.scopeAuth("kv")(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("request reached the handler without passing retirement checks")
+		w.WriteHeader(http.StatusNoContent)
+	})
+	for _, want := range []struct {
+		status int
+		code   string
+		reads  int32
+	}{
+		{http.StatusInternalServerError, "kv_scope_failed", 1},
+		{http.StatusForbidden, "resource_deleted", 2},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/kv/list?ns=acme", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		if got := reads.Load(); rr.Code != want.status || !strings.Contains(rr.Body.String(), want.code) || got != want.reads {
+			t.Fatalf("status=%d body=%q lookups=%d, want status=%d error=%s lookups=%d", rr.Code, rr.Body, got, want.status, want.code, want.reads)
+		}
+	}
+}
 
 func newResourceProofServer(t *testing.T) (*Server, cell.Scope, *lease.Manager, string) {
 	t.Helper()

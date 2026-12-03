@@ -38,22 +38,23 @@ func TestDelayedTransferRejectsDeletedSourceIncarnationAtReceiver(t *testing.T) 
 	if rejected.Code < 400 {
 		t.Fatalf("late transfer accepted after delete: %d %s", rejected.Code, rejected.Body.String())
 	}
-	if _, err := s.Control.CreateResource(ctx, "acme", "queue", "Q", queue.Scope("acme", "Q").String(), "ops"); err != nil {
+	replacement, err := s.Control.CreateCellResource(ctx, "acme", "queue", "Q", nil, "ops")
+	if err != nil {
 		t.Fatal(err)
 	}
 	rejected = do(t, s.Handler(), http.MethodPost, "/v1/internal/queue/transfer?ns=acme&queue=D", "tok", raw)
 	if rejected.Code < 400 {
 		t.Fatalf("predecessor accepted after recreation: %d %s", rejected.Code, rejected.Body.String())
 	}
-	if _, err := s.Queue.Send(ctx, "acme", "Q", []byte("new"), "text", 0, ""); err != nil {
+	if _, err := s.Queue.Send(ctx, "acme", replacement.ID, []byte("new"), "text", 0, ""); err != nil {
 		t.Fatal(err)
 	}
-	current, err := s.Queue.Claim(ctx, "acme", "Q", 1, 1000)
+	current, err := s.Queue.Claim(ctx, "acme", replacement.ID, 1, 1000)
 	if err != nil || len(current) != 1 {
 		t.Fatal(err)
 	}
-	if current[0].SourceGeneration == old[0].SourceGeneration {
-		t.Fatal("new producer did not capture incarnation")
+	if current[0].SourceQueue != replacement.ID || current[0].SourceQueue == old[0].SourceQueue {
+		t.Fatalf("new producer retained the predecessor identity: old %q, new %q", old[0].SourceQueue, current[0].SourceQueue)
 	}
 	raw, _ = json.Marshal(current[0])
 	accepted := do(t, s.Handler(), http.MethodPost, "/v1/internal/queue/transfer?ns=acme&queue=D", "tok", raw)

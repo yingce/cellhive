@@ -1080,11 +1080,15 @@ func TestResourceRevoke(t *testing.T) {
 	if err := s.FinishResourceCleanup(ctx, job, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateResource(ctx, "acme", "kv", "KV", "acme/__kv__/main", "ops"); err != nil {
+	replacement, err := s.CreateCellResource(ctx, "acme", "kv", "KV", nil, "ops")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := s.HasBinding(ctx, "acme", "kv", "KV"); err != nil || !ok {
-		t.Fatalf("HasBinding after re-register = %v, %v; want true", ok, err)
+	if ok, err := s.HasBinding(ctx, "acme", "kv", "KV"); err != nil || ok {
+		t.Fatalf("recreation revived the deleted binding: %v %v", ok, err)
+	}
+	if ok, err := s.HasBinding(ctx, "acme", "kv", replacement.ID); err != nil || !ok {
+		t.Fatalf("new ID cannot be bound: %v %v", ok, err)
 	}
 }
 

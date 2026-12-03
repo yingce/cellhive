@@ -117,10 +117,15 @@ func TestKVResourceDeleteReleasesLocalAndAuthoritativeData(t *testing.T) {
 	if blocked, err := s.resourceReplica().ResourceBlocked(ctx, sc); err != nil || !blocked {
 		t.Fatalf("deleted scope not blocked: %v %v", blocked, err)
 	}
-	if _, err := s.Control.CreateResource(ctx, "acme", "kv", "CACHE", sc.String(), "ops"); err != nil {
+	successor, err := s.Control.CreateCellResource(ctx, "acme", "kv", "CACHE", nil, "ops")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if blocked, err := s.resourceReplica().ResourceBlocked(ctx, sc); err != nil || blocked {
+	next, err := cell.ParseScope(successor.Scope)
+	if err != nil || next == sc {
+		t.Fatalf("recreation reused the retired scope: %+v %v", successor, err)
+	}
+	if blocked, err := s.resourceReplica().ResourceBlocked(ctx, next); err != nil || blocked {
 		t.Fatalf("new incarnation cannot activate: %v %v", blocked, err)
 	}
 }
@@ -175,11 +180,15 @@ func TestQueueDeletionCleansOwnDataAndSourceDeadLettersOnly(t *testing.T) {
 	if err != nil || len(remaining) != 1 || string(remaining[0].Body) != "independent" {
 		t.Fatalf("unrelated dead letters removed/source letters retained: %+v %v", remaining, err)
 	}
-	if _, err := s.Control.CreateResource(ctx, "acme", "queue", "jobs", queue.Scope("acme", "jobs").String(), "ops"); err != nil {
+	replacement, err := s.Control.CreateCellResource(ctx, "acme", "queue", "jobs", nil, "ops")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Queue.Send(ctx, "acme", "jobs", []byte("new incarnation"), "text", 0, ""); err != nil {
+	if _, err := s.Queue.Send(ctx, "acme", replacement.ID, []byte("new incarnation"), "text", 0, ""); err != nil {
 		t.Fatalf("recreated queue cannot initialize fresh data: %v", err)
+	}
+	if _, err := s.Control.Deploy(ctx, "acme", "web", control.DeploySpec{BundleSHA: "replacement", Consumers: []control.Consumer{{Queue: replacement.ID, DeadLetterQueue: "dlq"}}}, "ops"); err != nil {
+		t.Fatal(err)
 	}
 	if err := s.Queue.Purge(ctx, "acme", "dlq"); err != nil {
 		t.Fatal(err)
@@ -321,7 +330,12 @@ func TestCompletedCleanupSweepsLateOldEpochButKeepsSuccessor(t *testing.T) {
 	if err := s.ResourceCleanupPass(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Control.CreateResource(ctx, "acme", "queue", "jobs", sc.String(), "ops"); err != nil {
+	job, err := s.Control.ResourceCleanup(ctx, "acme", "queue", "jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model a legacy scope reopened before fixed resource IDs were introduced.
+	if err := s.resourceReplica().AllowResource(ctx, sc, job.JobID); err != nil {
 		t.Fatal(err)
 	}
 	// Model a different node's bucket Put that passed its preflight before the
@@ -407,7 +421,7 @@ func TestOfflineLocalFileIsNotTrustedForUnownedOrNewerOwner(t *testing.T) {
 	}
 }
 
-func TestCleanedPhysicalScopeCanActivateUnderDifferentName(t *testing.T) {
+func TestResourceRegistrationDoesNotReopenRetiredScope(t *testing.T) {
 	s := newDomainServer(t)
 	ctx := t.Context()
 	sc := cell.Scope{Namespace: "acme", Class: "__kv__", ID: "physical"}
@@ -418,11 +432,14 @@ func TestCleanedPhysicalScopeCanActivateUnderDifferentName(t *testing.T) {
 	if err := s.ResourceCleanupPass(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Control.CreateResource(ctx, "acme", "kv", "B", sc.String(), "ops"); err != nil {
-		t.Fatal(err)
+	if _, err := s.Control.CreateResource(ctx, "acme", "kv", "B", sc.String(), "ops"); !errors.Is(err, control.ErrInvalidResourceScope) {
+		t.Fatalf("registration accepted the retired scope: %v", err)
 	}
-	if err := s.PrepareResourceAccess(ctx, sc); err != nil {
-		t.Fatalf("new resource name is permanently blocked: %v", err)
+	if _, err := s.Control.GetResource(ctx, "acme", "kv", "B"); !errors.Is(err, control.ErrNotFound) {
+		t.Fatalf("rejected registration left metadata: %v", err)
+	}
+	if err := s.PrepareResourceAccess(ctx, sc); !errors.Is(err, replica.ErrResourceDeleted) {
+		t.Fatalf("registering a different name reopened the retired scope: %v", err)
 	}
 }
 

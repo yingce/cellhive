@@ -6,7 +6,6 @@ import (
 	"cellhive/internal/telemetry"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -128,33 +127,6 @@ func (s *Server) BeginResourceRequest(ctx context.Context, sc cell.Scope) (func(
 		return s.Store.BeginRequestContext(ctx, sc.String())
 	}
 	return s.Store.BeginResourceRequest(ctx, sc, func() (string, error) { return s.resourceReplica().ResourceGeneration(ctx, sc) })
-}
-func (s *Server) activateResource(ctx context.Context, ns, kind, name string) error {
-	if kind != "kv" && kind != "queue" {
-		return nil
-	}
-	resource, err := s.Control.GetResource(ctx, ns, kind, name)
-	if err != nil {
-		return err
-	}
-	activeScope, err := control.ResourceDataScope(ns, kind, name, resource.Scope)
-	if err != nil {
-		// Existing registry validation permits inert cross-scope declarations;
-		// data-plane resolution still rejects them. They cannot be reactivated.
-		return nil
-	}
-	r, err := s.Control.ResourceRetirement(ctx, activeScope.String())
-	if errors.Is(err, control.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	sc, err := cell.ParseScope(r.DataScope)
-	if err != nil {
-		return err
-	}
-	return s.resourceReplica().AllowResource(ctx, sc, r.JobID)
 }
 func (s *Server) revokeResource(ctx context.Context, ns, kind, name string, j control.ResourceCleanup) error {
 	if kind != "kv" && kind != "queue" {

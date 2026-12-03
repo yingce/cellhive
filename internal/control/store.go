@@ -66,10 +66,9 @@ type Store struct {
 	// Set only by fault tests to stop after all deploy rows are
 	// written but before Cell.Tx commits them.
 	onDeployBeforeCommit func()
-	// Lifecycle hooks run after the metadata transaction but before its caller
+	// OnResourceRevoked runs after the metadata transaction but before its caller
 	// acknowledges it. Coordination failures must be returned to the caller.
-	OnResourceActivated func(context.Context, string, string, string) error
-	OnResourceRevoked   func(context.Context, string, string, string, ResourceCleanup) error
+	OnResourceRevoked func(context.Context, string, string, string, ResourceCleanup) error
 	// BeforeResourceRevoked proves committed KV/queue intent before external
 	// coordination, including direct DeleteResource callers. Runs without resourceMu.
 	BeforeResourceRevoked func(context.Context, string) error
@@ -902,6 +901,18 @@ func (s *Store) CreateResourceWithConfig(ctx context.Context, ns, kind, name, sc
 			if count > 0 {
 				return ErrCleanupPending
 			}
+			if physicalKey != "" {
+				var retired bool
+				if err := t.QueryRowContext(ctx, `SELECT EXISTS (
+					SELECT 1 FROM resource_retirements WHERE data_scope=?
+					AND NOT EXISTS (SELECT 1 FROM resources WHERE ns=? AND kind=? AND name=? AND scope=?)
+				)`, physicalKey, ns, kind, name, scope).Scan(&retired); err != nil {
+					return err
+				}
+				if retired {
+					return ErrInvalidResourceScope
+				}
+			}
 		}
 		if _, err := t.ExecContext(ctx,
 			`DELETE FROM revoked_resources WHERE ns=? AND kind=? AND name=?`, ns, kind, name); err != nil {
@@ -917,9 +928,6 @@ func (s *Store) CreateResourceWithConfig(ctx context.Context, ns, kind, name, sc
 		}
 		return txAudit(ctx, t, ns, actor, "resource.create", kind+"/"+name)
 	})
-	if err == nil && s.OnResourceActivated != nil {
-		err = s.OnResourceActivated(ctx, ns, kind, name)
-	}
 	return r, err
 }
 

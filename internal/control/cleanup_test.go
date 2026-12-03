@@ -75,16 +75,17 @@ func TestResourceCleanupSnapshotRetryAndStaleLease(t *testing.T) {
 	if err := s.FinishResourceCleanup(ctx, fresh, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateResource(ctx, "acme", "kv", "CACHE", "acme/__kv__/physical", "ops"); err != nil {
+	replacement, err := s.CreateCellResource(ctx, "acme", "kv", "CACHE", nil, "ops")
+	if err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Second)
 	if err := s.DeleteResource(ctx, "acme", "kv", "CACHE", "ops"); err != nil {
 		t.Fatal(err)
 	}
-	newest, _ := s.ResourceCleanup(ctx, "acme", "kv", "CACHE")
-	if newest.JobID == j.JobID {
-		t.Fatal("new incarnation reused old job")
+	newest, err := s.ResourceCleanup(ctx, "acme", "kv", replacement.ID)
+	if err != nil || newest.JobID == j.JobID || newest.DataScope != replacement.Scope {
+		t.Fatalf("unexpected cleanup for replacement: %+v %v", newest, err)
 	}
 	if err := s.FinishResourceCleanup(ctx, fresh, nil); !errors.Is(err, ErrCleanupStale) {
 		t.Fatal("old job can complete new incarnation")

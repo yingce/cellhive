@@ -182,7 +182,9 @@ func (s *Store) CreateCellResourceWithScope(ctx context.Context, ns, kind, name,
 				    (id=? OR scope=? OR scope=?)
 				UNION ALL
 				SELECT 1 FROM revoked_resources WHERE ns=? AND kind=? AND name=?
-			)`, ns, kind, id, scope, id, ns, kind, id).Scan(&taken); err != nil {
+				UNION ALL
+				SELECT 1 FROM resource_retirements WHERE data_scope=?
+			)`, ns, kind, id, scope, id, ns, kind, id, scope).Scan(&taken); err != nil {
 				return err
 			}
 			if taken {

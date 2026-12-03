@@ -13,14 +13,21 @@ import (
 
 func TestProductionRetirementReclaimsGatesAcrossRecreation(t *testing.T) {
 	s := newDomainServer(t)
-	sc := cell.Scope{Namespace: "acme", Class: "__kv__", ID: "physical"}
 	if _, err := s.Control.CreateApp(t.Context(), "acme", "test"); err != nil {
 		t.Fatal(err)
 	}
 	var old resourceRetirementRequest
 	for cycle := 0; cycle < 5; cycle++ {
-		if _, err := s.Control.CreateResource(t.Context(), "acme", "kv", "CACHE", sc.String(), "test"); err != nil {
+		resource, err := s.Control.CreateCellResource(t.Context(), "acme", "kv", "CACHE", nil, "test")
+		if err != nil {
 			t.Fatal(err)
+		}
+		sc, err := cell.ParseScope(resource.Scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cycle > 0 && old.Job.DataScope == sc.String() {
+			t.Fatal("recreation reused the retired scope")
 		}
 		if err := s.PrepareResourceAccess(t.Context(), sc); err != nil {
 			t.Fatal(err)
@@ -63,7 +70,7 @@ func TestProductionRetirementReclaimsGatesAcrossRecreation(t *testing.T) {
 		if n, _ := s.Store.ResourceRetirementStats(); n != 1 {
 			t.Fatalf("prepared gates=%d", n)
 		}
-		job, err := s.Control.ResourceCleanup(t.Context(), "acme", "kv", "CACHE")
+		job, err := s.Control.ResourceCleanup(t.Context(), "acme", "kv", resource.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -82,7 +89,7 @@ func TestProductionRetirementReclaimsGatesAcrossRecreation(t *testing.T) {
 		if err := s.ResourceCleanupPass(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		job, err = s.Control.ResourceCleanup(t.Context(), "acme", "kv", "CACHE")
+		job, err = s.Control.ResourceCleanup(t.Context(), "acme", "kv", resource.ID)
 		if err != nil || job.State != "complete" {
 			t.Fatalf("cleanup %+v %v", job, err)
 		}

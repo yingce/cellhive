@@ -281,7 +281,6 @@ func New(d Deps) *Server {
 		}
 	}
 	if d.Control != nil && d.Bucket != nil {
-		d.Control.OnResourceActivated = s.activateResource
 		d.Control.OnResourceRevoked = s.revokeResource
 		d.Control.ResourceGeneration = s.resourceReplica().ResourceGeneration
 	}
