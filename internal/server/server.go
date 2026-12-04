@@ -182,26 +182,28 @@ type Server struct {
 	adminBuilds   atomic.Int32
 
 	// Observability (ADR-165).
-	proofByNS     sync.Map // ns -> *proofHist (ADR-179)
-	ensureByNS    sync.Map // ns -> *proofHist for capture.Ensure (ADR-272)
-	ensureModes   sync.Map // "ns|mode" -> *atomic.Int64 (ADR-272)
-	bindingCalls  sync.Map // "ns|kind|outcome" -> *atomic.Int64 (ADR-179)
-	nsMu          sync.Mutex
-	nsSeen        map[string]struct{} // bounded ns label values (ADR-179)
-	projRev       atomic.Int64
-	peerRecvBytes atomic.Int64
-	logFanMu      sync.Mutex
-	logFan        map[string]time.Time // ns/worker -> last peer fan-out
-	runtimeLogMu  sync.Mutex
-	runtimeLogs   map[string]*runtimeLogSource // registered workerd service URLs
-	importMu      sync.Mutex
-	d1Imports     map[string]*cloudflareD1Import
-	exportMu      sync.Mutex
-	d1Exports     map[string]*cloudflareD1Export
-	commits       atomic.Uint64
-	commitModes   sync.Map // mode -> *atomic.Uint64
-	followerCount atomic.Int64
-	readyFlag     atomic.Bool
+	proofByNS            sync.Map // ns -> *proofHist (ADR-179)
+	ensureByNS           sync.Map // ns -> *proofHist for capture.Ensure (ADR-272)
+	ensureModes          sync.Map // "ns|mode" -> *atomic.Int64 (ADR-272)
+	bindingCalls         sync.Map // "ns|kind|outcome" -> *atomic.Int64 (ADR-179)
+	nsMu                 sync.Mutex
+	nsSeen               map[string]struct{} // bounded ns label values (ADR-179)
+	projRev              atomic.Int64
+	peerRecvBytes        atomic.Int64
+	peerCapacityRejects  atomic.Uint64
+	peerCapacityWarnedAt atomic.Int64
+	logFanMu             sync.Mutex
+	logFan               map[string]time.Time // ns/worker -> last peer fan-out
+	runtimeLogMu         sync.Mutex
+	runtimeLogs          map[string]*runtimeLogSource // registered workerd service URLs
+	importMu             sync.Mutex
+	d1Imports            map[string]*cloudflareD1Import
+	exportMu             sync.Mutex
+	d1Exports            map[string]*cloudflareD1Export
+	commits              atomic.Uint64
+	commitModes          sync.Map // mode -> *atomic.Uint64
+	followerCount        atomic.Int64
+	readyFlag            atomic.Bool
 
 	// ProxySQL reconciles Hyperdrive origins when CELLHIVE_PROXYSQL_ADMIN is set.
 	ProxySQL *proxysql.Sync
@@ -1011,6 +1013,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeFmt(w, "cellhive_replication_bytes_total{kind=\"shipped\"} %d\n", shipped)
 	writeFmt(w, "cellhive_replication_bytes_total{kind=\"received\"} %d\n", s.peerRecvBytes.Load())
+	writeFmt(w, "# TYPE cellhive_peer_session_capacity_rejections_total counter\n")
+	writeFmt(w, "cellhive_peer_session_capacity_rejections_total %d\n", s.peerCapacityRejects.Load())
 	// Timer dispatch outcomes (ADR-166).
 	if fs := timer.FireStats(); len(fs) > 0 {
 		keys := make([]string, 0, len(fs))
@@ -2059,6 +2063,7 @@ func (s *Server) handlePeerAppend(w http.ResponseWriter, r *http.Request) {
 	}
 	p, _, err := s.Spool.AppendBatchSession(r.Context(), r.Header.Get("x-cellhive-owner-session"), sc, epoch, [][]byte{seg})
 	if err != nil {
+		s.reportPeerCapacity(r, sc, epoch, 1, err)
 		writeErr(w, http.StatusBadRequest, "spool_failed", err.Error())
 		return
 	}
@@ -2117,6 +2122,7 @@ func (s *Server) handlePeerAppendBatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if _, _, err := s.Spool.AppendBatchSession(r.Context(), r.Header.Get("x-cellhive-owner-session"), sc, epoch, segments); err != nil {
+		s.reportPeerCapacity(r, sc, epoch, 1, err)
 		writeErr(w, http.StatusBadRequest, "spool_failed", err.Error())
 		return
 	}
@@ -2184,6 +2190,7 @@ func (s *Server) handlePeerStream(w http.ResponseWriter, r *http.Request) {
 		}
 		ack := byte(1)
 		if err != nil {
+			s.reportPeerCapacity(r, frames[0].Scope, frames[0].Epoch, len(frames), err)
 			ack = 0
 		} else {
 			s.peerRecvBytes.Add(int64(n))
@@ -2196,6 +2203,20 @@ func (s *Server) handlePeerStream(w http.ResponseWriter, r *http.Request) {
 		if err := rw.Flush(); err != nil {
 			return
 		}
+	}
+}
+
+func (s *Server) reportPeerCapacity(r *http.Request, firstScope cell.Scope, firstEpoch uint64, frames int, err error) {
+	if !errors.Is(err, peer.ErrSessionCapacity) {
+		return
+	}
+	s.peerCapacityRejects.Add(uint64(frames))
+	now := time.Now().Unix()
+	last := s.peerCapacityWarnedAt.Load()
+	if s.Log != nil && now-last >= 60 && s.peerCapacityWarnedAt.CompareAndSwap(last, now) {
+		s.Log.Warn("peer session append rejected", "reason", "session_capacity",
+			"session", r.Header.Get("x-cellhive-owner-session"), "first_scope", firstScope.String(),
+			"first_epoch", firstEpoch, "frames", frames, "err", err)
 	}
 }
 

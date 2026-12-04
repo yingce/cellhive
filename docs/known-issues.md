@@ -360,3 +360,7 @@ Tail 引用残留与 ring 共享预算、R2 平台 JS 全量缓冲、共享 trac
 
 - D1 PITR 为本地实验，尚未部署。30 天限制可见恢复点，归档物理 GC 仍待实现。启用后的 D1 暂缓在线 epoch 回收及显式 LTX 删除，存储随写入增长。PITR 默认开启，可通过 `CELLHIVE_D1_PITR=0` 关闭。归档状态无法验证时，在线 GC 暂缓删除，业务冷启动可继续。真实 COS/OSS、大库内存与吞吐、恢复上传后的孤立目标清理仍待验收。
 - DO PITR 实验阶段提供按实例归档、书签和 SQLite 导出。物理归档 GC、同一 DO ID 原地回退、alarm 重建、workerd 书签接口及真实云桶验收待实现或验证。
+
+## 2026-12-04 SG 单条 LTX 缺链耗尽共享副本日志
+
+SG follower 持续报告 TXID 5 缺少完整前序，随后活跃文件触及 512 MiB 容量保护，影响同一 owner session 的多个 scope。只读核验定位到 `vwork-sg-rid-smoke-432e4dd26e48/__queue__/6aaf8082-7d7e-472a-81ab-12dc8ab58dec` 的 epoch 1。COS 仅有 TXID 5–6，保全的旧日志含 TXID 2–6。DRAMA epoch 15 的桶链规划成功。ADR-314 在本地增加错误定位、已验证前缀回收和有界物理日志切换。生产补链、旧日志回收和线上写入验收仍待完成。

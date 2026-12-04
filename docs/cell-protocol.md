@@ -424,3 +424,8 @@ sealed tail 仅缓存服务端已经校验过的 sequence/offset，after、seale
 已获得的节点租约一旦跨过实际发布期限，该 session 不可逆失效；迟到的写成功不能复活。续租 ETag CAS 防止旧进程覆盖替代进程；独立 watchdog 在失租或冲突后立即退出，不执行已失去权限的交接。新进程通过持久 instance 锁、新 session 和既有启动恢复重新进入服务。安全余量内但尚未真正过期的续租允许恢复健康。
 
 活跃 follower 会话的已回收前缀记录原始序号和字节位置。live scope 分页可越过已覆盖前缀；sealed tail 在请求游标落后时先返回显式 bucket-covered 检查点，再继续逐序号读取后缀。只有完整桶端恢复证明或对应代次已被权威退役才能回收。本地 spool 确认不能用作回收证明。
+
+
+副本追加预计超过 512 MiB 时，follower 可以保留原日志并在同一 owner session 下启用新文件。两个文件共享连续的绝对序号和恢复游标，各自受 512 MiB 上限约束。前一代仍待验证而新文件再次达到上限时，follower 拒绝超额写入，记录 `session_capacity` 告警并累加 `cellhive_peer_session_capacity_rejections_total`。现有 fleet ACK 仍须等待写入和 fsync。
+
+单个 scope/epoch 的桶证明失败时，只回收错误记录之前连续、有证明的完整上传组。已有封存和上传检查点的会话如果发生过切换，回收可延迟至剩余记录都有桶恢复链及内容证明。物理切换的本地磁盘格式需要支持 ADR-314 的 follower 读取，跨节点的恢复接口沿用原协议。

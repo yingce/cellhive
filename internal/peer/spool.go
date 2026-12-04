@@ -23,12 +23,17 @@ import (
 // framed ([u32 len][bytes]) into this single file so a whole batch costs one
 // fsync instead of one per segment.
 const (
-	logName        = "segments.log"
-	sessionLogName = "fragments.log"
-	sealName       = "sealed"
+	logName            = "segments.log"
+	sessionLogName     = "fragments.log"
+	previousLogName    = "fragments.previous"
+	reclaimPendingName = "reclaim-pending"
+	sealName           = "sealed"
 )
 
-var ErrSessionSealed = errors.New("peer: follower session sealed")
+var (
+	ErrSessionSealed   = errors.New("peer: follower session sealed")
+	ErrSessionCapacity = errors.New("peer: follower session capacity")
+)
 
 // SessionFragment is one durable, monotonically sequenced follower batch.
 type SessionFragment struct {
@@ -45,7 +50,8 @@ type SessionFragment struct {
 // owner waits on before acknowledging. Grouped appends (AppendBatch) pay a
 // single fsync for the whole batch.
 type Spool struct {
-	Dir string
+	Dir             string
+	maxSessionBytes int64
 
 	// dirLocks provides per-directory mutexes so different (scope,epoch) can
 	// append concurrently. Value type: *sync.Mutex.
@@ -85,10 +91,13 @@ type sessionTailCursor struct {
 }
 
 type sessionLog struct {
-	tail   *sessionTailCursor
-	loaded bool
-	last   uint64
-	size   int64
+	reclaimPending bool
+	prefix         logPrefix
+	id             string
+	tail           *sessionTailCursor
+	loaded         bool
+	last           uint64
+	size           int64
 }
 
 // NewSpool creates a spool rooted at dir.
@@ -96,7 +105,7 @@ func NewSpool(dir string) (*Spool, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	return &Spool{Dir: dir, syncDir: syncDir}, nil
+	return &Spool{Dir: dir, maxSessionBytes: sessionLimit, syncDir: syncDir}, nil
 }
 
 // dirMu returns the per-directory mutex for the given directory, creating it
@@ -208,13 +217,11 @@ func (s *Spool) AppendSessionGroup(_ context.Context, session string, appends []
 	stateValue, _ := s.sessionLogs.LoadOrStore(dir, &sessionLog{})
 	state := stateValue.(*sessionLog)
 	path := filepath.Join(dir, sessionLogName)
+	state.id = session
 	if !state.loaded {
-		last, size, err := loadSessionState(dir)
-		if err != nil {
+		if err := loadSessionState(dir, state); err != nil {
 			return nil, err
 		}
-		state.last, state.size = last, size
-		state.loaded = true
 	}
 	seqs := make([]uint64, len(appends))
 	var records []byte
@@ -223,8 +230,14 @@ func (s *Spool) AppendSessionGroup(_ context.Context, session string, appends []
 		seqs[i] = seq
 		records = append(records, encodeSessionRecord(seq, item.Scope.String(), item.Epoch, item.Segments)...)
 	}
-	if state.size+int64(len(records)) > sessionLimit {
-		return nil, fmt.Errorf("spool: active session exceeds %d bytes", sessionLimit)
+	if state.size+int64(len(records)) > s.maxSessionBytes {
+		if state.prefix.rolled || state.last == 0 || state.size > s.maxSessionBytes || prefixSize+int64(len(records)) > s.maxSessionBytes {
+			return nil, fmt.Errorf("%w: active=%d append=%d limit=%d previous_pending=%t",
+				ErrSessionCapacity, state.size, len(records), s.maxSessionBytes, state.prefix.rolled)
+		}
+		if err := s.rollSessionLog(dir, state); err != nil {
+			return nil, fmt.Errorf("%w: rollover failed: %w", ErrSessionCapacity, err)
+		}
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -331,7 +344,50 @@ func scanOpenSessionState(f *os.File) (uint64, int64, error) {
 	}
 }
 
-func loadSessionState(dir string) (uint64, int64, error) {
+func loadSessionState(dir string, state *sessionLog) error {
+	path := filepath.Join(dir, sessionLogName)
+	last, size, err := loadSessionRecords(dir)
+	if err != nil {
+		return err
+	}
+	var p logPrefix
+	if size > 0 {
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		p, _, err = logStart(f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		if p.rolled {
+			log, err := openSessionLog(dir)
+			if err != nil {
+				return err
+			}
+			// Check that the predecessor's last record reaches the rotation
+			// boundary before permitting any new acknowledgments.
+			prevLast, prevSize, err := scanOpenSessionState(log.previous)
+			log.Close()
+			if err != nil {
+				return err
+			}
+			if prevLast != p.seq || prevSize != log.previousSize {
+				return fmt.Errorf("spool: incomplete rollover predecessor")
+			}
+		}
+	}
+	pending, err := sessionMarkerExists(dir, reclaimPendingName)
+	if err != nil {
+		return err
+	}
+	state.reclaimPending = pending
+	state.last, state.size, state.prefix, state.loaded = last, size, p, true
+	return nil
+}
+
+func loadSessionRecords(dir string) (uint64, int64, error) {
 	path := filepath.Join(dir, sessionLogName)
 	last, size, err := scanSessionState(path)
 	if err != nil || size != 0 {
@@ -431,13 +487,11 @@ func (s *Spool) Seal(session string) (uint64, error) {
 	}
 	stateValue, _ := s.sessionLogs.LoadOrStore(dir, &sessionLog{})
 	state := stateValue.(*sessionLog)
+	state.id = session
 	if !state.loaded {
-		last, size, err := loadSessionState(dir)
-		if err != nil {
+		if err := loadSessionState(dir, state); err != nil {
 			return 0, err
 		}
-		state.last, state.size = last, size
-		state.loaded = true
 	}
 	final := state.last
 	markerData := []byte(strconv.FormatUint(final, 10))
@@ -497,16 +551,15 @@ func (s *Spool) Head(session string) (uint64, error) {
 	if cached, ok := s.sessionLogs.Load(dir); ok && cached.(*sessionLog).loaded {
 		return cached.(*sessionLog).last, nil
 	}
-	f, err := os.Open(filepath.Join(dir, sessionLogName))
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, fmt.Errorf("spool: active session log missing: %w", err)
-	}
-	if err != nil {
+	state := &sessionLog{id: session}
+	if err := loadSessionState(dir, state); err != nil {
 		return 0, err
 	}
-	defer f.Close()
-	last, _, err := scanOpenSessionState(f)
-	return last, err
+	if state.size == 0 {
+		return 0, fmt.Errorf("spool: active session log missing: %w", os.ErrNotExist)
+	}
+	s.sessionLogs.Store(dir, state)
+	return state.last, nil
 }
 
 // TailScopePage streams an active session from a byte offset and returns only
@@ -516,7 +569,7 @@ func (s *Spool) TailScopePage(session, scope string, after, final uint64, offset
 	mu := s.sessionMu(session)
 	mu.Lock()
 	defer mu.Unlock()
-	f, err := os.Open(filepath.Join(s.sessionDir(session), sessionLogName))
+	f, err := openSessionLog(s.sessionDir(session))
 	if err != nil {
 		return nil, after, offset, err
 	}
@@ -617,7 +670,7 @@ func (s *Spool) tailPage(session string, after uint64, maxFragments, maxBytes in
 			return nil, err
 		}
 	}
-	f, err := os.Open(filepath.Join(dir, sessionLogName))
+	f, err := openSessionLog(dir)
 	if errors.Is(err, os.ErrNotExist) && allowOpen {
 		return nil, nil
 	}
@@ -625,7 +678,7 @@ func (s *Spool) tailPage(session string, after uint64, maxFragments, maxBytes in
 		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
+	info, err := f.active.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -677,7 +730,7 @@ func (s *Spool) tailPage(session string, after uint64, maxFragments, maxBytes in
 		if n < 18 || seq != sequence+1 {
 			return nil, fmt.Errorf("spool: session tail gap at %d got %d", sequence, seq)
 		}
-		if int64(n)-8 > info.Size()-offset-12 {
+		if int64(n)-8 > f.Size()-offset-12 {
 			return nil, fmt.Errorf("spool: incomplete session frame at %d", seq)
 		}
 		offset += int64(n) + 4
@@ -726,10 +779,52 @@ func (s *Spool) Reclaim(session string) error {
 	if _, err := os.Stat(filepath.Join(dir, sealName)); err != nil {
 		return err
 	}
+	v, _ := s.sessionLogs.LoadOrStore(dir, &sessionLog{id: session})
+	state := v.(*sessionLog)
+	if !state.loaded {
+		if err := loadSessionState(dir, state); err != nil {
+			return err
+		}
+	}
+	if state.prefix.rolled || state.reclaimPending && state.size > prefixSize {
+		// The coordinator has checkpointed upload. Keep the previous file
+		// until bucket proof also shows its frames are actually restorable.
+		path := filepath.Join(dir, reclaimPendingName)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		if err = f.Sync(); err != nil {
+			f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		state.reclaimPending = true
+		return s.syncSessionLogDir(dir)
+	}
+	return s.reclaimSessionLogs(dir)
+}
+
+func (s *Spool) reclaimSessionLogs(dir string) error {
+	// A prior rewrite can become durable before its predecessor is removed.
+	if err := s.syncSessionLogDir(dir); err != nil {
+		return err
+	}
 	if err := os.Remove(filepath.Join(dir, sessionLogName)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	if err := os.Remove(filepath.Join(dir, previousLogName)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if err := os.RemoveAll(filepath.Join(dir, "fragments")); err != nil {
+		return err
+	}
+	if err := s.syncDir(dir); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(dir, reclaimPendingName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	s.sessionLogs.Delete(dir)

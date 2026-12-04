@@ -22,15 +22,20 @@ const sessionCompactAt = 64 << 20
 const sessionLimit = 512 << 20
 const prefixSize = 56
 const prefixMagic = "CHPF\x00\x00\x00\x01"
+const rolloverMagic = "CHPF\x00\x00\x00\x02"
 
 type logPrefix struct {
 	seq    uint64
 	offset int64
+	rolled bool
 }
 
 func (p logPrefix) header(dir string) []byte {
 	b := make([]byte, prefixSize)
 	copy(b, prefixMagic)
+	if p.rolled {
+		copy(b, rolloverMagic)
+	}
 	binary.BigEndian.PutUint64(b[8:], p.seq)
 	binary.BigEndian.PutUint64(b[16:], uint64(p.offset))
 	sum := sha256.Sum256(append([]byte(filepath.Base(dir)), b[:24]...))
@@ -40,7 +45,13 @@ func (p logPrefix) header(dir string) []byte {
 
 // logStart leaves the file positioned at the first retained record. Old logs
 // have neither a header nor a discarded prefix.
-func logStart(f *os.File) (logPrefix, int64, error) {
+type sessionReader interface {
+	io.ReadSeeker
+	io.ReaderAt
+	Name() string
+}
+
+func logStart(f sessionReader) (logPrefix, int64, error) {
 	var p logPrefix
 	var b [prefixSize]byte
 	n, err := f.ReadAt(b[:], 0)
@@ -50,9 +61,10 @@ func logStart(f *os.File) (logPrefix, int64, error) {
 	if n > 0 && n < len(prefixMagic) && bytes.Equal(b[:n], []byte(prefixMagic[:n])) {
 		return p, 0, fmt.Errorf("spool: truncated prefix checkpoint")
 	}
-	if n < 8 || string(b[:8]) != prefixMagic {
+	if n < 8 || (string(b[:8]) != prefixMagic && string(b[:8]) != rolloverMagic) {
 		return p, 0, nil
 	}
+	p.rolled = string(b[:8]) == rolloverMagic
 	p.seq = binary.BigEndian.Uint64(b[8:])
 	p.offset = int64(binary.BigEndian.Uint64(b[16:]))
 	if n != prefixSize || p.seq == 0 || p.offset <= 0 || !bytes.Equal(b[:], p.header(filepath.Dir(f.Name()))) {
@@ -90,6 +102,14 @@ func (s *Spool) discoverLargeSessions() error {
 			continue
 		}
 		path := filepath.Join(root, dir.Name())
+		pending, err := sessionMarkerExists(path, reclaimPendingName)
+		if err != nil {
+			return err
+		}
+		if pending {
+			s.sessionLogs.LoadOrStore(path, &sessionLog{})
+			continue
+		}
 		info, err := os.Stat(filepath.Join(path, sessionLogName))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -97,7 +117,13 @@ func (s *Spool) discoverLargeSessions() error {
 		if err != nil {
 			return err
 		}
-		if info.Size() >= sessionCompactAt {
+		// A rolled active file can be small while its predecessor still
+		// needs proof. An orphan left by a committed rewrite is harmless.
+		_, oldErr := os.Stat(filepath.Join(path, previousLogName))
+		if oldErr != nil && !errors.Is(oldErr, os.ErrNotExist) {
+			return oldErr
+		}
+		if info.Size() >= sessionCompactAt || oldErr == nil {
 			s.sessionLogs.LoadOrStore(path, &sessionLog{})
 		}
 	}
@@ -125,33 +151,52 @@ func (s *Spool) RunCompaction(ctx context.Context, proof Coverage, log *slog.Log
 	}
 }
 
-func (s *Spool) compact(ctx context.Context, dir string, threshold int64, proof Coverage) error {
+func (s *Spool) compact(ctx context.Context, dir string, threshold int64, proof Coverage) (retErr error) {
+	var proofErr error
+	defer func() {
+		if proofErr != nil {
+			retErr = errors.Join(retErr, proofErr)
+		}
+	}()
+
 	mu := s.sessionDirMu(dir)
 	mu.Lock()
 	v, ok := s.sessionLogs.Load(dir)
-	if !ok || v.(*sessionLog).loaded && v.(*sessionLog).size < threshold {
+	if !ok {
 		mu.Unlock()
 		return nil
 	}
-	if _, err := os.Stat(filepath.Join(dir, sealName)); err == nil {
+	state := v.(*sessionLog)
+	if state.loaded && !state.reclaimPending && !state.prefix.rolled && state.size < threshold {
 		mu.Unlock()
 		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		mu.Unlock()
-		return err
 	}
-	if !v.(*sessionLog).loaded {
-		state := v.(*sessionLog)
-		last, size, err := loadSessionState(dir)
-		if err != nil {
+	if !state.loaded {
+		if err := loadSessionState(dir, state); err != nil {
 			mu.Unlock()
 			return err
 		}
-		state.loaded, state.last, state.size = true, last, size
 	}
-	size := v.(*sessionLog).size
+	prefix, session, pending := state.prefix, state.id, state.reclaimPending
+	sealed, err := sessionMarkerExists(dir, sealName)
+	if err == nil && sealed && state.reclaimPending && !prefix.rolled && state.size <= prefixSize {
+		err = s.reclaimSessionLogs(dir)
+		mu.Unlock()
+		return err
+	}
+	if err != nil || !state.reclaimPending && !prefix.rolled && (sealed || state.size < threshold) {
+		mu.Unlock()
+		return err
+	}
+	if session == "" {
+		session = filepath.Base(dir) // Legacy log directories did not store the session ID.
+	}
+	size := state.size
 	path := filepath.Join(dir, sessionLogName)
-	f, err := os.Open(path)
+	f, err := openSessionLog(dir)
+	if err == nil && prefix.rolled {
+		size += f.previousSize - prefixSize
+	}
 	mu.Unlock()
 	if err != nil {
 		return err
@@ -206,11 +251,23 @@ func (s *Spool) compact(ctx context.Context, dir string, threshold int64, proof 
 	verified := map[scopeEpoch][]int{}
 	for k, segs := range inputs {
 		matches, err := proof(ctx, k.scope, k.epoch, segs)
-		if err != nil {
-			return err
+		if err == nil && len(matches) != len(segs) {
+			err = fmt.Errorf("incomplete proof response")
 		}
-		if len(matches) != len(segs) {
-			return fmt.Errorf("spool: incomplete proof response")
+		if err == nil {
+			for i, end := range matches {
+				if end < 0 || end > len(segs) || (end != 0 && end <= i) {
+					err = fmt.Errorf("invalid verification group")
+					break
+				}
+			}
+		}
+		if err != nil {
+			proofErr = errors.Join(proofErr, fmt.Errorf("spool: proof session=%s scope=%s epoch=%d: %w", session, k.scope, k.epoch, err))
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			continue
 		}
 		verified[k] = matches
 	}
@@ -226,12 +283,13 @@ func (s *Spool) compact(ctx context.Context, dir string, threshold int64, proof 
 	requiredFrame := 0
 prefixFrames:
 	for i, fr := range frames {
-		for _, last := range verified[fr.key][fr.first : fr.first+fr.count] {
+		matches := verified[fr.key]
+		if matches == nil {
+			break
+		}
+		for _, last := range matches[fr.first : fr.first+fr.count] {
 			if last == 0 {
 				break prefixFrames
-			}
-			if last < 0 || last > len(locations[fr.key]) {
-				return fmt.Errorf("spool: invalid verification group")
 			}
 			requiredFrame = max(requiredFrame, locations[fr.key][last-1])
 		}
@@ -241,41 +299,84 @@ prefixFrames:
 		}
 	}
 	p.offset += end - start
-	if end == start || end-start < threshold/2 {
+	if end == start || (!prefix.rolled && !pending && proofErr == nil && end-start < threshold/2) {
 		return nil
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	// Seal/reclaim or another compaction may have won while we read the proof.
-	if _, err := os.Stat(filepath.Join(dir, sealName)); err == nil {
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if current, err := sessionMarkerExists(dir, sealName); err != nil || current != sealed {
 		return err
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	orig, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(orig, info) {
+	if state.prefix != prefix {
 		return nil
 	}
-	state := v.(*sessionLog)
+	if same, err := sameSessionFile(f.active, path); !same || err != nil {
+		return err
+	}
+	if prefix.rolled {
+		previous := filepath.Join(dir, previousLogName)
+		if same, err := sameSessionFile(f.previous, previous); !same || err != nil {
+			return err
+		}
+		if end >= f.previousSize {
+			activeEnd := prefixSize + end - f.previousSize
+			return s.finishRollover(dir, state, p, activeEnd)
+		}
+		size := f.previousSize - end
+		if err := s.replaceSessionLog(dir, previous, p, io.NewSectionReader(f.previous, end, size), size); err != nil {
+			return err
+		}
+		state.tail = nil
+		return s.syncSessionLogDir(dir)
+	}
 	suffix := state.size - end
 	if suffix < 0 {
 		return fmt.Errorf("spool: compact source shrank")
 	}
+	if err := s.replaceSessionLog(dir, path, p, io.NewSectionReader(f.active, end, suffix), suffix); err != nil {
+		return err
+	}
+	state.size = prefixSize + suffix
+	state.prefix = p
+	state.tail = nil
+	if sealed && state.reclaimPending && suffix == 0 {
+		return s.reclaimSessionLogs(dir)
+	}
+	return s.syncSessionLogDir(dir)
+}
+
+func sessionMarkerExists(dir, name string) (bool, error) {
+	_, err := os.Stat(filepath.Join(dir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func sameSessionFile(f *os.File, path string) (bool, error) {
+	current, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	old, err := f.Stat()
+	return err == nil && os.SameFile(old, current), err
+}
+
+// replaceSessionLog publishes a synced file. Callers update in-memory state
+// after the rename, even if the subsequent directory sync fails.
+func (s *Spool) replaceSessionLog(dir, path string, p logPrefix, src io.Reader, size int64) error {
 	tmp := path + ".compact"
 	out, err := os.OpenFile(tmp, os.O_TRUNC|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp)
-	if _, err = out.Write(p.header(dir)); err == nil {
-		_, err = io.CopyN(out, io.NewSectionReader(f, end, suffix), suffix)
+	if _, err = out.Write(p.header(dir)); err == nil && size > 0 {
+		_, err = io.CopyN(out, src, size)
 	}
 	if err == nil {
 		err = out.Sync()
@@ -286,12 +387,14 @@ prefixFrames:
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(tmp, path); err != nil {
+	return os.Rename(tmp, path)
+}
+
+func (s *Spool) syncSessionLogDir(dir string) error {
+	s.dirs.Delete(dir)
+	if err := s.syncDir(dir); err != nil {
 		return err
 	}
-	state.size = prefixSize + suffix
-	state.tail = nil
-	// A failed directory sync must be retried before acknowledging another append.
-	s.dirs.Delete(dir)
-	return s.syncDir(dir)
+	s.dirs.Store(dir, struct{}{})
+	return nil
 }
