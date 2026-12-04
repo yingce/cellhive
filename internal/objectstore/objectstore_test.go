@@ -141,3 +141,21 @@ func TestObjectsListPage(t *testing.T) {
 		t.Fatal("reserved prefix ListPage accepted")
 	}
 }
+
+func TestPITRReservedOwnership(t *testing.T) {
+	b, err := bucket.NewFSBucket(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "pitr/scope/head.json"
+	for _, prefix := range []string{"pitr/", "pitr/scope/"} {
+		for _, o := range []*Objects{NewObjects(b, prefix), NewOwned(b, prefix, OwnerReplica)} {
+			if _, err := o.ConditionalCreate(t.Context(), key, []byte("bad")); err == nil {
+				t.Fatal("unexpected write through reserved prefix", prefix)
+			}
+		}
+	}
+	if _, err := NewOwned(b, PrefixPITR, OwnerPITR).ConditionalCreate(t.Context(), key, []byte("head")); err != nil {
+		t.Fatal(err)
+	}
+}

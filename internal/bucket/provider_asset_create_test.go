@@ -64,9 +64,9 @@ func TestProviderAssetCreateNativeHeadersAndConflicts(t *testing.T) {
 			var mu sync.Mutex
 			objects := map[string][]byte{}
 			transport := assetRoundTripFunc(func(r *http.Request) (*http.Response, error) {
-				if kind == "cos" && strings.HasPrefix(r.URL.Path, "/assets/") {
+				if strings.HasPrefix(r.URL.Path, "/pitr/") || (kind == "cos" && strings.HasPrefix(r.URL.Path, "/assets/")) {
 					if r.Method != http.MethodPost || r.URL.Query().Get("position") != "0" || !r.URL.Query().Has("append") {
-						t.Errorf("COS assets must use atomic append at zero, got %s %s", r.Method, r.URL.RawQuery)
+						t.Errorf("expected atomic append at zero, got %s %s", r.Method, r.URL.RawQuery)
 					}
 				} else if r.Method != http.MethodPut || r.URL.RawQuery != "" || r.Header.Get("x-"+kind+"-forbid-overwrite") != "true" {
 					t.Errorf("expected native forbid-overwrite PUT, got %s query=%q", r.Method, r.URL.RawQuery)
@@ -94,7 +94,7 @@ func TestProviderAssetCreateNativeHeadersAndConflicts(t *testing.T) {
 				} else {
 					objects[r.URL.Path] = append([]byte(nil), body...)
 				}
-				return &http.Response{StatusCode: status, Header: http.Header{"Etag": []string{`"asset-etag"`}, "X-Cos-Content-Sha1": []string{fmt.Sprintf("%x", md5.Sum(body))}, "X-Cos-Next-Append-Position": []string{strconv.Itoa(len(body))}, "X-Cos-Hash-Crc64ecma": []string{strconv.FormatUint(crc64.Checksum(body, crc64.MakeTable(crc64.ECMA)), 10)}}, Body: io.NopCloser(strings.NewReader(response)), Request: r}, nil
+				return &http.Response{StatusCode: status, Header: http.Header{"Etag": []string{`"asset-etag"`}, "X-Cos-Content-Sha1": []string{fmt.Sprintf("%x", md5.Sum(body))}, "X-Oss-Next-Append-Position": []string{strconv.Itoa(len(body))}, "X-Cos-Next-Append-Position": []string{strconv.Itoa(len(body))}, "X-Cos-Hash-Crc64ecma": []string{strconv.FormatUint(crc64.Checksum(body, crc64.MakeTable(crc64.ECMA)), 10)}}, Body: io.NopCloser(strings.NewReader(response)), Request: r}, nil
 			})
 			client := &http.Client{Transport: transport}
 			var appender PositionAppender
@@ -113,16 +113,27 @@ func TestProviderAssetCreateNativeHeadersAndConflicts(t *testing.T) {
 				appender = &OSSAppender{bucket: b}
 			}
 			provider := NewProviderBucket(nil, appender)
-			for i, body := range [][]byte{nil, []byte("original"), native} {
+			for i, body := range [][]byte{nil, []byte("original"), native, []byte("nonempty LTX"), []byte("index entry")} {
 				key := fmt.Sprintf("assets/ns/worker/manifest/file%d", i)
 				if i == 2 {
 					key = "cells/n/c/i/ltx/e1/0000/0000000000000002-0000000000000002.ltx"
+				}
+				if i >= 3 {
+					suffix := "data/" + strings.Repeat("a", 64) + ".ltx"
+					if i == 4 {
+						suffix = "index/" + strings.Repeat("b", 64) + ".json"
+					}
+					key = "pitr/" + strings.Repeat("c", 64) + "/" + suffix
 				}
 				etag, err := provider.ConditionalCreate(t.Context(), key, body)
 				if err != nil || etag != "asset-etag" {
 					t.Fatalf("first create: etag=%q error=%v", etag, err)
 				}
-				for _, replacement := range [][]byte{body, nil, []byte("changed")} {
+				replacements := [][]byte{body, []byte("changed")}
+				if !strings.HasPrefix(key, "pitr/") {
+					replacements = append(replacements, nil)
+				}
+				for _, replacement := range replacements {
 					if _, err := provider.ConditionalCreate(t.Context(), key, replacement); !errors.Is(err, ErrPrecondition) {
 						t.Fatalf("repeat: %v", err)
 					}

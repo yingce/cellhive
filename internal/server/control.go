@@ -140,6 +140,10 @@ func (s *Server) buildAdminHandler() http.Handler {
 	// translate into the native CellHive control plane; account_id is the
 	// CellHive namespace for this compatibility surface.
 	s.registerCloudflareWorkerRoutes(mux)
+	if s.Cfg.D1PITR {
+		s.registerD1PITRRoutes(mux)
+		s.registerDOPITRRoutes(mux)
+	}
 	mux.HandleFunc("GET /admin", s.adminAuth(s.handleAdminUI))
 	mux.HandleFunc("GET /v1/control/logs", s.adminAuth(s.handleLogQuery))
 	mux.HandleFunc("POST /v1/control/logs/subscribe", s.adminAuth(s.handleLogSubscribe))

@@ -118,6 +118,7 @@ func (m *Manager) ClaimAs(ctx context.Context, s cell.Scope, node, advertise str
 	takeover := cur.Node != node
 	o := m.ownerFor(0, now, node, advertise, role, ttl)
 	o.RetirementJob, o.RetiredEpoch = cur.RetirementJob, cur.RetiredEpoch
+	o.PITR = cur.PITR
 	o, cerr := m.publishClaim(ctx, s, o, e, cur.Epoch, true)
 	if cerr != nil {
 		if takeover {
@@ -164,10 +165,8 @@ func (m *Manager) ReleaseAs(ctx context.Context, s cell.Scope, node string, epoc
 	if cur.Node != node || cur.Epoch != epoch || cur.Liveness == "node-lease" {
 		return ErrEpochMismatch
 	}
-	// Retirement history belongs to the resource, not the released owner.
-	// Keep it in the existing owner record so offline caches and late uploads
-	// remain fenced after recreation and subsequent handoffs.
-	if cur.RetirementJob != "" {
+	// Retain durable lineage and any committed PITR projection.
+	if cur.RetirementJob != "" || cur.PITR.Archive != "" {
 		cur.Node, cur.Session, cur.Role = "", "", ""
 		cur.Address, cur.AdminAddress, cur.Liveness = "", "", ""
 		cur.Expiry = 0

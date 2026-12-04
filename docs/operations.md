@@ -346,3 +346,39 @@ GC 默认 `CELLHIVE_EPOCH_GC_INTERVAL=1h`、`CELLHIVE_EPOCH_GC_INITIAL=1m`；每
 ### Bundle 上传取消与重试
 
 `POST /v1/control/bundle` 在对象 I/O 明确完成后，以独立的最长 10 秒预算持久结束上传占用。相同 SHA 的重试可以点读并校验已经完整存在的对象，然后恢复部署引用。`GET /v1/control/reclamation` 中的 `verified-upload-pinned` 表示内容已校验、旧上传仍占用 GC 排他记录。该状态允许正常发布。对象缺失、字节不匹配、删除结果不确定时，发布继续拒绝。确认旧上传 I/O 已结束前保留其 GC 占用。
+
+## D1 PITR 本地实验
+
+D1 PITR 默认开启，归档依赖原生捕获。要关闭归档处理和管理接口，在集群所有 cell-agent 设置 `CELLHIVE_D1_PITR=0`。选定的库通过管理入口启用历史归档。D1 和 DO 的在线读写与接管使用原有持久链，归档状态错误只会暂停归档推进。在 cell-agent 管理监听端口使用授权的管理 JWT。以下请求均使用 `scope=<namespace>/__d1__/<physical-db-id>`，路径前缀为 `/v1/control/d1/pitr/`。
+
+| 请求 | 行为 |
+| --- | --- |
+| `POST enable` | 启用归档，等待第一个持久切点，返回 `bookmark`、`txid` 和实际恢复时间。 |
+| `POST bookmark` | 等待当前写入屏障、桶上传和归档发布，返回书签。 |
+| `GET resolve?at=<RFC3339 time>` | 查找不晚于请求时刻的已发布切点。 |
+| `GET points?limit=50&before=<bookmark>` | 从新到旧分页，`before` 可省略。 |
+| `GET bookmark?bookmark=<id>` | 查询一个仍在窗口内的书签。 |
+| `POST restore` | 接受 JSON `{"bookmark":"<id>","target_name":"restored-db"}`。校验 SQLite 后创建同租户下新的物理 D1，返回新资源。 |
+
+启用后，已持有该库的 cell-agent 在后台检查 L0 上传进度。跨代前驱缺失或快照内容不符时，发布暂停，日志记录 `PITR archive deferred`。归档任务借用在线 owner 的条件版本授权待发布书签，再更新归档头。已授权但未确认的切点会由后续同步补齐。首次启用中断时可再次调用 enable。启用前须升级所有写 owner 的节点。备份时间以 L0 批尾为粒度。跨节点时钟倒退或源时间超前时，会使用单调推进的观测时间。
+
+30 天是书签可用期限。归档对象暂未接入物理清理，启用后也会暂缓在线 epoch 回收。已注销的源物理 ID 无法使用此管理接口。若在导入快照成功后、资源注册提交前中断，可能留下一份尚不可见的目标快照。大库归档目前会缓冲 LTX，需测量内存后再评估启用规模。
+
+本地重现可运行 `bash scripts/e2e/d1-pitr.sh`，使用测试文件桶和两个先后启动的 cell-agent。测试核对两个 owner 的任期推进，并分别按首次启用、手动书签、后台自动归档、冷接管后的四个恢复点创建副本。每个恢复点都通过时间查询和实际 SQL 查询验证。
+
+### DO 实例归档与 SQLite 导出
+
+DO 实例沿用 `CELLHIVE_D1_PITR` 的管理开关。以下接口使用管理 JWT，路径前缀为 `/v1/control/do/pitr/`。参数 `scope` 是现有物理 DO **数据** scope，格式为 `<namespace>/<storage-class>/<encoded-instance-id>`。
+
+| 请求 | 行为 |
+| --- | --- |
+| `POST enable` | 从当前活跃 shard 任期的已入桶切点初始化该实例的归档。 |
+| `POST bookmark` | 追赶当前连续已入桶的 L0，返回最新可恢复书签。 |
+| `GET points`、`GET resolve?at=<RFC3339>`、`GET bookmark?bookmark=<id>` | 查询已归档的恢复点。翻页规则与 D1 相同。 |
+| `POST restore` | 接受 `{"bookmark":"<id>"}`。返回通过完整性检查的 SQLite 文件，供离线只读检查。 |
+
+DO 书签表示已入桶的切点。它不会强制远端 runtime 捕获尚在运行中的事务。已注册归档的实例由捕获 owner 后台推进。归档推进时根据连续 LTX 链证明继承，并在 shard owner 上做条件授权。同一 shard 的实例共用一个待投影记录，该记录无法投影时会暂停这个 shard 的 PITR 发布。当前阶段没有同 ID 原地回退和 alarm 恢复。
+
+运行 `bash scripts/e2e/do-pitr.sh` 可在测试文件桶复现真实 DO 流程。需要通过 `CELLHIVE_WORKERD` 指定支持 DO 分页生命周期协议的 workerd fork，并提供当前工作树构建的 `cell-agent`、`cellhive` 和 `do-runtime`。用例从实例写入开始，覆盖自动归档、两个独立 runtime 目录间的 shard 接管、历史 SQLite 的完整性及 BLOB 内容校验。
+
+D1 和 DO 的 PITR E2E 都支持 `E2E_PITR_BAD_HEAD=1`。使用独立本地文件桶运行时，脚本只损坏测试库的归档头，在故障期间验证冷接管、读写及归档接口错误，再还原归档头并验证历史恢复。

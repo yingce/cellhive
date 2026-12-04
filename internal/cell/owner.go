@@ -57,6 +57,18 @@ type Owner struct {
 	Retired       bool   `json:"retired,omitempty"`
 	RetirementJob string `json:"retirement_job,omitempty"`
 	RetiredEpoch  uint64 `json:"retired_epoch,omitempty"`
+	// A committed PITR projection is carried across owner transitions.
+	PITR PITRPublication `json:"pitr,omitempty,omitzero"`
+}
+
+// PITRPublication authorizes one archive head against an exact prior version.
+// The writer is recorded independently of the current owner at replay time.
+type PITRPublication struct {
+	Archive  string
+	Expected string
+	Bookmark string
+	Epoch    uint64
+	Session  string
 }
 
 // Expired reports whether a legacy (expiry-based) owner record has expired.

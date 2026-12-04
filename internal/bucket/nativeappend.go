@@ -101,6 +101,20 @@ func (o *OSSAppender) Append(ctx context.Context, key string, position int64, da
 	_, err := o.bucket.AppendObject(key, bytes.NewReader(data), position, oss.WithContext(ctx))
 	return nativeOSSError(err)
 }
+
+// AppendWithETag returns the version of an immutable PITR object created
+// by a single append at position zero.
+func (o *OSSAppender) AppendWithETag(ctx context.Context, key string, position int64, data []byte) (string, error) {
+	var headers http.Header
+	next, err := o.bucket.AppendObject(key, bytes.NewReader(data), position, oss.WithContext(ctx), oss.GetResponseHeader(&headers))
+	if err != nil {
+		return "", nativeOSSError(err)
+	}
+	if next != position+int64(len(data)) {
+		return "", fmt.Errorf("bucket: unexpected OSS append position %d", next)
+	}
+	return strings.Trim(headers.Get("ETag"), `"`), nil
+}
 func nativeOSSError(err error) error {
 	if err == nil {
 		return nil

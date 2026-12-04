@@ -149,3 +149,28 @@ e2e_cli() { CELLHIVE_ADMIN_URL="http://127.0.0.1:$E2E_ADMIN_PORT" "$E2E_BIN/cell
 e2e_http() { # public-port path [host]
   curl -sS -m 10 -H "Host: ${3:-e2e.test}" "http://127.0.0.1:$1$2"
 }
+
+# The injected failure affects only the test file bucket's PITR metadata.
+e2e_pitr_head() {
+  local hash
+  hash=$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)
+  printf '%s/bucket/pitr/%s/head.json\n' "$E2E_BASE" "$hash"
+}
+
+e2e_pitr_break_head() {
+  local head
+  head=$(e2e_pitr_head "$1")
+  cp "$head" "$E2E_BASE/pitr-head-backup.json"
+  printf '{bad json' > "$head"
+}
+
+e2e_pitr_restore_head() {
+  local scope=$1 kind=$2 response="$E2E_BASE/pitr-error.json" status
+  status=$(curl -sS --max-time 10 -o "$response" -w '%{http_code}' \
+    -H "Authorization: Bearer $(e2e_token admin)" \
+    "http://127.0.0.1:$E2E_ADMIN_PORT/v1/control/$kind/pitr/points?scope=$scope")
+  e2e_need "$status" 503 'unreadable PITR head should fail archive queries'
+  e2e_need "$(jq -er .error "$response")" pitr_unavailable
+  mv "$E2E_BASE/pitr-head-backup.json" "$(e2e_pitr_head "$scope")"
+  echo 'PASS cold read and write with a corrupt PITR head; only archive query failed'
+}

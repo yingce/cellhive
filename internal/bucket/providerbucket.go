@@ -50,7 +50,7 @@ func authorityKey(key string) bool {
 		// require the same native append-position authority as node leases.
 		return ownKey(key) || strings.HasSuffix(key, "/owner-gen") || pointFenceKey(key)
 	}
-	return strings.HasPrefix(key, "r2meta/") || strings.HasPrefix(key, "r2/.mpu/v2/states/") || strings.HasPrefix(key, "nodes/") || strings.HasPrefix(key, "node-logs/") ||
+	return pitrKeySuffix(key) == "head.json" || strings.HasPrefix(key, "r2meta/") || strings.HasPrefix(key, "r2/.mpu/v2/states/") || strings.HasPrefix(key, "nodes/") || strings.HasPrefix(key, "node-logs/") ||
 		key == "fleet/drain-token.json" || key == "fleet/waker.json" || key == "fleet/coordination.json"
 }
 
@@ -77,6 +77,21 @@ func (b *ProviderBucket) Get(ctx context.Context, key string) ([]byte, string, e
 func (b *ProviderBucket) ConditionalCreate(ctx context.Context, key string, data []byte) (string, error) {
 	if b.framedAsset(key) {
 		return b.appender.(*COSAppender).AppendWithETag(ctx, key, 0, encodeAsset(data))
+	}
+	if pitrImmutableKey(key) {
+		// Both archive formats are nonempty. A single append at zero creates
+		// the raw object atomically, including on COS where concurrent
+		// forbid-overwrite PUTs can both succeed.
+		if len(data) == 0 {
+			return "", fmt.Errorf("bucket: empty PITR archive object")
+		}
+		appender, ok := b.appender.(interface {
+			AppendWithETag(context.Context, string, int64, []byte) (string, error)
+		})
+		if !ok {
+			return "", ErrNotSupported
+		}
+		return appender.AppendWithETag(ctx, key, 0, data)
 	}
 	if strings.HasPrefix(key, "assets/") {
 		// Asset tokens identify a manifest, not each object's bytes. A
@@ -127,7 +142,7 @@ func (b *ProviderBucket) CAS(ctx context.Context, key string, data []byte, token
 	}
 	// COS/OSS ordinary PUT conditions do not provide atomic R2 replacement.
 	// Metadata's append CAS must not imply the same capability for bulk bodies.
-	if strings.HasPrefix(key, "r2/") {
+	if strings.HasPrefix(key, "r2/") || strings.HasPrefix(key, "pitr/") {
 		return "", ErrNotSupported
 	}
 	return b.S3Bucket.CAS(ctx, key, data, token)
@@ -157,7 +172,7 @@ func (b *ProviderBucket) ConditionalDelete(ctx context.Context, key, token strin
 	return b.S3Bucket.ConditionalDelete(ctx, key, token)
 }
 func (b *ProviderBucket) Put(ctx context.Context, key string, data []byte) (string, error) {
-	if b.framedAsset(key) {
+	if b.framedAsset(key) || strings.HasPrefix(key, "pitr/") {
 		return "", ErrNotSupported
 	}
 	if pointFenceKey(key) {

@@ -19,6 +19,7 @@ import (
 
 // Config is the cell-agent runtime configuration.
 type Config struct {
+	D1PITR               bool
 	coordinationError    error
 	CoordinationBackend  string
 	CoordinationRedisURL string
@@ -660,6 +661,7 @@ func FromEnv() Config {
 		ImagesSigningKeys:            strings.FieldsFunc(env("CELLHIVE_IMAGES_SIGNING_KEYS", ""), func(r rune) bool { return r == ',' || r == ' ' }),
 		UploadShards:                 envInt("CELLHIVE_UPLOAD_SHARDS", 0),
 		UploadInterval:               envDuration("CELLHIVE_UPLOAD_INTERVAL", 30*time.Second),
+		D1PITR:                       envBool("CELLHIVE_D1_PITR", true),
 		MetricsNSMax:                 envInt("CELLHIVE_METRICS_NS_MAX", 1000),
 		BindingCacheTTL:              envDuration("CELLHIVE_BINDING_CACHE", time.Second),
 		DoTicketSecret:               creds.DoTicket,

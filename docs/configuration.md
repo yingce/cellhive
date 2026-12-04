@@ -190,6 +190,7 @@ CELLHIVE_CELL_IDLE=5m
 | `CELLHIVE_COMPACTION_MIN_SEGMENTS` | `64` | 保留。后台晋升不看段数 |
 | `CELLHIVE_COMPACTION_MIN_BYTES` | `64MiB` | L1 光标之后的 L0 存放字节门槛，与文件个数是或的关系。每次 L0 上传和每次 L1 都按光标重算。只决定是否开始，不把一批按这个值切开，也不为这个判断列桶 |
 | `CELLHIVE_COMPACTION_MIN_OBJECTS` | `256` | 共用个数。异步 L0 上传凑满这么多段就刷；L1 光标之后的 L0 文件达到它就收 L1。非正值按 256。没有定时扫描 |
+| `CELLHIVE_D1_PITR` | `true` | D1 和 DO PITR 管理开关默认开启，设为 `0` 或 `false` 关闭归档处理和管理接口。D1 依赖原生捕获，DO 依赖原生 DO LTX。具体库或实例仍须通过管理接口启用。同一集群内各 cell-agent 应使用相同设置。 |
 | `CELLHIVE_UPLOAD_INTERVAL` | `30s` | 桶上传合批周期。bucket 模式和 auto 无备机回退的写先 fsync 到本地 spool 再返回，和后台队列一起按这个周期、256 段或 1MiB 合成一次上传。spool 写失败才立即上传 |
 | `CELLHIVE_L9_ON_EVICT` | `true` | 已弃用，仅兼容解析，不再生效。自动 Fold 改为换代后异步执行；空闲和交权不触发同代刷新 |
 | `CELLHIVE_EPOCH_SNAPSHOT_MAX` | `1GiB` | 显式整库 L9（`--snapshot`）和换代时新合成 L9 的逻辑库上限，也是这一次快照能吃下的输入字节。显式快照超过就跳过。换代合成超过就改收到 L2，不拆已有 L9。已有 L9 仍整份拷贝。后台 L1 不按这个值切。换代后台 Fold 的 L2 分块仍是 256MiB。换代续链不看这个值 |

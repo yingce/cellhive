@@ -37,6 +37,7 @@ const (
 	PrefixWake       = "wake/"         // due-timer wake index (waker)
 	PrefixR2         = "r2/"           // R2 binding objects
 	PrefixR2Meta     = "r2meta/"       // R2 binding object metadata sidecars
+	PrefixPITR       = "pitr/"         // D1 point-in-time recovery archive
 	PrefixR2Usage    = "r2usage/"      // R2 approximate usage ledger
 )
 
@@ -47,11 +48,13 @@ const (
 	OwnerWaker      = "waker"
 	OwnerArtifacts  = "artifacts"
 	OwnerSupervisor = "do-supervisor"
+	OwnerPITR       = "pitr"
 	OwnerR2         = "r2"
 )
 
 var reserved = []struct{ Prefix, Owner string }{
 	{PrefixCells, OwnerReplica},
+	{PrefixPITR, OwnerPITR},
 	{PrefixNodes, OwnerNodeLog},
 	{PrefixNodeLogs, OwnerNodeLog},
 	{PrefixFleet, OwnerWaker},
@@ -79,7 +82,7 @@ func normalizePrefix(prefix string) string {
 func OwnerOf(prefix string) string {
 	p := normalizePrefix(prefix)
 	for _, r := range reserved {
-		if r.Prefix == p {
+		if strings.HasPrefix(p, r.Prefix) {
 			return r.Owner
 		}
 	}
