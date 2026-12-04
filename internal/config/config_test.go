@@ -349,3 +349,20 @@ func TestFromEnvCellCacheDefaults(t *testing.T) {
 		t.Fatalf("cell defaults open=%d idle=%s paged_min=%d readahead=%d", c.MaxOpenCells, c.CellIdleTTL, c.PagedMinBytes, c.PagedReadAheadBytes)
 	}
 }
+
+func TestFromEnvD1PITRDefaultsOn(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{"", true},
+		{"0", false},
+		{"false", false},
+		{"1", true},
+	} {
+		t.Setenv("CELLHIVE_D1_PITR", tc.value)
+		if got := FromEnv().D1PITR; got != tc.want {
+			t.Errorf("CELLHIVE_D1_PITR=%q: got %t, want %t", tc.value, got, tc.want)
+		}
+	}
+}

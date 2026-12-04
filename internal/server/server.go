@@ -76,6 +76,7 @@ const maxCommitJSONBytes = ((maxSegmentBytes + 2) / 3 * 4) + (1 << 20)
 
 // Deps are the Server's dependencies.
 type Deps struct {
+	PITRSync           func(context.Context, cell.Scope) error
 	ProjectMaintenance func(kind string, at time.Time)
 	CronNudge          func()
 	ScheduleAcquire    func(context.Context, cell.Scope) (bool, error)

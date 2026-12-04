@@ -17,6 +17,12 @@ func (m *Manager) DeleteObjectWithOptions(ctx context.Context, s cell.Scope, epo
 	if !opts.OfflineQuiescent {
 		return false, ErrGCDeferred
 	}
+	if m.ProtectHistory != nil {
+		keep, err := m.ProtectHistory(ctx, s)
+		if err != nil || keep {
+			return false, err
+		}
+	}
 	if err := s.Validate(); err != nil {
 		return false, err
 	}

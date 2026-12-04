@@ -85,6 +85,12 @@ func (m *Manager) retireNativeEpochs(ctx context.Context, s cell.Scope, current 
 			return 0, err
 		}
 	}
+	if m.ProtectHistory != nil {
+		keep, err := m.ProtectHistory(ctx, s)
+		if err != nil || keep {
+			return 0, err
+		}
+	}
 	files, err := m.epochChain(ctx, s, 0)
 	if err != nil {
 		return 0, err

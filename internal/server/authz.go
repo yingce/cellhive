@@ -85,7 +85,7 @@ type replayBody struct {
 // above controlProbeLimit it returns ns="" and body=nil after restoring the
 // complete stream, so the caller leaves r.Body untouched.
 func controlTargetNS(r *http.Request) (ns string, body []byte, err error) {
-	if r.URL.Path == "/v1/control/cell/export" || r.URL.Path == "/v1/control/cell/import" {
+	if r.URL.Path == "/v1/control/cell/export" || r.URL.Path == "/v1/control/cell/import" || strings.HasPrefix(r.URL.Path, d1PITRPath) || strings.HasPrefix(r.URL.Path, doPITRPath) {
 		sc, e := cell.ParseScope(r.URL.Query().Get("scope"))
 		return sc.Namespace, nil, e
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +56,8 @@ func TestS3ControlConcurrentRecreate(t *testing.T) {
 	defer srv.Close()
 	b := NewS3ControlBucket(newBoundsTestS3(t, srv.URL, 1<<20))
 	exerciseControlRace(t, b, "nodes/concurrency.json")
+	exerciseControlRace(t, b, "pitr/"+strings.Repeat("c", 64)+"/head.json")
+	exercisePITRS3Immutable(t, b, "pitr/"+strings.Repeat("c", 64)+"/")
 	if deletes.Load() != 0 {
 		t.Fatalf("unsafe raw DELETE calls=%d", deletes.Load())
 	}
@@ -136,6 +139,16 @@ func TestS3ControlIntegration(t *testing.T) {
 			}
 		}
 	})
+	pitrBase := fmt.Sprintf("pitr/%x/", sha256.Sum256([]byte(prefix)))
+	t.Cleanup(func() {
+		for _, suffix := range append([]string{"head.json"}, pitrTestSuffixes...) {
+			if err := raw.Delete(context.Background(), pitrBase+suffix); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	exerciseControlRace(t, b, pitrBase+"head.json")
+	exercisePITRS3Immutable(t, b, pitrBase)
 	exerciseControlRace(t, b, key)
 	if err = b.Delete(t.Context(), key); err != nil {
 		t.Fatal(err)
@@ -185,5 +198,26 @@ func TestS3ControlOversizedWriteIsRejectedBeforePublication(t *testing.T) {
 	}
 	if requests.Load() != 0 {
 		t.Fatal("oversized control object reached provider")
+	}
+}
+
+var pitrTestSuffixes = []string{"data/" + strings.Repeat("a", 64) + ".ltx", "index/" + strings.Repeat("b", 64) + ".json"}
+
+func exercisePITRS3Immutable(t *testing.T, b *S3ControlBucket, base string) {
+	t.Helper()
+	// Content-addressed PITR objects use the S3 create precondition and
+	// preserve raw bytes for independent archive verification.
+	for _, suffix := range pitrTestSuffixes {
+		key := base + suffix
+		if _, err := b.ConditionalCreate(t.Context(), key, []byte("first")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.ConditionalCreate(t.Context(), key, []byte("later")); !errors.Is(err, ErrPrecondition) {
+			t.Fatalf("duplicate create: %v", err)
+		}
+		got, _, err := b.S3Bucket.Get(t.Context(), key)
+		if err != nil || string(got) != "first" {
+			t.Fatalf("raw immutable %q, err=%v", got, err)
+		}
 	}
 }

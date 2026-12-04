@@ -32,7 +32,9 @@ type Manager struct {
 	localCache      *localLTXCache
 	B               bucket.Bucket
 	RestoreParallel int
-	resourceLocks   [64]sync.RWMutex
+	// ProtectHistory reports whether online replica GC must retain a scope for archive catch-up.
+	ProtectHistory func(context.Context, cell.Scope) (bool, error)
+	resourceLocks  [64]sync.RWMutex
 
 	retiredMu    sync.Mutex
 	retiredCache map[string]retiredCacheEntry

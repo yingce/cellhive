@@ -43,7 +43,7 @@ The implementation currently configures one `CELLHIVE_BUCKET` with one endpoint/
 | `assets/` | static assets |
 | `r2/` | tenant R2 virtual buckets |
 
-Independent `state/code/assets/r2/backup` bucket roles and per-role credentials are not implemented. There is also no independent backup/archive write path.
+Independent `state/code/assets/r2/backup` bucket roles and per-role credentials are pending. The local D1 PITR experiment writes archives to a dedicated `pitr/` prefix in the same bucket. See the [operations guide](../operations.md#d1-pitr-本地实验).
 
 ## Key Layout (Example)
 

@@ -495,6 +495,7 @@ func (m *Manager) claimLocked(ctx context.Context, s cell.Scope, now time.Time, 
 		o.Address = ""
 	}
 	o.RetirementJob, o.RetiredEpoch = cur.RetirementJob, cur.RetiredEpoch
+	o.PITR = cur.PITR
 	o, cerr := m.publishClaim(ctx, s, o, e, cur.Epoch, !exclusive)
 	if cerr != nil {
 		if exclusive {
@@ -658,10 +659,8 @@ func (m *Manager) releaseLocked(ctx context.Context, s cell.Scope, epoch uint64,
 			return err
 		}
 	}
-	if skipBeforeRelease || cur.RetirementJob != "" {
-		// celld keeps the lineage record after a purge.  Clear the live owner but
-		// retain the epoch and retirement marker so a delayed predecessor cannot
-		// publish into the next incarnation.
+	if skipBeforeRelease || cur.RetirementJob != "" || cur.PITR.Archive != "" {
+		// Clear live ownership while preserving durable retirement and PITR state.
 		cur.Node = ""
 		cur.Role = ""
 		cur.Session = ""

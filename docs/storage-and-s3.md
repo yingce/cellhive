@@ -33,7 +33,7 @@
 | `assets/` | 静态资产 |
 | `r2/` | 租户 R2 虚拟桶 |
 
-独立 `state/code/assets/r2/backup` 桶角色与各角色凭据配置尚未实现；备份/归档也没有独立写入路径。
+独立 `state/code/assets/r2/backup` 桶角色与各角色凭据配置尚未实现。D1 PITR 本地实验使用同桶的 `pitr/` 前缀独立写入归档，见 [运维说明](operations.md#d1-pitr-本地实验)。
 
 ## Key 布局（示例）
 

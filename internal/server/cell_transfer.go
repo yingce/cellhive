@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"cellhive/internal/cell"
@@ -289,10 +287,32 @@ func (s *Server) handleCellImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "import_failed", err.Error())
 		return
 	}
+	err = s.publishNewCellSnapshot(ctx, sc, epoch, dataEpoch, spool, st.Size(), verifyShard)
+	if err != nil {
+		status := 500
+		if errors.Is(err, errImportTargetExists) {
+			status = 409
+		}
+		writeErr(w, status, "import_failed", err.Error())
+		return
+	}
+	if err := releaseOwner(); err != nil {
+		writeErr(w, 503, "import_handoff_failed", err.Error())
+		return
+	}
+	if err := releaseShard(); err != nil {
+		writeErr(w, 503, "import_handoff_failed", err.Error())
+		return
+	}
+	s.enqueuePendingTimers(sc)
+	writeJSON(w, 200, map[string]any{"scope": sc.String(), "epoch": dataEpoch, "owner_epoch": epoch, "txid": watermark, "imported": true})
+}
+
+func (s *Server) publishNewCellSnapshot(ctx context.Context, sc cell.Scope, epoch, dataEpoch uint64, spool string, size int64, verifyShard func() error) error {
 	// The Store gate excludes generic activations. Native DO activation is
 	// excluded separately by the shard owner held from before body ingestion.
 	published := false
-	err = s.Store.ForgetWithVerify(ctx, sc, func() error {
+	err := s.Store.ForgetWithVerify(ctx, sc, func() error {
 		if s.Store.IsOpen(sc) {
 			return errImportTargetExists
 		}
@@ -319,7 +339,7 @@ func (s *Server) handleCellImport(w http.ResponseWriter, r *http.Request) {
 		if !errors.Is(e, replica.ErrNoPageIndex) {
 			return e
 		}
-		if _, _, e = s.Replica.AppendSnapshotFile(ctx, sc, dataEpoch, spool, st.Size()); e != nil {
+		if _, _, e = s.Replica.AppendSnapshotFile(ctx, sc, dataEpoch, spool, size); e != nil {
 			return e
 		}
 		if e = verifyShard(); e != nil {
@@ -334,24 +354,7 @@ func (s *Server) handleCellImport(w http.ResponseWriter, r *http.Request) {
 	if err == nil && !published {
 		err = errors.New("target is pinned and cannot be imported")
 	}
-	if err != nil {
-		status := 500
-		if errors.Is(err, errImportTargetExists) {
-			status = 409
-		}
-		writeErr(w, status, "import_failed", err.Error())
-		return
-	}
-	if err := releaseOwner(); err != nil {
-		writeErr(w, 503, "import_handoff_failed", err.Error())
-		return
-	}
-	if err := releaseShard(); err != nil {
-		writeErr(w, 503, "import_handoff_failed", err.Error())
-		return
-	}
-	s.enqueuePendingTimers(sc)
-	writeJSON(w, 200, map[string]any{"scope": sc.String(), "epoch": dataEpoch, "owner_epoch": epoch, "txid": watermark, "imported": true})
+	return err
 }
 
 func encodeImportedSQLite(ctx context.Context, path, spool string, nativeDO, nativeFormat bool) (uint64, error) {
@@ -514,38 +517,15 @@ func (s *Server) acquireImportShardEpoch(ctx context.Context, sc cell.Scope) (da
 	if s.Owner == nil || s.Replica == nil {
 		return 0, nil, nil, errors.New("storage and owner manager required")
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(sc.ID)
-	if err != nil {
-		return 0, nil, nil, errors.New("invalid native DO storage identity")
-	}
-	parts := strings.SplitN(string(raw), "/", 4)
-	if len(parts) != 4 || parts[0] == "" || parts[1] != sc.Class || parts[2] != sc.Class || parts[3] == "" || base64.RawURLEncoding.EncodeToString(raw) != sc.ID {
-		return 0, nil, nil, errors.New("invalid native DO storage identity")
+	if _, _, err := cell.NativeDOIdentity(sc); err != nil {
+		return 0, nil, nil, err
 	}
 	p, err := s.projectionStrict(ctx)
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	worker := ""
-	for _, app := range p.Apps {
-		if app.Namespace != sc.Namespace {
-			continue
-		}
-		for _, w := range app.Workers {
-			if w.Version.StorageID != parts[0] {
-				continue
-			}
-			if worker != "" {
-				return 0, nil, nil, errors.New("ambiguous native DO storage identity")
-			}
-			worker = w.Worker
-		}
-	}
-	if worker == "" {
-		return 0, nil, nil, errors.New("native DO storage identity is not deployed in this namespace")
-	}
-	shard := owner.DOScope(sc.Namespace, worker, sc.Class, cell.DOShard(sc.Namespace, worker, sc.Class, parts[3]))
-	if err := shard.Validate(); err != nil {
+	shard, err := nativeDOShard(sc, p)
+	if err != nil {
 		return 0, nil, nil, err
 	}
 	o, unlock, err := s.Owner.ClaimExclusive(ctx, shard, time.Now())
@@ -600,4 +580,34 @@ func (s *Server) RunCellTransferCleanupLoop(ctx context.Context) {
 			s.Log.Warn("cell transfer owner cleanup failed", "err", err)
 		}
 	}
+}
+
+func nativeDOShard(sc cell.Scope, p control.Projection) (cell.Scope, error) {
+	storageID, objectID, err := cell.NativeDOIdentity(sc)
+	if err != nil {
+		return cell.Scope{}, err
+	}
+	worker := ""
+	for _, app := range p.Apps {
+		if app.Namespace != sc.Namespace {
+			continue
+		}
+		for _, w := range app.Workers {
+			if w.Version.StorageID != storageID {
+				continue
+			}
+			if worker != "" {
+				return cell.Scope{}, errors.New("ambiguous native DO storage identity")
+			}
+			worker = w.Worker
+		}
+	}
+	if worker == "" {
+		return cell.Scope{}, errors.New("native DO storage identity is not deployed in this namespace")
+	}
+	shard := owner.DOScope(sc.Namespace, worker, sc.Class, cell.DOShard(sc.Namespace, worker, sc.Class, objectID))
+	if err := shard.Validate(); err != nil {
+		return cell.Scope{}, err
+	}
+	return shard, nil
 }

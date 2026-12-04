@@ -10,6 +10,8 @@ import (
 	"cellhive/internal/cell"
 )
 
+var ErrRestoreNameExists = errors.New("control: restore target name already exists")
+
 var ErrInvalidResourceScope = errors.New("control: scope must match an existing cell resource")
 
 func legacyResourceScopeID(ns, kind, ref string) string {
@@ -119,6 +121,99 @@ func (s *Store) CreateCellResource(ctx context.Context, ns, kind, name string, c
 // CreateCellResourceWithScope accepts a scope assertion for an existing
 // registration. The registry assigns the scope of every new resource.
 func (s *Store) CreateCellResourceWithScope(ctx context.Context, ns, kind, name, scopeAssertion string, config []byte, actor string) (Resource, error) {
+	return s.createCellResource(ctx, ns, kind, name, scopeAssertion, config, actor)
+}
+
+// CreateRestoredD1 installs a private physical database before publishing its
+// registry entry. Installation does not hold the control transaction or mutex.
+func (s *Store) CreateRestoredD1(ctx context.Context, ns, name, sourceID, actor string, install func(cell.Scope) error) (Resource, error) {
+	if install == nil || sourceID == "" {
+		return Resource{}, errors.New("control: D1 restore requires source and installer")
+	}
+	if err := validateNS(ns); err != nil {
+		return Resource{}, err
+	}
+	if err := validateResourceName(name); err != nil {
+		return Resource{}, err
+	}
+	c, err := s.cell(ctx)
+	if err != nil {
+		return Resource{}, err
+	}
+	check := func(q resourceQueryer) error {
+		if err := checkPurgeFenceTx(ctx, q, ns, ""); err != nil {
+			return err
+		}
+		if _, err := resourceByName(ctx, q, ns, "d1", name); err == nil {
+			return ErrRestoreNameExists
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		_, err := resourceByID(ctx, q, ns, "d1", sourceID)
+		return err
+	}
+	if err := check(c.DB); err != nil {
+		return Resource{}, err
+	}
+	var target cell.Scope
+	for {
+		target = cell.Scope{Namespace: ns, Class: "__d1__", ID: randomResourceUUID()}
+		taken, err := resourceIdentityTaken(ctx, c.DB, ns, "d1", target.ID, target.String())
+		if err != nil {
+			return Resource{}, err
+		}
+		if !taken && target.ID != name {
+			break
+		}
+	}
+	if err := install(target); err != nil {
+		return Resource{}, err
+	}
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
+	// Reacquire the control cell after external I/O. The prior cell reference
+	// may have been evicted while the upload was in flight.
+	c, err = s.cell(ctx)
+	if err != nil {
+		return Resource{}, err
+	}
+	resource := Resource{Kind: "d1", Name: name, ID: target.ID, Scope: target.String(), CreatedMs: s.now().UnixMilli()}
+	err = tx(ctx, c, func(t *sql.Tx) error {
+		if err := check(t); err != nil {
+			return err
+		}
+		taken, err := resourceIdentityTaken(ctx, t, ns, "d1", resource.ID, resource.Scope)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return errors.New("control: restored D1 physical identity is already in use")
+		}
+		if _, err := t.ExecContext(ctx, `INSERT INTO resources (ns,kind,name,id,scope,created_ms)
+			VALUES (?,?,?,?,?,?)`, ns, resource.Kind, name, resource.ID, resource.Scope, resource.CreatedMs); err != nil {
+			return err
+		}
+		return txAudit(ctx, t, ns, actor, "resource.create", "d1/"+name)
+	})
+	if err != nil {
+		return Resource{}, err
+	}
+	return resource, nil
+}
+
+func resourceIdentityTaken(ctx context.Context, q resourceQueryer, ns, kind, id, scope string) (bool, error) {
+	var taken bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM resources WHERE ns=? AND kind=? AND (id=? OR scope=? OR scope=?)
+		UNION ALL
+		SELECT 1 FROM revoked_resources WHERE ns=? AND kind=? AND name=?
+		UNION ALL
+		SELECT 1 FROM resource_retirements WHERE data_scope=?
+	)`, ns, kind, id, scope, id, ns, kind, id, scope).Scan(&taken)
+	return taken, err
+}
+
+func (s *Store) createCellResource(ctx context.Context, ns, kind, name, scopeAssertion string, config []byte, actor string) (Resource, error) {
 	if !CellResourceKind(kind) {
 		return Resource{}, fmt.Errorf("control: kind %q has no cell resource ID", kind)
 	}
@@ -176,15 +271,8 @@ func (s *Store) CreateCellResourceWithScope(ctx context.Context, ns, kind, name,
 			if id == name {
 				continue
 			}
-			var taken bool
-			if err := t.QueryRowContext(ctx, `SELECT EXISTS (
-				SELECT 1 FROM resources WHERE ns=? AND kind=? AND
-				    (id=? OR scope=? OR scope=?)
-				UNION ALL
-				SELECT 1 FROM revoked_resources WHERE ns=? AND kind=? AND name=?
-				UNION ALL
-				SELECT 1 FROM resource_retirements WHERE data_scope=?
-			)`, ns, kind, id, scope, id, ns, kind, id, scope).Scan(&taken); err != nil {
+			taken, err := resourceIdentityTaken(ctx, t, ns, kind, id, scope)
+			if err != nil {
 				return err
 			}
 			if taken {

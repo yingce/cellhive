@@ -42,6 +42,7 @@ import (
 	"cellhive/internal/owner"
 	"cellhive/internal/pagedvfs"
 	"cellhive/internal/peer"
+	"cellhive/internal/pitr"
 	"cellhive/internal/queue"
 	"cellhive/internal/r2"
 	"cellhive/internal/rebalance"
@@ -265,6 +266,17 @@ func main() {
 	// A GC proof must read the remote chain, even when the owner has a local LTX cache.
 	go spool.RunCompaction(bucket.WithReadSource(ctx, bucket.CompactionRead), replica.New(b).VerifyFollowerSegments, log)
 	rep := replica.New(b)
+	pitrArchive := pitr.New(b)
+	if cfg.D1PITR {
+		rep.ProtectHistory = func(ctx context.Context, sc cell.Scope) (bool, error) {
+			if sc.Class != "__d1__" {
+				if _, _, err := cell.NativeDOIdentity(sc); err != nil {
+					return false, nil
+				}
+			}
+			return pitrArchive.Enabled(ctx, sc)
+		}
+	}
 	if cleanup, err := rep.EnableLocalLTXCache(cfg.DataDir); err != nil {
 		log.Warn("local LTX cache disabled", "err", err)
 	} else {
@@ -1104,6 +1116,7 @@ func main() {
 			}
 		}
 		srv.Capture = captureMgr
+
 		// Start only after capture wiring is complete. Read-only takeovers
 		// need background continuation initialization before Fold can proceed.
 		go runEpochFoldLoop(bucket.WithReadSource(ctx, bucket.EpochFoldRead), log, rep, om, cfg, captureMgr.EnsureContinuation)
@@ -1232,6 +1245,18 @@ func main() {
 	if cfg.CellDiskMax > 0 || cfg.DiskHigh > 0 {
 		go runCellDiskLoop(bucket.WithReadSource(ctx, bucket.MaintenanceRead), log, store, om, rep, lm, cfg, &diskPressure)
 	}
+	if cfg.D1PITR {
+		publisher := pitrPublisher{
+			archive: pitrArchive, replica: rep, owner: om,
+			store: store, uploader: uploader, node: cfg.NodeID, syncDO: srv.SyncDOPITR,
+		}
+		if nativeCapture && captureMgr != nil {
+			publisher.capture = captureMgr
+			srv.PITRSync = publisher.sync
+		}
+		go publisher.run(ctx, log)
+	}
+
 	if captureMgr != nil {
 		store.Drop = captureMgr.Drop
 	}
