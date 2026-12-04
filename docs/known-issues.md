@@ -8,6 +8,12 @@ _更新：2026-11-15；历史验收按日期列出。当前数据安全修复已
 
 D1 的语句校验支持 SQLite 触发器体内的分号和 `BEGIN … END`。Wrangler 上传按 `database_id` 绑定已登记数据库，保留旧 `id` 输入。EmDash 1.6.0 本地验收覆盖全新库和从 migration 061 续跑，两者均执行到 098，安装状态返回 HTTP 200。原版 Wrangler 4.169.1 已通过多模块和静态资源部署，验收覆盖 Passkey 注册、文章发布、全文搜索及 R2 媒体上传读回。显式启用 co-editing 后，两个已认证会话通过 DO/WebSocket 双向同步同一篇草稿。本轮修订尚未部署。
 
+## EmDash 1.7.0 默认入口与定时发布（已部署本机）
+
+user-runtime 保留默认入口的 loopback RPC，EmDash 1.7.0 可在 Cron 发布后调用应用缓存失效回调。官方 Blog 模板默认未启用 Astro 的 Cloudflare CDN 缓存 provider。该可选 provider 使用的 Cloudflare `cache.purge({ tags })` 属于 CDN 能力，当前 CellHive 未提供。
+
+EmDash 的 Cron 可等待未来 70 秒内到期的文章。此前的 15 秒派发期限在隔离环境触发过重试。期限提高到 90 秒后，隔离环境中一次约 28 秒的调用成功发布文章、完成缓存回调并确认派发。慢 Cron 由本地 Runner 有界并行处理，详见 [Cron 派发](timers-and-dispatch.md#cron-派发)。本机 `cellhive-migration-test` 部署后，实测自然 Cron 完成了默认入口 loopback 登记的 20 秒后台任务。
+
 ## Workers Images Binding（本地修订）
 
 自托管 Images Binding 使用 Go user-runtime 处理图像，使用 CellHive 保存托管图像与直传状态。EmDash 1.6.0 的 `/_image` 本地实测可读取 R2 媒体并返回 WebP，启用 Astro 的 `cloudflare-binding` 图像适配器也可以转换静态源图。带 Images 绑定的 HTTP Worker 使用本地、易失的 `caches.default`。图像算法和上限见 [Bindings](bindings.md#images本地实现)。共享进程的解码加固已暂停 HEIC 解码与 WOFF2 字体处理。WOFF 解压使用固定上限并校验每张表的实际输出。

@@ -1328,6 +1328,12 @@ func main() {
 		timerRunner.Start(bucket.WithReadSource(ctx, bucket.TimerDispatch))
 	}
 	if wakerRunner != nil {
+		if timerRunner != nil {
+			wakerRunner.Handoff = func(scope string) bool {
+				sc, err := cell.ParseScope(scope)
+				return err == nil && sc.Class == cell.CronClass
+			}
+		}
 		wakerRunner.Own = func(tctx context.Context, scope string) (bool, error) {
 			sc, err := cell.ParseScope(scope)
 			if err != nil {

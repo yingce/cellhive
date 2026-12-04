@@ -11,7 +11,7 @@ import (
 )
 
 func TestWakerAdmissionCoversWholePass(t *testing.T) {
-	for _, mode := range []string{"success", "denied", "open-error"} {
+	for _, mode := range []string{"success", "denied", "open-error", "handoff"} {
 		t.Run(mode, func(t *testing.T) {
 			cs, err := cellstore.New(t.TempDir())
 			if err != nil {
@@ -38,6 +38,9 @@ func TestWakerAdmissionCoversWholePass(t *testing.T) {
 					t.Error("ownership preparation under admission")
 				}
 				return true, nil
+			}
+			if mode == "handoff" {
+				w.Handoff = func(scope string) bool { return scope == sc.String() }
 			}
 			w.Admit = func(context.Context, string) (func(), error) {
 				if mode == "denied" {
@@ -70,9 +73,9 @@ func TestWakerAdmissionCoversWholePass(t *testing.T) {
 			if held {
 				t.Fatal("admission leaked")
 			}
-			if mode == "denied" {
+			if mode == "denied" || mode == "handoff" {
 				if opens != 0 || releases != 0 || n != 0 {
-					t.Fatalf("denied opens=%d releases=%d n=%d", opens, releases, n)
+					t.Fatalf("opens=%d releases=%d n=%d", opens, releases, n)
 				}
 			} else if opens != 1 || releases != 1 {
 				t.Fatalf("opens=%d releases=%d", opens, releases)

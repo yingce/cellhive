@@ -165,6 +165,32 @@ export class RuntimeCapacity {
   release(key){const n=this.entries.get(key);if(n!==undefined){this.bytes-=n;this.entries.delete(key);}}
 }
 
+export const LOOPBACK_ENTRYPOINT_SOURCE = `
+  import {WorkerEntrypoint} from "cloudflare:workers";
+  export function withLoopbackContext(entrypoint, prepare, wrapMethod) {
+    if (typeof entrypoint !== "function" || !(entrypoint.prototype instanceof WorkerEntrypoint)) return entrypoint ?? {};
+    class Loopback extends entrypoint {
+      constructor(ctx, env) {
+        prepare(ctx);
+        super(ctx, env);
+      }
+    }
+    if (wrapMethod) {
+      const seen = new Set(["constructor", "fetch", "connect"]);
+      for (let proto = entrypoint.prototype; proto && proto !== WorkerEntrypoint.prototype; proto = Object.getPrototypeOf(proto)) {
+        for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(proto))) {
+          if (seen.has(name)) continue;
+          seen.add(name);
+          if (typeof descriptor.value === "function") {
+            Object.defineProperty(Loopback.prototype, name, {...descriptor, value: wrapMethod(descriptor.value)});
+          }
+        }
+      }
+    }
+    return Loopback;
+  }
+`;
+
 // This source runs INSIDE the dynamic Worker. Never call abortIsolate in the
 // static platform host. Nonces are incarnation identifiers, not credentials.
 export function managedModules(code, target, nonce, specs = {}, failureAttributes = () => ({}), tailKey = ""){
@@ -172,12 +198,15 @@ export function managedModules(code, target, nonce, specs = {}, failureAttribute
   return {
     '__cellhive-state.js': `export ${Lifetime.toString()}; export const life=new Lifetime(); globalThis.__cellhiveLife=life; ${tailKey ? "export const tailDebug=console.debug.bind(console);" : ""}`,
     '__cellhive-quota.js': quotaSource(code.limits?.subRequests, specs),
+    '__cellhive-loopback.js': LOOPBACK_ENTRYPOINT_SOURCE,
     '__cellhive-workers.js': `export * from 'cloudflare:workers'; import {waitUntil as original} from 'cloudflare:workers'; import {life} from '__cellhive-state.js'; export const waitUntil=p=>original(life.background(p));`,
     '__cellhive-managed.js': `
       import {WorkerEntrypoint,abortIsolate} from 'cloudflare:workers';
       import {runInvocation} from '__cellhive-quota.js';
       import {life${tailKey ? ',tailDebug' : ''}} from '__cellhive-state.js';
+      import {withLoopbackContext} from '__cellhive-loopback.js';
       import * as target from ${JSON.stringify(main)};
+      export default withLoopbackContext(target.default, ctx => life.context(ctx));
       const nonce=${JSON.stringify(nonce)};
       const failureAttributes=${failureAttributes.toString()};
       const diagnosticHeader='x-cellhive-invocation-failure';
@@ -300,19 +329,52 @@ export function invocationSource() {
         return original(...args);
       };
     }
+    function invocationState() {
+      return {logs:[],truncated:false,chars:0,background:[]};
+    }
+    async function drainBackground(background, settle) {
+      for(let i=0;i<background.length;){
+        const pending=background.slice(i);
+        i=background.length;
+        if(settle) await Promise.allSettled(pending);
+        else await Promise.all(pending);
+      }
+    }
+    export function prepareLoopbackContext(ctx) {
+      const original=ctx.waitUntil.bind(ctx);
+      Object.defineProperty(ctx,'waitUntil',{configurable:true,value:p=>trackBackground(p,original)});
+      return original;
+    }
+    export function drainLoopbackMethod(method) {
+      return function(...args) {
+        // Native loopback RPC starts a separate execution context. A local
+        // call to another method on this instance already has a task list.
+        if(contexts.getStore()) return Reflect.apply(method,this,args);
+        const state=invocationState();
+        return contexts.run(state,async()=>{
+          try {
+            const value=await Reflect.apply(method,this,args);
+            await drainBackground(state.background,false);
+            return value;
+          } catch(error) {
+            await drainBackground(state.background,true);
+            throw error;
+          }
+        });
+      };
+    }
     export async function loggedInvocation(fn,ctx) {
-      const state={logs:[],truncated:false,chars:0,background:[]};
+      const state=invocationState();
       return contexts.run(state,async()=>{
         const background=state.background;
-        const original=ctx.waitUntil.bind(ctx);
-        Object.defineProperty(ctx,'waitUntil',{configurable:true,value:p=>trackBackground(p,original)});
+        const original=prepareLoopbackContext(ctx);
         try {
           const value=await fn();
-          for(let i=0;i<background.length;){const pending=background.slice(i);i=background.length;await Promise.all(pending);}
+          await drainBackground(background,false);
           return {value,logs:state.logs,logs_truncated:state.truncated};
         }
         catch(error) {
-          for(let i=0;i<background.length;){const pending=background.slice(i);i=background.length;await Promise.allSettled(pending);}
+          await drainBackground(background,true);
           let message,stack='';try{message=String(error);}catch{message='[unprintable exception]';}
           try{if(error&&typeof error.stack==='string')stack=error.stack.slice(0,4096);}catch{}
           return {error:message.slice(0,2048),error_stack:stack,logs:state.logs,logs_truncated:state.truncated};

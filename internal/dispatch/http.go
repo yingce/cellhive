@@ -42,7 +42,7 @@ func NewHTTP(url, token string) *HTTPDispatcher {
 	return &HTTPDispatcher{
 		URL:    strings.TrimRight(url, "/"),
 		Token:  token,
-		Client: &http.Client{Timeout: 15 * time.Second},
+		Client: &http.Client{},
 	}
 }
 
@@ -63,7 +63,13 @@ func (d *HTTPDispatcher) Dispatch(ctx context.Context, t timer.Timer) error {
 	if err != nil {
 		return dispatchFailure(d.URL, "/v1/timers/dispatch", t.Worker, "encode", err, nil)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.URL+"/v1/timers/dispatch", bytes.NewReader(body))
+	timeout := 15 * time.Second
+	if t.Kind == timer.KindCron {
+		timeout = 90 * time.Second
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, d.URL+"/v1/timers/dispatch", bytes.NewReader(body))
 	if err != nil {
 		return dispatchFailure(d.URL, "/v1/timers/dispatch", t.Worker, "request", err, nil)
 	}

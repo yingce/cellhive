@@ -107,3 +107,27 @@ func TestHTTPDispatcherSendsNamespace(t *testing.T) {
 		t.Fatalf("target fields missing: %+v", b)
 	}
 }
+
+func TestHTTPDispatcherDeadlineByTimerKind(t *testing.T) {
+	for _, tc := range []struct {
+		kind timer.Kind
+		want time.Duration
+	}{
+		{timer.KindCron, 90 * time.Second},
+		{timer.KindDOAlarm, 15 * time.Second},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			d := NewHTTP("http://runtime", "")
+			d.Client.Transport = responseTransport(func(r *http.Request) (*http.Response, error) {
+				deadline, ok := r.Context().Deadline()
+				if remaining := time.Until(deadline); !ok || remaining <= tc.want-time.Second || remaining > tc.want {
+					t.Errorf("request budget = %v, want %v", remaining, tc.want)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})
+			if err := d.Dispatch(t.Context(), timer.New(1, tc.kind, "app/__timer__/worker", "slot")); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

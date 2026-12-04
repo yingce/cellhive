@@ -17,6 +17,95 @@ type recordingDispatcher struct {
 	err error
 }
 
+type dispatchFunc func(context.Context, Timer) error
+
+func (f dispatchFunc) Dispatch(ctx context.Context, tm Timer) error { return f(ctx, tm) }
+
+func TestRunnerSlowCronDoesNotBlockNewAlarm(t *testing.T) {
+	testRunnerDispatchesWhileOtherKindIsBusy(t,
+		New(1, KindCron, "demo/__cron__/web", "cron"),
+		New(1, KindDOAlarm, "demo/actor/alarm", "alarm"),
+	)
+}
+
+func TestRunnerSlowAlarmDoesNotBlockReclaimedCron(t *testing.T) {
+	testRunnerDispatchesWhileOtherKindIsBusy(t,
+		New(1, KindDOAlarm, "demo/actor/alarm", "alarm"),
+		New(1, KindCron, "demo/__cron__/web", "cron"),
+	)
+}
+
+func testRunnerDispatchesWhileOtherKindIsBusy(t *testing.T, slow, next Timer) {
+	t.Helper()
+	cs, err := cellstore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	stores := make(map[string]*Store)
+	for _, tm := range []Timer{slow, next} {
+		sc, err := cell.ParseScope(tm.Scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := cs.Cell(t.Context(), sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := NewStore(t.Context(), c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Upsert(t.Context(), tm); err != nil {
+			t.Fatal(err)
+		}
+		stores[tm.Scope] = st
+	}
+	slowStarted, finishSlow, nextStarted := make(chan struct{}, 2), make(chan struct{}), make(chan struct{}, 1)
+	reg := NewRegistry()
+	reg.Add(slow.Scope)
+	r := &Runner{
+		Registry: reg,
+		Interval: time.Millisecond,
+		Open: func(_ context.Context, scope string) (*Store, error) {
+			return stores[scope], nil
+		},
+		Dispatcher: dispatchFunc(func(ctx context.Context, tm Timer) error {
+			if tm.Scope == slow.Scope {
+				slowStarted <- struct{}{}
+				select {
+				case <-finishSlow:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			nextStarted <- struct{}{}
+			return nil
+		}),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); r.loop(ctx) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s did not dispatch", slow.Kind)
+	}
+	// Registration happens after the first timer starts, as when the fleet
+	// waker takes ownership of a Cron scope and adds it to the local registry.
+	reg.Add(next.Scope)
+	select {
+	case <-nextStarted:
+	case <-slowStarted:
+		t.Fatalf("same %s scope dispatched concurrently", slow.Kind)
+	case <-time.After(time.Second):
+		t.Fatalf("%s stalled behind the in-flight %s", next.Kind, slow.Kind)
+	}
+	close(finishSlow)
+}
+
 func (d *recordingDispatcher) Dispatch(_ context.Context, t Timer) error {
 	if d.err != nil {
 		return d.err

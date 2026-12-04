@@ -3746,6 +3746,8 @@ ADR-211 的指数退避只限制重试频率，没有次数上限。租户 handl
 
 本次补充平台侧安全网：新增 `CELLHIVE_CRON_MAX_ATTEMPTS`（默认 **10**，0=保持无上限）。`ScheduleRetryBounded` 在同一个 cell 事务内递增 attempt；达到预算时不写新的 retry 行，而是写 fired 标记、删除 timer 和 retry 行，`DispatchDueWithCommit` 输出 `timer dispatch exhausted`（含 `attempt`、`max_attempts`、`retry_scheduled=false`）并记录 `cron|exhausted` 指标。成功、`noRetry()` 和未达预算的失败仍沿用 ADR-211 的 5 秒→5 分钟退避；原 slot/due_ms 不变，cron 调度器会在下一个匹配分钟重新物化新的 slot。该预算只在平台侧兜底，不替代租户对永久错误的 `noRetry()` 处理。
 
+2026-12-04 HTTP 派发补充（本地修订）：Cron 请求可等待 90 秒，由每个 cell-agent 有界并行执行，每个 Cron scope 只运行一个派发批次。Cron 与其他定时器独立轮询，到期 Cron scope 在 DO Alarm 等派发等待期间仍可执行。收到成功响应后仍通过现有 owner 检查和耐久写入记录 fired。fleet waker 接管 Cron scope 后，若已开启本地 Timer Runner，则由该 Runner 完成派发。
+
 ## ADR-306 性能缓存与有界 I/O 的安全边界（2026-11-04，增量本地验收通过，未提交、未部署）
 
 本批增加资源限额及缓存可见性边界，不改变 owner/epoch/lineage 或 RPO=0 确认协议。源码实现、局部回归和整合验收分开记录，最新状态见 [known-issues](known-issues.md)。初始审计候选不是已经复现的性能缺陷，更不是统一的 P0。

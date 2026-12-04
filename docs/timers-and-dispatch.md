@@ -59,6 +59,7 @@ kind ∈ { do-alarm, cron, queue-delay, queue-retry, workflow-sleep, workflow-ti
 - 新 occurrence 包含分钟 slot + 表达式，保证**每表达式每 slot 去重**；错过不补跑。派发成功但 fired 尚未持久化的崩溃仍可能重投。
 - Timer Runner 和 fleet waker 在打开本地 SQLite 前确认或认领 owner；接管后从权威链恢复。没有过期 fired 行时，轮询不执行清理写事务。
 - 同一 Scheduler 进程对已成功持久确认的 `(scope, cron, UTC slot)` 只物化一次；新进程或新 owner 可按同一 token 安全重试，避免每秒产生无意义的 LTX 段。
+- Cron 的 HTTP 派发期限为 90 秒，覆盖等待即将到期的内容以及发布后的回调。每个 cell-agent 最多并行处理 8 个 Cron scope，同一 scope 串行处理。Cron 独立于其他定时器轮询，DO Alarm 等派发等待期间仍可发现并处理到期的 Cron scope。开启本地 Timer Runner 时，fleet waker 接管 Cron scope 后将其交给本地 Runner 执行。
 
 ## DO alarm
 

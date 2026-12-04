@@ -34,6 +34,7 @@ Public entry `:8081` + internal privileged dispatch `:8088`: resolves routes by 
 
 - Tenant `globalOutbound` = **public-only**; binding stubs keep their transport in the trusted platform host, not in tenant env.
 - The env patch (`bindings-wrapper.js` / `queue-wrapper.js`) keeps `this.env` consistent with the constructor parameter `env`.
+- The default export can be a handler object or a `WorkerEntrypoint` subclass. Bound HTTP, Cron, and Queue handlers construct the class in the current event, with bindings and execution context available as `this.env` and `this.ctx`. Dynamic workers retain native `exports.default` loopback RPC. HTTP loopback `ctx.waitUntil()` keeps its isolate alive. When a Cron handler awaits a default class RPC call, dispatch acknowledgment also waits for background tasks registered by that method.
 - **Does not hold bucket credentials**; only obtains the binding facade and scoped tokens.
 - Workflow callbacks cross `workerLoader` as a dispatcher-bound `WorkflowBridgeTarget extends RpcTarget` JSRPC argument, never as a `ServiceStub` or tenant-env value. By default, host-bound native Tail Fetchers capture `console.*`/exceptions from tenant Workers and service targets while log identity and credentials remain in the trusted host; runtime-level `CELLHIVE_TENANT_LOG_CAPTURE=off` disables capture.
 - Final WorkerCode (64 MiB) and estimated workerLoader env (1016 KiB) are rechecked before every dynamic load through shared `workerd/platform/budget.js`; the control-plane check does not replace this runtime defense.

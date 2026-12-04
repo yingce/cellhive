@@ -50,6 +50,7 @@ kind ∈ { do-alarm, cron, queue-delay, queue-retry, workflow-sleep, workflow-ti
 
 - The cron configuration is stored in the `__cron__` cell; the owner's cell-agent computes the next trigger time;
 - A unique key per minute slot guarantees **single execution per slot**; missed slots are not backfilled.
+- Cron HTTP dispatch has a 90-second deadline for work such as waiting for scheduled content and running post-publish callbacks. Each cell-agent processes up to eight Cron scopes concurrently and serializes dispatch within each scope. Cron polls independently of other timers, so it can discover and dispatch newly due scopes while a DO Alarm or another timer is in flight. With the local Timer Runner enabled, the fleet waker hands off reclaimed Cron scopes to that runner.
 
 ## DO alarm
 

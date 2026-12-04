@@ -29,6 +29,9 @@ var ErrResourceDeleted = errors.New("cell: resource incarnation is deleted")
 // reservedClassPrefix marks platform-owned classes.
 const reservedClassPrefix = "__"
 
+// CronClass is the cell class that holds a worker's Cron timers.
+const CronClass = "__cron__"
+
 // IsReservedClass reports whether the class is platform-owned.
 func (s Scope) IsReservedClass() bool {
 	return strings.HasPrefix(s.Class, reservedClassPrefix)

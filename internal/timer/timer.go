@@ -11,7 +11,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
+
+	"cellhive/internal/cell"
 )
 
 // Kind enumerates the unified timer kinds.
@@ -90,12 +93,28 @@ type registryEntry struct {
 }
 
 type Registry struct {
-	mu     sync.Mutex
-	scopes map[string]registryEntry
+	mu         sync.Mutex
+	scopes     map[string]registryEntry
+	cronScopes map[string]registryEntry
 }
 
 // NewRegistry creates an empty registry.
-func NewRegistry() *Registry { return &Registry{scopes: map[string]registryEntry{}} }
+func NewRegistry() *Registry {
+	return &Registry{
+		scopes:     make(map[string]registryEntry),
+		cronScopes: make(map[string]registryEntry),
+	}
+}
+
+// scopesFor selects the registry partition for a scope. The caller holds r.mu.
+func (r *Registry) scopesFor(scope string) map[string]registryEntry {
+	_, rest, _ := strings.Cut(scope, "/")
+	class, _, ok := strings.Cut(rest, "/")
+	if ok && class == cell.CronClass {
+		return r.cronScopes
+	}
+	return r.scopes
+}
 
 // Add records a scope as holding timers with an unknown due (checked next pass).
 func (r *Registry) Add(scope string) { r.Arm(scope, 0) }
@@ -106,19 +125,20 @@ func (r *Registry) Add(scope string) { r.Arm(scope, 0) }
 // avoid clobbering a producer update that landed while it was polling.
 func (r *Registry) Arm(scope string, dueMs int64) {
 	r.mu.Lock()
-	e := r.scopes[scope]
+	scopes := r.scopesFor(scope)
+	e := scopes[scope]
 	e.gen++
 	if e.due == 0 || dueMs == 0 || dueMs < e.due {
 		e.due = dueMs
 	}
-	r.scopes[scope] = e
+	scopes[scope] = e
 	r.mu.Unlock()
 }
 
 // Remove forgets a scope.
 func (r *Registry) Remove(scope string) {
 	r.mu.Lock()
-	delete(r.scopes, scope)
+	delete(r.scopesFor(scope), scope)
 	r.mu.Unlock()
 }
 
@@ -126,7 +146,7 @@ func (r *Registry) Remove(scope string) {
 // was removed/replaced while the runner was polling it).
 func (r *Registry) snapshot(scope string) (due int64, gen uint64, ok bool) {
 	r.mu.Lock()
-	e, ok := r.scopes[scope]
+	e, ok := r.scopesFor(scope)[scope]
 	r.mu.Unlock()
 	return e.due, e.gen, ok
 }
@@ -136,9 +156,10 @@ func (r *Registry) snapshot(scope string) (due int64, gen uint64, ok bool) {
 // runner's post-dispatch re-arm.
 func (r *Registry) setIfUnchanged(scope string, gen uint64, due int64) {
 	r.mu.Lock()
-	if e, ok := r.scopes[scope]; ok && e.gen == gen {
+	scopes := r.scopesFor(scope)
+	if e, ok := scopes[scope]; ok && e.gen == gen {
 		e.due = due
-		r.scopes[scope] = e
+		scopes[scope] = e
 	}
 	r.mu.Unlock()
 }
@@ -146,8 +167,9 @@ func (r *Registry) setIfUnchanged(scope string, gen uint64, due int64) {
 // removeIf unregisters a scope only when no producer updated it since snapshot.
 func (r *Registry) removeIf(scope string, gen uint64) {
 	r.mu.Lock()
-	if e, ok := r.scopes[scope]; ok && e.gen == gen {
-		delete(r.scopes, scope)
+	scopes := r.scopesFor(scope)
+	if e, ok := scopes[scope]; ok && e.gen == gen {
+		delete(scopes, scope)
 	}
 	r.mu.Unlock()
 }
@@ -156,8 +178,11 @@ func (r *Registry) removeIf(scope string, gen uint64) {
 func (r *Registry) List() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]string, 0, len(r.scopes))
+	out := make([]string, 0, len(r.scopes)+len(r.cronScopes))
 	for s := range r.scopes {
+		out = append(out, s)
+	}
+	for s := range r.cronScopes {
 		out = append(out, s)
 	}
 	return out
@@ -168,8 +193,25 @@ func (r *Registry) List() []string {
 func (r *Registry) Due(nowMs int64) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]string, 0, len(r.scopes))
-	for s, e := range r.scopes {
+	out := make([]string, 0, len(r.scopes)+len(r.cronScopes))
+	out = appendDue(out, r.scopes, nowMs)
+	return appendDue(out, r.cronScopes, nowMs)
+}
+
+func (r *Registry) dueRegular(nowMs int64) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return appendDue(make([]string, 0, len(r.scopes)), r.scopes, nowMs)
+}
+
+func (r *Registry) dueCron(nowMs int64) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return appendDue(make([]string, 0, len(r.cronScopes)), r.cronScopes, nowMs)
+}
+
+func appendDue(out []string, scopes map[string]registryEntry, nowMs int64) []string {
+	for s, e := range scopes {
 		if e.due == 0 || e.due <= nowMs {
 			out = append(out, s)
 		}

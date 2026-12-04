@@ -202,7 +202,9 @@ function managedHarness(handler, response) {
   vm.runInContext(failureSource.slice(failureSource.indexOf('export function invocationFailureAttributes')).replace(/^export /gm,''),c);
   if(response)c.life.response=response;
   const modules=managedModules({mainModule:'tenant.js'},'default','nonce',{},c.invocationFailureAttributes);
-  vm.runInContext(modules['__cellhive-managed.js'].replace(/^\s*import .*;$/gm,'').replace(/export class /g,'class ')+'\nglobalThis.entry=new CellHiveManagedFetch();',c);
+  vm.runInContext(modules['__cellhive-managed.js']
+    .replace(/^\s*(?:import |export default ).*;$/gm,'').replace(/export class /g,'class ')
+    +'\nglobalThis.entry=new CellHiveManagedFetch();',c);
   return c;
 }
 test('managed fetch preserves sanitized user throw before RPC serialization',async()=>{

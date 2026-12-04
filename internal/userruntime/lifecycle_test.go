@@ -100,7 +100,7 @@ func TestPublicReadyReclaimsIdleWorker(t *testing.T) {
 // v1 remains alive while its background task runs; v2 uses a new isolate.
 // Revisiting v1 after retirement reconstructs its module-scoped counter.
 func TestPublicWorkerVersionRetirement(t *testing.T) {
-	for _, kind := range []string{"object", "class", "imported"} {
+	for _, kind := range []string{"object", "class", "imported", "loopback"} {
 		t.Run(kind, func(t *testing.T) {
 			if _, err := FindWorkerd(); err != nil {
 				t.Skip(err)
@@ -111,6 +111,19 @@ func TestPublicWorkerVersionRetirement(t *testing.T) {
 			  return new Response(String(++n)); }};`
 			if kind == "class" {
 				body = `import {WorkerEntrypoint} from 'cloudflare:workers';let n=0;export default class extends WorkerEntrypoint {async fetch(req){if(new URL(req.url).pathname==='/background')this.ctx.waitUntil(new Promise(r=>setTimeout(r,500)).then(()=>fetch("MARKER")));return new Response(String(++n));}}`
+			}
+			if kind == "loopback" {
+				body = `import { WorkerEntrypoint, exports } from "cloudflare:workers";
+let n = 0;
+export default class extends WorkerEntrypoint {
+  async fetch(req) {
+    if (new URL(req.url).pathname === "/background") await exports.default.refresh();
+    return new Response(String(++n));
+  }
+  refresh() {
+    this.ctx.waitUntil(new Promise(resolve => setTimeout(resolve, 2000)).then(() => fetch("MARKER")));
+  }
+}`
 			}
 			if kind == "imported" {
 				body = strings.Replace(body, "let n=0;", "import {waitUntil} from 'cloudflare:workers';let n=0;", 1)
@@ -192,6 +205,9 @@ func TestPublicWorkerVersionRetirement(t *testing.T) {
 					t.Fatal("old version background was interrupted")
 				}
 				time.Sleep(20 * time.Millisecond)
+				if kind == "loopback" {
+					get("v2.test", "/ready")
+				}
 			}
 			time.Sleep(200 * time.Millisecond)
 			if s := get("v1.test", "/"); s != "1" {

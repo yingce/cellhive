@@ -20,6 +20,8 @@ type Waker struct {
 	DeadScopes func(ctx context.Context) ([]string, error)
 	Open       func(ctx context.Context, scope string) (*timer.Store, error)
 	Own        func(ctx context.Context, scope string) (bool, error)
+	// Handoff reports whether the local runner will dispatch a scope after Own.
+	Handoff func(scope string) bool
 	// Admit pins one prepared scope through open, dispatch, commit and reads.
 	Admit      func(context.Context, string) (func(), error)
 	Commit     func(ctx context.Context, scope string, fn func() error) error
@@ -161,6 +163,9 @@ func (w *Waker) Pass(ctx context.Context) (dispatched int, leader bool, err erro
 				continue
 			}
 			if !owned {
+				continue
+			}
+			if w.Handoff != nil && w.Handoff(scope) {
 				continue
 			}
 		}

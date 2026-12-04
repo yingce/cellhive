@@ -35,12 +35,22 @@ function lifecycleResponse(res) {
 }
 
 const tenant = tenantMod.default;
+const tenantIsEntrypoint = typeof tenant === "function" && tenant.prototype instanceof WorkerEntrypoint;
 import { prepareBindingEnv, runWithTrace } from "facades.js";
 import { runInvocation } from "__cellhive-quota.js";
 
 // Patch the importable env with local facades for binding API portions that
 // cannot cross RPC synchronously or must mutate caller-isolate state.
 prepareBindingEnv(__env, __cellhivePlatform);
+
+function invokeTenant(method, arg, env, ctx) {
+  const handler = tenantIsEntrypoint ? new tenant(ctx, env) : tenant;
+  if (typeof handler?.[method] !== "function") {
+    if (method === "fetch") return new Response("worker has no fetch handler", { status: 501 });
+    throw new Error("worker has no " + method + "() handler");
+  }
+  return tenantIsEntrypoint ? handler[method](arg) : handler[method](arg, env, ctx);
+}
 
 export class CellHiveHost extends WorkerEntrypoint {
   #bindings() {
@@ -49,11 +59,10 @@ export class CellHiveHost extends WorkerEntrypoint {
   }
 
   async fetch(req, _env, _ctx, onFailure) {
-    if (typeof tenant.fetch !== "function") return new Response("worker has no fetch handler", { status: 501 });
     return runWithTrace({ traceparent: traceOf(req), requestId: req.headers.get("x-request-id") },
       () => runInvocation(async () => {
         const bindings = withR2Metadata(this.#bindings());
-        try { return await tenant.fetch(req, bindings, this.ctx); }
+        try { return await invokeTenant("fetch", req, bindings, this.ctx); }
         catch (error) { if (onFailure) return onFailure(error); throw error; }
       }));
   }
@@ -84,7 +93,6 @@ export class CellHiveHost extends WorkerEntrypoint {
   }
 
   async handleQueueBody(payload, ctx=this.ctx) {
-    if (typeof tenant.queue !== "function") throw new Error("worker has no queue() handler");
     // CF MessageBatch parity (ADR-154): the batch is array-like (length/index,
     // what the platform has always passed) and also exposes .messages/.queue/
     // ackAll()/retryAll(). Built here because RPC structured clone drops
@@ -123,7 +131,7 @@ export class CellHiveHost extends WorkerEntrypoint {
     batch.ackAll = () => { for (const m of batch) if (m && m.id) markAck(m.id); };
     batch.retryAll = (opts) => { for (const m of batch) if (m && m.id) markRetry(m.id, opts && opts.delaySeconds); };
     return runWithTrace({ traceparent: traceparent || traceOf(batch), requestId: payload?.request_id }, async () => {
-      const result = await runInvocation(() => tenant.queue(batch, withR2Metadata(this.#bindings()), ctx));
+      const result = await runInvocation(() => invokeTenant("queue", batch, withR2Metadata(this.#bindings()), ctx));
       return { result, ack: outcomes.ack, retry: outcomes.retry };
     });
   }
@@ -143,12 +151,11 @@ export class CellHiveHost extends WorkerEntrypoint {
   }
 
   async handleScheduledBody(event, ctx=this.ctx) {
-    if (typeof tenant.scheduled !== "function") throw new Error("worker has no scheduled() handler");
     let noRetry = false;
     const controller = { scheduledTime: event.scheduledTime, cron: event.cron, noRetry() { noRetry = true; } };
     return runWithTrace({ traceparent: traceOf(event), requestId: event.request_id }, async () => {
       try {
-        const result = await runInvocation(() => tenant.scheduled(controller, withR2Metadata(this.#bindings()), ctx));
+        const result = await runInvocation(() => invokeTenant("scheduled", controller, withR2Metadata(this.#bindings()), ctx));
         return { ok: true, no_retry: noRetry, result: result === undefined ? null : result };
       } catch (e) {
         if (noRetry) return { ok: false, no_retry: true, error: String(e), error_stack: typeof e?.stack === "string" ? e.stack.slice(0,4096) : "" };
@@ -176,11 +183,8 @@ export class CellHiveHost extends WorkerEntrypoint {
   }
 }
 
-export default {
-  async fetch() {
-    return new Response("cellhive user-runtime wrapper");
-  },
-};
+// Keep the tenant's native default loopback RPC alongside the dispatch wrapper.
+export default tenant ?? {};
 
 
 // Static env objects can expose non-configurable binding properties, which makes
@@ -193,7 +197,6 @@ export function withR2Metadata(env) { return prepareBindingEnv(env, __cellhivePl
 // WorkerEntrypoint per request. Service-entrypoint addressing is dynamic-only;
 // the static ingress always calls this plain fetch.
 export async function handleFetch(req, env, ctx) {
-  if (typeof tenant.fetch !== "function") return new Response("worker has no fetch handler", { status: 501 });
   return runWithTrace({ traceparent: traceOf(req), requestId: req.headers.get("x-request-id") },
-    () => runInvocation(() => tenant.fetch(req, withR2Metadata(env), ctx)));
+    () => runInvocation(() => invokeTenant("fetch", req, withR2Metadata(env), ctx)));
 }

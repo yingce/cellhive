@@ -95,7 +95,7 @@ func DispatchDueWithCommit(ctx context.Context, st *Store, d Dispatcher, nowMs i
 				attrs = append(attrs, slog.String("error_code", code), slog.String("phase", "dispatch"))
 				if t.Worker != "" {
 					attrs = append(attrs, slog.String("worker", t.Worker))
-				} else if sc, e := cell.ParseScope(t.Scope); e == nil && t.Kind == KindCron && sc.Class == "__cron__" {
+				} else if sc, e := cell.ParseScope(t.Scope); e == nil && t.Kind == KindCron && sc.Class == cell.CronClass {
 					attrs = append(attrs, slog.String("worker", sc.ID))
 				}
 			}

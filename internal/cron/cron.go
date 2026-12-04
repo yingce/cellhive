@@ -10,10 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"cellhive/internal/cell"
 )
 
 // CronClass is the cell class that holds a worker's cron timers.
-const CronClass = "__cron__"
+const CronClass = cell.CronClass
 
 // field is one parsed cron field: a set of allowed values plus whether it was
 // written as a bare "*" (needed for the vixie dom/dow OR rule).

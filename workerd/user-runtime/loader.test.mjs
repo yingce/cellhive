@@ -124,7 +124,7 @@ test('non-fetch entrypoints keep the isolate alive until the handler settles', a
     .replace('export class CellHiveHost', 'class CellHiveHost')
     .replace('export function withR2Metadata', 'function withR2Metadata')
     .replace('export async function handleFetch', 'async function handleFetch')
-    .replace(/export default \{[\s\S]*?\n\};/, 'const defaultExport={};')
+    .replace('export default tenant ?? {};', '')
     + '\nglobalThis.CellHiveHost=CellHiveHost;globalThis.tenantMod=tenantMod;';
   const life = new Lifetime();
   const c = vm.createContext({

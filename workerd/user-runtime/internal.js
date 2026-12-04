@@ -2,7 +2,7 @@
 import { bindingStub, WorkflowBridgeTarget } from "bindings.js";
 import { authorized as verifyInternal, internalHeaders } from "jwt.js";
 import { budgetErrorBody, checkedWorkerGet, workerLimits } from "budget.js";
-import { BINDING_INIT_SOURCE, ByteLRU, cacheSource, sourceCache, textWeight, jsonWeight, quotaSource, invocationSource, tenantModules } from "lifecycle.js";
+import { BINDING_INIT_SOURCE, LOOPBACK_ENTRYPOINT_SOURCE, ByteLRU, cacheSource, sourceCache, textWeight, jsonWeight, quotaSource, invocationSource, tenantModules } from "lifecycle.js";
 import { exportLogRecords, exportSpans, traceIds } from "telemetry.js";
 import { decode, encode } from "rpc-codec.js";
 export { KV, D1Database, R2Bucket, QueueProducer, ServiceBinding, AI, Images, Hyperdrive , DurableObjectNamespace, WorkflowBinding, Vectorize } from "bindings.js";
@@ -132,7 +132,7 @@ async function dispatchTimers(req, env, ctx) {
   const invocation = await startInvocation(env, body, "cron");
   let stub;
   try {
-    stub = await loadWorker(env, ctx, body);
+    stub = await loadWorker(env, ctx, body, true);
   } catch (e) {
     await finishInvocationBestEffort(env, invocation, {error:String(e), error_stack:typeof e?.stack === "string"?e.stack:"", failure_stage:"worker_load"});
     return workerLoadFailure(e);
@@ -512,7 +512,7 @@ function tenantEnv(env, ctx, spec, vars) {
   return out;
 }
 
-async function loadWorker(env, ctx, body) {
+async function loadWorker(env, ctx, body, cron = false) {
   await refreshLogCapture(env);
   const spec = await specFor(env, body);
   const tailOn = spec.ok !== false && tailEnabled(env, body.namespace, body.worker);
@@ -520,7 +520,7 @@ async function loadWorker(env, ctx, body) {
   // Use resolved metadata so legacy producers need not supply storage_id.
   const resolvedVersion = body.version > 0 ? body.version : spec.version;
   const ver = resolvedVersion != null ? `${resolvedVersion}-` : "";
-  const loaderId = `${body.namespace}/${body.worker}@${ver}${body.bundle_sha}${spec.storage_id ? "~s" + encodeURIComponent(spec.storage_id) : ""}${variantSuffix(tailOn)}`;
+  const loaderId = `${body.namespace}/${body.worker}@${ver}${body.bundle_sha}${spec.storage_id ? "~s" + encodeURIComponent(spec.storage_id) : ""}${variantSuffix(tailOn)}${cron ? "~cron" : ""}`;
   const cached = dispatchWorkers.get(loaderId);
   if (cached) {
     cached.lastUsed = Date.now();
@@ -533,7 +533,15 @@ async function loadWorker(env, ctx, body) {
     limits: workerLimits(body.limits || spec.limits),
     mainModule: "entry.js",
     modules: {
-      "entry.js": `export * from "wrapper.js"; export { CellHiveLifecycle } from "__cellhive-lifecycle.js";`,
+      "entry.js": cron ? `
+        import tenant from "wrapper.js";
+        import {withLoopbackContext} from "__cellhive-loopback.js";
+        import {prepareLoopbackContext, drainLoopbackMethod} from "__cellhive-invocation.js";
+        export default withLoopbackContext(tenant, prepareLoopbackContext, drainLoopbackMethod);
+        export * from "wrapper.js";
+        export { CellHiveLifecycle } from "__cellhive-lifecycle.js";
+      ` : `export * from "wrapper.js"; export { default } from "wrapper.js"; export { CellHiveLifecycle } from "__cellhive-lifecycle.js";`,
+      ...(cron ? {"__cellhive-loopback.js": LOOPBACK_ENTRYPOINT_SOURCE} : {}),
       "__cellhive-lifecycle.js": `import { WorkerEntrypoint, abortIsolate } from "cloudflare:workers"; export class CellHiveLifecycle extends WorkerEntrypoint { retire() { abortIsolate("cellhive: retired"); } }`,
       "wrapper.js": platformConsts(spec && spec.bindings, tailKey) + env.WRAPPER_SRC,
       "__cellhive-bindings.js": platformConsts(spec && spec.bindings) + BINDING_INIT_SOURCE,
