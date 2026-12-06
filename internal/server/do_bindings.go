@@ -22,11 +22,21 @@ func (s *Server) bindingSpecFor(ctx context.Context, ns, worker string, version 
 	if err != nil || !ok {
 		return nil, nil
 	}
+	return s.bindingSpecForView(ctx, v)
+}
+
+func (s *Server) bindingSpecForView(ctx context.Context, v control.WorkerView) (map[string]any, map[string]string) {
+	ns, worker := v.Namespace, v.Worker
 	deleted := map[string]bool{}
 	for _, d := range v.DeletedClasses {
 		deleted[d] = true
 	}
 	spec := map[string]any{}
+	if v.AssetsSHA != "" && v.Assets != nil && v.Assets.Binding != "" {
+		spec[v.Assets.Binding] = map[string]any{
+			"kind": "assets", "ns": ns, "worker": worker, "token": v.AssetsSHA, "config": v.Assets,
+		}
+	}
 	for _, b := range v.Bindings {
 		claims := map[string]any{"ns": ns, "kind": b.Type, "name": b.Name}
 		if b.Type == "kv" && b.ID != "" {

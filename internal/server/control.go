@@ -154,6 +154,8 @@ func (s *Server) buildAdminHandler() http.Handler {
 	mux.HandleFunc("POST /v1/control/resource", s.adminAuth(s.handleControlResource))
 	mux.HandleFunc("POST /v1/control/deploy", s.adminAuth(s.handleControlDeploy))
 	mux.HandleFunc("POST /v1/control/promote", s.adminAuth(s.handleControlPromote))
+	mux.HandleFunc("POST /v1/control/worker/lifecycle", s.adminAuth(s.handleWorkerLifecycle))
+	mux.HandleFunc("GET /v1/control/worker/lifecycle", s.adminAuth(s.handleWorkerLifecycleCapability))
 	mux.HandleFunc("POST /v1/control/rollback", s.adminAuth(s.handleControlRollback))
 	mux.HandleFunc("POST /v1/control/route", s.adminAuth(s.handleControlRoutePut))
 	mux.HandleFunc("POST /v1/control/domain", s.adminAuth(s.handleControlDomainAdd))
@@ -762,6 +764,7 @@ func (s *Server) handleControlResource(w http.ResponseWriter, r *http.Request) {
 type deployReq struct {
 	inheritConsumerIDs bool
 	StageOnly          bool                  `json:"stage_only,omitempty"`
+	StageReinstall     bool                  `json:"stage_reinstall,omitempty"`
 	Namespace          string                `json:"namespace"`
 	Worker             string                `json:"worker"`
 	BundleSHA          string                `json:"bundle_sha"`
@@ -1129,7 +1132,7 @@ func (s *Server) handleControlDeploy(w http.ResponseWriter, r *http.Request) {
 		stage = "deploy"
 		var e error
 		v, e = s.Control.Deploy(r.Context(), req.Namespace, req.Worker, control.DeploySpec{
-			StageOnly: req.StageOnly,
+			StageOnly: req.StageOnly, StageReinstall: req.StageReinstall,
 			BundleSHA: req.BundleSHA, AssetsSHA: req.AssetsSHA, Assets: req.Assets,
 			Bindings: req.Bindings, Vars: req.Vars, Consumers: req.Consumers, Crons: req.Crons,
 			IdempotencyKey: req.IdempotencyKey,
@@ -1172,9 +1175,10 @@ func (s *Server) handleControlDeploy(w http.ResponseWriter, r *http.Request) {
 }
 
 type promoteReq struct {
-	Namespace string `json:"namespace"`
-	Worker    string `json:"worker"`
-	Version   int    `json:"version"`
+	Namespace string                  `json:"namespace"`
+	Worker    string                  `json:"worker"`
+	Version   int                     `json:"version"`
+	Guard     *control.PromotionGuard `json:"guard,omitempty"`
 }
 
 func (s *Server) handleControlPromote(w http.ResponseWriter, r *http.Request) {
@@ -1194,8 +1198,12 @@ func (s *Server) handleControlPromote(w http.ResponseWriter, r *http.Request) {
 	var wk control.Worker
 	if err := s.capturedWrite(r.Context(), control.ScopeFor(req.Namespace), func() error {
 		var e error
-		wk, e = s.Control.Promote(r.Context(), req.Namespace, req.Worker, req.Version, actorFor(r.Context()))
-		if e == nil {
+		if req.Guard != nil {
+			wk, e = s.Control.PromoteExact(r.Context(), req.Namespace, req.Worker, req.Version, actorFor(r.Context()), *req.Guard)
+		} else {
+			wk, e = s.Control.Promote(r.Context(), req.Namespace, req.Worker, req.Version, actorFor(r.Context()))
+		}
+		if e == nil && req.Guard == nil {
 			s.ensureBuiltinHost(r.Context(), req.Namespace, req.Worker, "")
 		}
 		return e

@@ -37,6 +37,12 @@ cellhive deploy
   6. user-runtime pulls the new projection within TTL and takes effect (ADR-031)
 ```
 
+### Lifecycle calls to an exact Worker version
+
+A platform service can submit `version`, `bundle_sha`, `storage_id`, `event`, a signed `context` and `request_id` to `POST /v1/control/worker/lifecycle?namespace=<ns>&worker=<worker>` with a namespace-scoped management credential. The version must be positive and the stored bundle and storage identity must match a live Worker. Dispatch uses the version's own bindings and secrets and a fixed lifecycle path. Public traffic, active version and Cron ownership use the normal publication flow. The caller keeps the receipt and treats timeouts as unknown.
+
+Use the same namespace management credential with `GET /v1/control/worker/lifecycle?namespace=<ns>` to probe protocol 1. After deploying with `stage_only: true`, `PATCH /client/v4/accounts/<ns>/workers/workers/<worker>/versions/<number>` creates a staged secret snapshot from the specified version. For reinstalling a retired Worker, `stage_reinstall: true` clears the active pointer before staging the replacement. Send `guard: {expected_active,bundle_sha,storage_id}` to `POST /v1/control/promote` to switch the active version only if the identity and expected active version match. Guarded promotion removes CellHive’s built-in domain so the caller can manage the hostname.
+
 ## Resource Lifecycle (Reject Automatic Provisioning)
 
 Wrangler's "automatic resource creation without id" is **rejected** (wrangler-compat.md): resources must be explicitly created by the control plane. The CLI must provide:

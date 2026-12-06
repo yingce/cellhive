@@ -97,7 +97,9 @@ type AssetsConfig struct {
 type DeploySpec struct {
 	// StageOnly persists a version without activating it.
 	StageOnly bool `json:",omitempty"`
-	BundleSHA string
+	// StageReinstall clears a retired Worker's pointers without activating a version.
+	StageReinstall bool `json:",omitempty"`
+	BundleSHA      string
 	// IdempotencyKey, when set, makes a repeated deploy return the version
 	// created by the first call instead of allocating a new one.
 	IdempotencyKey string
@@ -122,6 +124,7 @@ type DeploySpec struct {
 type Release struct {
 	Version   int      `json:"version"`
 	BundleSHA string   `json:"bundle_sha"`
+	StorageID string   `json:"storage_id,omitempty"`
 	Actors    string   `json:"actor,omitempty"`
 	CreatedMs int64    `json:"created_ms"`
 	Active    bool     `json:"active"`

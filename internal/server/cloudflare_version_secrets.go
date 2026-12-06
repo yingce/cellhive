@@ -19,9 +19,14 @@ func (s *Server) handleCloudflareVersionSecretPatch(w http.ResponseWriter, r *ht
 	if !s.authorizeNS(w, r, ns) {
 		return
 	}
-	if r.PathValue("version_id") != "latest" {
-		writeErr(w, 400, "unsupported_version", "secret patch must target latest")
-		return
+	var baseVersion int
+	if id := r.PathValue("version_id"); id != "latest" {
+		var err error
+		baseVersion, err = strconv.Atoi(id)
+		if err != nil || baseVersion <= 0 {
+			writeErr(w, 400, "unsupported_version", "secret patch requires a version number or latest")
+			return
+		}
 	}
 	var in struct {
 		Env         map[string]json.RawMessage `json:"env"`
@@ -49,7 +54,7 @@ func (s *Server) handleCloudflareVersionSecretPatch(w http.ResponseWriter, r *ht
 	var number int
 	err := s.capturedWrite(r.Context(), control.ScopeFor(ns), func() error {
 		var err error
-		number, err = s.Control.StageSecretChanges(r.Context(), ns, worker, changes, actorFor(r.Context()))
+		number, err = s.Control.StageSecretChangesFrom(r.Context(), ns, worker, baseVersion, changes, actorFor(r.Context()))
 		return err
 	})
 	if err != nil {

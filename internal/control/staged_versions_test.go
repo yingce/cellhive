@@ -148,3 +148,103 @@ func TestStagedSecretDeleteLeavesActiveSnapshot(t *testing.T) {
 		t.Fatalf("staging emitted deployment: %v", err)
 	}
 }
+
+func TestStageSecretChangesFromExplicitVersion(t *testing.T) {
+	s := newStore(t, true)
+	ctx := t.Context()
+	if _, err := s.CreateApp(ctx, "acme", "ops"); err != nil {
+		t.Fatal(err)
+	}
+	active, err := s.Deploy(ctx, "acme", "api", DeploySpec{BundleSHA: "active"}, "ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := s.Deploy(ctx, "acme", "api", DeploySpec{StageOnly: true, BundleSHA: "target"}, "ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.Deploy(ctx, "acme", "api", DeploySpec{StageOnly: true, BundleSHA: "other"}, "ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "selected-version-secret"
+	number, err := s.StageSecretChangesFrom(ctx, "acme", "api", staged.Number, map[string]*string{"TOKEN": &secret}, "ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, ok, err := s.VersionEnv(ctx, "acme", "api", number)
+	if err != nil || !ok || number <= other.Number || pinned.BundleSHA != staged.BundleSHA {
+		t.Fatalf("patched version does not clone the selected base: %v", err)
+	}
+	view, ok, err := s.WorkerEnv(ctx, "acme", "api")
+	if err != nil || !ok || view.Version != active.Number {
+		t.Fatalf("active version changed: %v", err)
+	}
+}
+
+func TestPromoteExactRejectsChangedActiveRevision(t *testing.T) {
+	s := newStore(t, true)
+	ctx := t.Context()
+	if _, err := s.CreateApp(ctx, "acme", "ops"); err != nil {
+		t.Fatal(err)
+	}
+	v1, err := s.Deploy(ctx, "acme", "api", DeploySpec{BundleSHA: "before"}, "ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.Deploy(ctx, "acme", "api", DeploySpec{StageOnly: true, BundleSHA: "target"}, "ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := PromotionGuard{ExpectedActive: v1.Number, BundleSHA: target.BundleSHA, StorageID: target.StorageID}
+	wrong := guard
+	wrong.StorageID = "wrong-incarnation"
+	if _, err := s.PromoteExact(ctx, "acme", "api", target.Number, "ops", wrong); err == nil {
+		t.Fatal("accepted old worker identity")
+	}
+	another, err := s.Deploy(ctx, "acme", "api", DeploySpec{BundleSHA: "newer"}, "ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PromoteExact(ctx, "acme", "api", target.Number, "ops", guard); err == nil {
+		t.Fatal("replaced a different active version")
+	}
+	guard.ExpectedActive = another.Number
+	for attempt := 0; attempt < 2; attempt++ {
+		worker, err := s.PromoteExact(ctx, "acme", "api", target.Number, "ops", guard)
+		if err != nil || worker.Active != target.Number || worker.Previous != another.Number {
+			t.Fatalf("promotion must converge without changing its prior version: %v", err)
+		}
+	}
+}
+
+func TestStagedReinstallKeepsWorkerInactiveUntilPromotion(t *testing.T) {
+	s := newStore(t, true)
+	ctx := t.Context()
+	if _, err := s.CreateApp(ctx, "acme", "ops"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Deploy(ctx, "acme", "api", DeploySpec{BundleSHA: "before"}, "ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteWorker(ctx, "acme", "api", "ops"); err != nil {
+		t.Fatal(err)
+	}
+	staged, err := s.Deploy(ctx, "acme", "api", DeploySpec{BundleSHA: "reinstalled", StageOnly: true, StageReinstall: true}, "ops")
+	if err != nil || staged.StorageID != before.StorageID {
+		t.Fatalf("staged reinstall failed or changed storage identity: %+v %v", staged, err)
+	}
+	if _, active, err := s.WorkerEnv(ctx, "acme", "api"); err != nil || active {
+		t.Fatalf("reinstalled Worker became active before promotion: %v %v", active, err)
+	}
+	if _, err := s.PromoteExact(ctx, "acme", "api", staged.Number, "ops", PromotionGuard{
+		ExpectedActive: 0, BundleSHA: staged.BundleSHA, StorageID: staged.StorageID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	live, ok, err := s.WorkerEnv(ctx, "acme", "api")
+	if err != nil || !ok || live.Version != staged.Number {
+		t.Fatalf("the exact reinstalled version is not active: %+v %v", live, err)
+	}
+}

@@ -1281,6 +1281,9 @@ func newStorageID() string {
 // Deploy allocates the next immutable version in one transaction. Unless
 // StageOnly is set, it also activates that version and records a deployment.
 func (s *Store) Deploy(ctx context.Context, ns, worker string, spec DeploySpec, actor string) (Version, error) {
+	if spec.StageReinstall && !spec.StageOnly {
+		return Version{}, fmt.Errorf("control: staged reinstall requires stage-only deploy")
+	}
 	fingerprint := ""
 	if spec.IdempotencyKey != "" {
 		copy := spec
@@ -1363,7 +1366,18 @@ func (s *Store) Deploy(ctx context.Context, ns, worker string, spec DeploySpec, 
 				return err
 			}
 			if deleted != 0 {
-				return fmt.Errorf("control: cannot stage a deleted worker or app")
+				if !spec.StageReinstall {
+					return fmt.Errorf("control: cannot stage a deleted worker or app")
+				}
+				// Keep the storage identity but prevent the former active revision
+				// from serving while the new installation's hook runs.
+				if _, err := t.ExecContext(ctx, `UPDATE workers SET deleted_ms=0, active=0, previous=0
+					WHERE ns=? AND name=? AND deleted_ms>0`, ns, worker); err != nil {
+					return err
+				}
+				if _, err := t.ExecContext(ctx, `DELETE FROM purges WHERE ns=? AND worker=?`, ns, worker); err != nil {
+					return err
+				}
 			}
 		}
 		var active, previous int
@@ -1535,9 +1549,9 @@ func (s *Store) Releases(ctx context.Context, ns, worker string) ([]Release, err
 		return nil, err
 	}
 	var active int
-	_ = c.DB.QueryRowContext(ctx, `SELECT active FROM workers WHERE ns=? AND name=?`, ns, worker).Scan(&active)
+	_ = c.DB.QueryRowContext(ctx, `SELECT active FROM workers WHERE ns=? AND name=? AND deleted_ms=0`, ns, worker).Scan(&active)
 	rows, err := c.DB.QueryContext(ctx,
-		`SELECT number, bundle_sha, actor, created_ms, crons FROM versions WHERE ns=? AND worker=? ORDER BY number DESC`,
+		`SELECT number, bundle_sha, storage_id, actor, created_ms, crons FROM versions WHERE ns=? AND worker=? ORDER BY number DESC`,
 		ns, worker)
 	if err != nil {
 		return nil, err
@@ -1547,7 +1561,7 @@ func (s *Store) Releases(ctx context.Context, ns, worker string) ([]Release, err
 	for rows.Next() {
 		var r Release
 		var crons string
-		if err := rows.Scan(&r.Version, &r.BundleSHA, &r.Actors, &r.CreatedMs, &crons); err != nil {
+		if err := rows.Scan(&r.Version, &r.BundleSHA, &r.StorageID, &r.Actors, &r.CreatedMs, &crons); err != nil {
 			return nil, err
 		}
 		r.Active = r.Version == active
@@ -1597,6 +1611,25 @@ func (s *Store) DeploymentEvents(ctx context.Context, ns, worker string, limit i
 
 // Promote switches a worker's active version, remembering the previous one.
 func (s *Store) Promote(ctx context.Context, ns, worker string, version int, actor string) (Worker, error) {
+	return s.promote(ctx, ns, worker, version, actor, nil)
+}
+
+type PromotionGuard struct {
+	ExpectedActive int    `json:"expected_active"`
+	BundleSHA      string `json:"bundle_sha"`
+	StorageID      string `json:"storage_id"`
+}
+
+// PromoteExact fences the active version and validates the candidate identity
+// in the transaction that switches traffic. A completed promotion is replayable.
+func (s *Store) PromoteExact(ctx context.Context, ns, worker string, version int, actor string, guard PromotionGuard) (Worker, error) {
+	if version <= 0 || guard.ExpectedActive < 0 || guard.BundleSHA == "" || guard.StorageID == "" {
+		return Worker{}, fmt.Errorf("control: invalid exact promotion target")
+	}
+	return s.promote(ctx, ns, worker, version, actor, &guard)
+}
+
+func (s *Store) promote(ctx context.Context, ns, worker string, version int, actor string, guard *PromotionGuard) (Worker, error) {
 	if err := validateNS(ns); err != nil {
 		return Worker{}, err
 	}
@@ -1621,6 +1654,25 @@ func (s *Store) Promote(ctx context.Context, ns, worker string, version int, act
 		}
 		if err != nil {
 			return err
+		}
+		if guard != nil {
+			var match int
+			err := t.QueryRowContext(ctx, `SELECT EXISTS (
+				SELECT 1 FROM versions v JOIN workers w ON w.ns=v.ns AND w.name=v.worker
+				JOIN apps a ON a.ns=w.ns
+				WHERE v.ns=? AND v.worker=? AND v.number=? AND v.bundle_sha=? AND v.storage_id=?
+				  AND w.storage_id=v.storage_id AND w.deleted_ms=0 AND a.deleted_ms=0
+			)`, ns, worker, version, guard.BundleSHA, guard.StorageID).Scan(&match)
+			if err != nil {
+				return err
+			}
+			if match == 0 || (active != version && active != guard.ExpectedActive) {
+				return fmt.Errorf("control: exact promotion target or active version changed")
+			}
+			// App lifecycle promotion exposes only VWork's separately managed host.
+			if _, err := t.ExecContext(ctx, `DELETE FROM hosts WHERE ns=? AND kind='builtin' AND worker=?`, ns, worker); err != nil {
+				return err
+			}
 		}
 		if active == version {
 			out = Worker{Name: worker, Active: active, Previous: previous}
@@ -2352,6 +2404,28 @@ func (s *Store) VersionEnv(ctx context.Context, ns, worker string, number int) (
 		StorageID: v.StorageID, CompatDate: v.CompatDate, CompatFlags: v.CompatFlags, Limits: v.Limits,
 		HostLabel: hostLabel, ClassStorage: aliases, DeletedClasses: deleted,
 	}, true, nil
+}
+
+// ExecutableVersionEnv rejects retired Workers and versions from a prior
+// incarnation before loading the pinned environment.
+func (s *Store) ExecutableVersionEnv(ctx context.Context, ns, worker string, number int, storageID string) (WorkerView, bool, error) {
+	if number <= 0 || storageID == "" {
+		return WorkerView{}, false, nil
+	}
+	c, err := s.cell(ctx)
+	if err != nil {
+		return WorkerView{}, false, err
+	}
+	var current int
+	err = c.DB.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM workers w JOIN apps a ON a.ns=w.ns
+		WHERE w.ns=? AND w.name=? AND w.storage_id=? AND w.deleted_ms=0 AND a.deleted_ms=0
+	)`, ns, worker, storageID).Scan(&current)
+	if err != nil || current == 0 {
+		return WorkerView{}, false, err
+	}
+	env, found, err := s.VersionEnv(ctx, ns, worker, number)
+	return env, found && env.StorageID == storageID, err
 }
 
 // VersionEnvBySHA returns the environment of the newest version carrying the

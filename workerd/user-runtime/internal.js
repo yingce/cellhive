@@ -5,7 +5,7 @@ import { budgetErrorBody, checkedWorkerGet, workerLimits } from "budget.js";
 import { BINDING_INIT_SOURCE, LOOPBACK_ENTRYPOINT_SOURCE, ByteLRU, cacheSource, sourceCache, textWeight, jsonWeight, quotaSource, invocationSource, tenantModules } from "lifecycle.js";
 import { exportLogRecords, exportSpans, traceIds } from "telemetry.js";
 import { decode, encode } from "rpc-codec.js";
-export { KV, D1Database, R2Bucket, QueueProducer, ServiceBinding, AI, Images, Hyperdrive , DurableObjectNamespace, WorkflowBinding, Vectorize } from "bindings.js";
+export { KV, D1Database, R2Bucket, QueueProducer, ServiceBinding, AI, Images, Hyperdrive , DurableObjectNamespace, WorkflowBinding, Vectorize, Assets } from "bindings.js";
 export { TenantTail } from "log-tail.js";
 import { tailQuery, readLogCapture } from "log-tail.js";
 //

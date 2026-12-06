@@ -151,6 +151,11 @@ func (s *Store) VersionSecretNames(ctx context.Context, ns, worker string, numbe
 // StageSecretChanges clones the latest version and patches only its secret snapshot.
 // The baseline secrets and the running version are untouched until promotion.
 func (s *Store) StageSecretChanges(ctx context.Context, ns, worker string, changes map[string]*string, actor string) (int, error) {
+	return s.StageSecretChangesFrom(ctx, ns, worker, 0, changes, actor)
+}
+
+// StageSecretChangesFrom clones the specified immutable version. Zero means latest.
+func (s *Store) StageSecretChangesFrom(ctx context.Context, ns, worker string, baseVersion int, changes map[string]*string, actor string) (int, error) {
 	if err := validateNS(ns); err != nil {
 		return 0, err
 	}
@@ -180,11 +185,11 @@ func (s *Store) StageSecretChanges(ctx context.Context, ns, worker string, chang
 	}
 	var next int
 	err = tx(ctx, c, func(t *sql.Tx) error {
-		var active int
-		if err := t.QueryRowContext(ctx, `SELECT COALESCE(MAX(number),0) FROM versions WHERE ns=? AND worker=?`, ns, worker).Scan(&active); err != nil {
+		var latest int
+		if err := t.QueryRowContext(ctx, `SELECT COALESCE(MAX(number),0) FROM versions WHERE ns=? AND worker=?`, ns, worker).Scan(&latest); err != nil {
 			return err
 		}
-		if active == 0 {
+		if latest == 0 {
 			return ErrNoVersion
 		}
 		var blocked int
@@ -197,7 +202,11 @@ func (s *Store) StageSecretChanges(ctx context.Context, ns, worker string, chang
 		if blocked > 0 {
 			return fmt.Errorf("control: worker deletion in progress")
 		}
-		next = active + 1
+		source := baseVersion
+		if source == 0 {
+			source = latest
+		}
+		next = latest + 1
 		now := s.now().UnixMilli()
 		res, err := t.ExecContext(ctx, `INSERT INTO versions
 		(ns,worker,number,bundle_sha,assets_sha,storage_id,session_policy,
@@ -206,7 +215,7 @@ func (s *Store) StageSecretChanges(ctx context.Context, ns, worker string, chang
 		SELECT ns,worker,?,bundle_sha,assets_sha,storage_id,session_policy,
 		 bindings,vars,consumers,crons,assets,compat_date,compat_flags,limits,
 		 ?,?,1,log_policy FROM versions WHERE ns=? AND worker=? AND number=?`,
-			next, now, actor, ns, worker, active)
+			next, now, actor, ns, worker, source)
 		if err != nil {
 			return err
 		}
@@ -214,17 +223,17 @@ func (s *Store) StageSecretChanges(ctx context.Context, ns, worker string, chang
 			return ErrNoVersion
 		}
 		if _, err := t.ExecContext(ctx, `INSERT INTO version_secrets(ns,worker,number,key,wrapped_dek,ciphertext,updated_ms)
- SELECT ns,worker,?,key,wrapped_dek,ciphertext,updated_ms FROM version_secrets WHERE ns=? AND worker=? AND number=?`, next, ns, worker, active); err != nil {
+ SELECT ns,worker,?,key,wrapped_dek,ciphertext,updated_ms FROM version_secrets WHERE ns=? AND worker=? AND number=?`, next, ns, worker, source); err != nil {
 			return err
 		}
 		if _, err := t.ExecContext(ctx, `INSERT INTO version_bundle_refs(ns,worker,number,sha)
-		SELECT ns,worker,?,sha FROM version_bundle_refs WHERE ns=? AND worker=? AND number=?`, next, ns, worker, active); err != nil {
+		SELECT ns,worker,?,sha FROM version_bundle_refs WHERE ns=? AND worker=? AND number=?`, next, ns, worker, source); err != nil {
 			return err
 		}
 		if _, err := t.ExecContext(ctx, `INSERT INTO bindings
 		(ns,worker,number,name,type,id,class_name,entrypoint,pin_sha)
 		SELECT ns,worker,?,name,type,id,class_name,entrypoint,pin_sha
-		FROM bindings WHERE ns=? AND worker=? AND number=?`, next, ns, worker, active); err != nil {
+		FROM bindings WHERE ns=? AND worker=? AND number=?`, next, ns, worker, source); err != nil {
 			return err
 		}
 		for key, value := range changes {
