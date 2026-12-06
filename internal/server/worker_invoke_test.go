@@ -13,7 +13,7 @@ import (
 	"cellhive/internal/control"
 )
 
-func TestWorkerLifecycleUsesExactVersionAndLeavesActiveWorker(t *testing.T) {
+func TestWorkerInvokeUsesExactVersionAndLeavesActiveWorker(t *testing.T) {
 	s, token := scopedServer(t, "acme")
 	ctx := t.Context()
 	if _, err := s.Control.CreateApp(ctx, "acme", "ops"); err != nil {
@@ -50,6 +50,7 @@ func TestWorkerLifecycleUsesExactVersionAndLeavesActiveWorker(t *testing.T) {
 		Method    string            `json:"method"`
 		Vars      map[string]string `json:"vars"`
 		Headers   map[string]string `json:"headers"`
+		Body      []byte            `json:"body"`
 	}
 	var calls atomic.Int32
 	received := make(chan dispatch, 4)
@@ -64,11 +65,12 @@ func TestWorkerLifecycleUsesExactVersionAndLeavesActiveWorker(t *testing.T) {
 		}
 		received <- body
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("{\"status\":\"completed\"}"))
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("worker-output"))
 	}))
 	defer runtime.Close()
 	s.Cfg.DispatchURL = runtime.URL
-	const capability = "/v1/control/worker/lifecycle?namespace=acme"
+	const capability = "/v1/control/worker/invoke?namespace=acme"
 	for _, check := range []struct {
 		path, bearer string
 		status       int
@@ -82,8 +84,8 @@ func TestWorkerLifecycleUsesExactVersionAndLeavesActiveWorker(t *testing.T) {
 			t.Fatalf("unexpected capability response: %d %s", resp.Code, resp.Body.String())
 		}
 	}
-	body := map[string]any{"version": version, "bundle_sha": staged.BundleSHA, "storage_id": staged.StorageID, "event": "upgrade", "context": "signed-context", "request_id": "request-one"}
-	const path = "/v1/control/worker/lifecycle?namespace=acme&worker=api"
+	body := map[string]any{"version": version, "bundle_sha": staged.BundleSHA, "storage_id": staged.StorageID, "method": "POST", "path": "/preview?mode=check", "headers": map[string]string{"x-client-context": "caller-context", "x-request-id": "request-one"}, "body": "aGludA=="}
+	const path = "/v1/control/worker/invoke?namespace=acme&worker=api"
 	check := func(target, bearer string, data map[string]any, expected int) {
 		t.Helper()
 		encoded, err := json.Marshal(data)
@@ -94,8 +96,14 @@ func TestWorkerLifecycleUsesExactVersionAndLeavesActiveWorker(t *testing.T) {
 		if rr.Code != expected {
 			t.Fatalf("got %d, want %d: %s", rr.Code, expected, rr.Body.String())
 		}
-		if expected == 200 && rr.Body.String() != "{\"status\":\"completed\"}" {
-			t.Fatalf("unexpected receipt %q", rr.Body.String())
+		if expected == 200 {
+			var result struct {
+				Status int    `json:"status"`
+				Body   []byte `json:"body"`
+			}
+			if err := json.Unmarshal(rr.Body.Bytes(), &result); err != nil || result.Status != 201 || string(result.Body) != "worker-output" {
+				t.Fatalf("unexpected worker response %q", rr.Body.String())
+			}
 		}
 	}
 	check(path, "", body, 401)
@@ -103,9 +111,12 @@ func TestWorkerLifecycleUsesExactVersionAndLeavesActiveWorker(t *testing.T) {
 	body["version"] = 0
 	check(path, token, body, 400)
 	body["version"] = version
-	body["event"] = "fetch"
+	body["path"] = "//outside.example/path"
 	check(path, token, body, 400)
-	body["event"] = "upgrade"
+	body["path"] = "/preview?mode=check"
+	body["headers"].(map[string]string)["x-cellhive-pool-worker"] = "other"
+	check(path, token, body, 400)
+	delete(body["headers"].(map[string]string), "x-cellhive-pool-worker")
 	body["bundle_sha"] = active.BundleSHA
 	check(path, token, body, 409)
 	body["bundle_sha"] = staged.BundleSHA
@@ -119,8 +130,8 @@ func TestWorkerLifecycleUsesExactVersionAndLeavesActiveWorker(t *testing.T) {
 	got := <-received
 	if got.Namespace != "acme" || got.Worker != "api" || got.Version != version || got.BundleSHA != staged.BundleSHA ||
 		got.StorageID == "" || got.StorageID != active.StorageID || got.Method != "POST" ||
-		!strings.HasSuffix(got.URL, "/__plugin/lifecycle/upgrade") || got.Vars["VERSION"] != "new" || got.Vars["SECRET"] != "new" ||
-		got.Headers["x-vwork-plugin-context"] != "signed-context" || got.Headers["x-request-id"] != "request-one" {
+		got.URL != "http://worker.internal/preview?mode=check" || got.Vars["VERSION"] != "new" || got.Vars["SECRET"] != "new" ||
+		string(got.Body) != "hint" || got.Headers["x-client-context"] != "caller-context" || got.Headers["x-request-id"] != "request-one" {
 		t.Fatal("dispatch did not carry the exact staged version and context")
 	}
 	view, found, err := s.Control.WorkerEnv(ctx, "acme", "api")

@@ -37,11 +37,13 @@ cellhive deploy
   6. user-runtime 在 TTL 内拉取到新投影并生效（ADR-031）
 ```
 
-### 指定版本的生命周期调用
+### 调用指定 Worker 版本
 
-平台服务可用本 namespace 的管理凭据，向 `POST /v1/control/worker/lifecycle?namespace=<ns>&worker=<worker>` 提交 `version`、`bundle_sha`、`storage_id`、`event`、签名 `context` 和 `request_id`。版本号必须为正数，且 bundle 和存储身份必须与该 Worker 的存活版本匹配。该入口只向版本固定的 Worker 派发预定义生命周期路径，使用该版本的绑定和密钥。公开流量、活跃版本和 Cron 归属由现有发布流程控制。调用方负责保存回执，超时后以结果未知处理。
+使用 namespace 管理凭据调用 `POST /v1/control/worker/invoke?namespace=<ns>&worker=<worker>`，提交 `version`、`bundle_sha`、`storage_id`、`method` 和可带查询参数的相对路径 `path`。可选的 `headers` 是字符串映射，`body` 使用 Base64。CellHive 使用该版本的绑定和密钥执行请求。可调用暂存版本，活跃版本、公开路由和 Cron 归属继续由发布流程管理。
 
-用相同的 namespace 管理凭据调用 `GET /v1/control/worker/lifecycle?namespace=<ns>` 探测协议 1。用 `stage_only: true` 暂存版本后，可通过 `PATCH /client/v4/accounts/<ns>/workers/workers/<worker>/versions/<number>` 从指定版本生成包含密钥的暂存版本。重装已退役的 Worker 可附加 `stage_reinstall: true`，清空其活跃指针后暂存新版本。激活时向 `POST /v1/control/promote` 提交 `guard: {expected_active,bundle_sha,storage_id}`，仅在活跃版本和身份匹配时切换。带 guard 的发布将域名交给调用方管理，移除 CellHive 内置域名。
+响应 JSON 包含 Worker HTTP `status`、`content_type` 和 Base64 `body`。请求 JSON 和 Worker 响应体分别限制为 1 MiB。派发传输故障时执行结果未知，调用方负责业务授权、响应校验和恢复。可用 namespace 管理凭据调用 `GET /v1/control/worker/invoke?namespace=<ns>` 探测协议 1。
+
+用 `stage_only: true` 暂存版本后，可通过 `PATCH /client/v4/accounts/<ns>/workers/workers/<worker>/versions/<number>` 从指定版本生成包含密钥的暂存版本。重装已退役的 Worker 可附加 `stage_reinstall: true`，清空活跃指针后暂存新版本。激活时向 `POST /v1/control/promote` 提交 `guard: {expected_active,bundle_sha,storage_id}`，仅在活跃版本和存储身份匹配时切换。带 guard 的发布移除内置域名，域名由调用方管理。
 
 ## 资源生命周期（拒绝自动 provisioning）
 

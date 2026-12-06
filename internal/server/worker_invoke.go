@@ -7,16 +7,18 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"cellhive/internal/control"
+	"golang.org/x/net/http/httpguts"
 )
 
-const workerLifecycleBodyLimit = 96 << 10
-const workerLifecycleReceiptLimit = 4 << 10
+const workerInvokeBodyLimit = 1 << 20
+const workerInvokeResponseLimit = 1 << 20
 
-func (s *Server) handleWorkerLifecycleCapability(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleWorkerInvokeCapability(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("namespace") == "" {
 		writeErr(w, 400, "bad_request", "namespace is required")
 		return
@@ -28,16 +30,17 @@ func (s *Server) handleWorkerLifecycleCapability(w http.ResponseWriter, r *http.
 	writeJSON(w, 200, map[string]int{"protocol": 1})
 }
 
-type workerLifecycleRequest struct {
-	Version   int    `json:"version"`
-	BundleSHA string `json:"bundle_sha"`
-	StorageID string `json:"storage_id"`
-	Event     string `json:"event"`
-	Context   string `json:"context"`
-	RequestID string `json:"request_id"`
+type workerInvokeRequest struct {
+	Version   int               `json:"version"`
+	BundleSHA string            `json:"bundle_sha"`
+	StorageID string            `json:"storage_id"`
+	Method    string            `json:"method"`
+	Path      string            `json:"path"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Body      []byte            `json:"body,omitempty"`
 }
 
-func lifecycleHeader(value string, limit int) bool {
+func invokeIdentity(value string, limit int) bool {
 	if len(value) == 0 || len(value) > limit {
 		return false
 	}
@@ -49,18 +52,40 @@ func lifecycleHeader(value string, limit int) bool {
 	return true
 }
 
-func (d workerLifecycleRequest) valid() bool {
-	switch d.Event {
-	case "install", "upgrade", "configure", "uninstall", "purge":
+func (d workerInvokeRequest) valid() bool {
+	switch d.Method {
+	case "GET", "HEAD":
+		if len(d.Body) != 0 {
+			return false
+		}
+	case "POST", "PUT", "PATCH", "DELETE", "OPTIONS":
 	default:
 		return false
 	}
+	if len(d.Path) > 8192 || !strings.HasPrefix(d.Path, "/") || strings.HasPrefix(d.Path, "//") ||
+		strings.ContainsAny(d.Path, "\\#") {
+		return false
+	}
+	if _, err := url.ParseRequestURI(d.Path); err != nil {
+		return false
+	}
+	if len(d.Headers) > 64 {
+		return false
+	}
+	names := make(map[string]bool, len(d.Headers))
+	for name, value := range d.Headers {
+		key := strings.ToLower(name)
+		if !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) || len(value) > 64<<10 ||
+			key == "host" || key == "content-length" || strings.HasPrefix(key, "x-cellhive-") || isHopHeader(key) || names[key] {
+			return false
+		}
+		names[key] = true
+	}
 	_, err := hex.DecodeString(d.BundleSHA)
-	return d.Version > 0 && len(d.BundleSHA) == 64 && err == nil &&
-		lifecycleHeader(d.StorageID, 256) && lifecycleHeader(d.Context, 64<<10) && lifecycleHeader(d.RequestID, 256)
+	return d.Version > 0 && len(d.BundleSHA) == 64 && err == nil && invokeIdentity(d.StorageID, 256)
 }
 
-func (s *Server) handleWorkerLifecycle(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleWorkerInvoke(w http.ResponseWriter, r *http.Request) {
 	ns, worker := r.URL.Query().Get("namespace"), r.URL.Query().Get("worker")
 	if ns == "" || worker == "" {
 		writeErr(w, 400, "bad_request", "namespace and worker are required")
@@ -69,16 +94,16 @@ func (s *Server) handleWorkerLifecycle(w http.ResponseWriter, r *http.Request) {
 	if !s.requireControl(w) {
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, workerLifecycleBodyLimit))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, workerInvokeBodyLimit))
 	if err != nil {
-		writeErr(w, 400, "bad_request", "invalid lifecycle request body")
+		writeErr(w, 400, "bad_request", "invalid worker invocation body")
 		return
 	}
-	var target workerLifecycleRequest
+	var target workerInvokeRequest
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&target) != nil || decoder.Decode(new(any)) != io.EOF || !target.valid() {
-		writeErr(w, 400, "bad_request", "invalid lifecycle dispatch descriptor")
+		writeErr(w, 400, "bad_request", "invalid worker invocation descriptor")
 		return
 	}
 	if s.forwardRead(w, r, control.ScopeFor(ns), body) {
@@ -105,12 +130,11 @@ func (s *Server) handleWorkerLifecycle(w http.ResponseWriter, r *http.Request) {
 	payload, err := json.Marshal(map[string]any{
 		"namespace": ns, "worker": worker, "version": view.Version, "bundle_sha": view.BundleSHA,
 		"storage_id": view.StorageID, "compat_date": view.CompatDate, "compat_flags": view.CompatFlags,
-		"limits": view.Limits, "bindings": bindings, "vars": vars, "method": http.MethodPost,
-		"url":     "http://worker.internal/__plugin/lifecycle/" + target.Event,
-		"headers": map[string]string{"x-vwork-plugin-context": target.Context, "x-request-id": target.RequestID},
+		"limits": view.Limits, "bindings": bindings, "vars": vars, "method": target.Method,
+		"url": "http://worker.internal" + target.Path, "headers": target.Headers, "body": target.Body,
 	})
 	if err != nil {
-		writeErr(w, 503, "worker_unavailable", "could not prepare the lifecycle dispatch")
+		writeErr(w, 503, "worker_unavailable", "could not prepare the worker dispatch")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 28*time.Second)
@@ -121,23 +145,23 @@ func (s *Server) handleWorkerLifecycle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Header.Set("content-type", "application/json")
+	req.GetBody = nil
 	client := *s.forwardHTTPClient()
 	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
 	reply, err := client.Do(req)
 	if err != nil {
-		writeErr(w, 502, "lifecycle_unknown", "lifecycle dispatch did not return a receipt")
+		writeErr(w, 502, "worker_invocation_unknown", "worker dispatch did not return a response")
 		return
 	}
 	defer reply.Body.Close()
-	if reply.StatusCode < 200 || reply.StatusCode >= 300 {
-		writeErr(w, 502, "lifecycle_unknown", "lifecycle dispatch did not return a receipt")
+	output, err := io.ReadAll(io.LimitReader(reply.Body, workerInvokeResponseLimit+1))
+	if err != nil || len(output) > workerInvokeResponseLimit {
+		writeErr(w, 502, "worker_invocation_unknown", "worker response could not be read within limits")
 		return
 	}
-	receipt, err := io.ReadAll(io.LimitReader(reply.Body, workerLifecycleReceiptLimit+1))
-	if err != nil || len(receipt) > workerLifecycleReceiptLimit || !json.Valid(receipt) {
-		writeErr(w, 502, "lifecycle_unknown", "invalid lifecycle receipt")
-		return
-	}
-	w.Header().Set("content-type", "application/json")
-	_, _ = w.Write(receipt)
+	writeJSON(w, 200, struct {
+		Status      int    `json:"status"`
+		ContentType string `json:"content_type,omitempty"`
+		Body        []byte `json:"body"`
+	}{reply.StatusCode, reply.Header.Get("content-type"), output})
 }

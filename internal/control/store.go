@@ -1669,7 +1669,7 @@ func (s *Store) promote(ctx context.Context, ns, worker string, version int, act
 			if match == 0 || (active != version && active != guard.ExpectedActive) {
 				return fmt.Errorf("control: exact promotion target or active version changed")
 			}
-			// App lifecycle promotion exposes only VWork's separately managed host.
+			// Guarded promotion leaves hostname management to the caller.
 			if _, err := t.ExecContext(ctx, `DELETE FROM hosts WHERE ns=? AND kind='builtin' AND worker=?`, ns, worker); err != nil {
 				return err
 			}
