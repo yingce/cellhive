@@ -57,6 +57,7 @@ cellhive route add demo kv.example.test kv
 | Queues | [`queues`](./queues) | 异步任务、削峰、后台处理、重试/DLQ | `queue JOBS`、`queue DLQ` | `GET /?n=1`，查看 consumer 日志 |
 | Cron | [`cron`](./cron) | 定时清理、报表、巡检 | — | 等待 `scheduled` 触发（示例为每分钟） |
 | Durable Object + SQLite | [`do-counter`](./do-counter) | 按房间/用户串行状态、计数器、会话 | — | `GET /?name=a` |
+| Cloudflare Sandbox | [`sandbox-minimal`](./sandbox-minimal) | 执行 Linux 命令并读写沙箱文件 | OpenSandbox Docker 后端 | 运行 `scripts/e2e/sandbox-minimal.sh` |
 | DO alarm | [`do-alarm`](./do-alarm) | 延迟任务、定时提醒、对象级 alarm | — | `GET /arm`，等 2s 再 `GET /` |
 | DO RPC | [`do-rpc`](./do-rpc) | 面向对象方法调用、强类型 DO API | — | `POST /`、`GET /` |
 | DO WebSocket | [`do-websocket`](./do-websocket) | 实时协作、聊天、游戏、可休眠连接 | — | WebSocket 升级 `/`（普通请求返回 426） |

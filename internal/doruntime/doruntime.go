@@ -45,6 +45,8 @@ func (c Config) OutboundAllowList() string {
 
 // Config configures one do-runtime instance.
 type Config struct {
+	SandboxURL string
+
 	LogSpool *runtimelog.Spool
 
 	// CellURL/CellToken are the cell-agent base URL and internal-role token
@@ -134,6 +136,8 @@ const config :Workerd.Config = (
         (name = "NODE_ID", text = "{{.NodeID}}"),
         (name = "ADVERTISE", text = "{{.Advertise}}"),
         (name = "CELLHIVE_DO_SRC", text = embed "cellhive-do.js"),
+        (name = "CONTAINER_SRC", text = embed "container.js"),
+        {{if .SandboxURL}}(name = "SANDBOX", service = "sandbox-loopback"),{{end}}
         (name = "GATE_URL", fromEnvironment = "CELLHIVE_HOST_GATE_URL"),
         (name = "PAGING_LIFECYCLE", fromEnvironment = "CELLHIVE_HOST_PAGING_LIFECYCLE"),
         (name = "OUTBOUND", service = "public-network"),
@@ -161,6 +165,9 @@ const config :Workerd.Config = (
       durableObjectStorage = (localDisk = "do-disk"),
     )),
 
+    {{if .SandboxURL}}
+    (name = "sandbox-loopback", external = (address = {{printf "%q" .SandboxURL}}, http = ())),
+    {{end}}
     (name = "do-disk", disk = (path = "{{.DiskDir}}", writable = true)),
     (name = "public-network", network = ( allow = [{{.OutboundAllowList}}], tlsOptions = (trustBrowserCas = true) )),
     (name = "private-outbound", network = ( allow = ["public", "private"], tlsOptions = (trustBrowserCas = true) )),
@@ -189,7 +196,7 @@ func Render(dir string, cfg Config) (string, error) {
 	if err := os.MkdirAll(cfg.DiskDir, 0o755); err != nil {
 		return "", err
 	}
-	for _, f := range []string{"host.js", "cellhive-do.js"} {
+	for _, f := range []string{"host.js", "cellhive-do.js", "container.js"} {
 		data, err := os.ReadFile(filepath.Join(cfg.PlatformJS, f))
 		if err != nil {
 			return "", err

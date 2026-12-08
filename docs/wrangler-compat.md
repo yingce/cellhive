@@ -40,8 +40,11 @@ Wrangler 的并发静态资源上传逐文件记录收据。发布 Worker 时校
 | 环境 | `env.<name>` | 每环境独立 app/namespace |
 | 自动 provisioning | Wrangler 部署时查找、继承或创建资源 | CellHive 原生部署要求资源已登记。D1 省略 `database_id` 时可用 `database_name` 查已有库。原版 Wrangler 可能在上传前另发资源创建请求，兼容上传入口也会登记随 Worker 声明的 Workflow |
 | Images | `images.binding` | 支持 Go user-runtime 的图片变换、叠图、文字和 CellHive 托管。详见 [Bindings](bindings.md) |
-| 不支持 | `ai_search*` `dispatch_namespaces` `secrets_store_secrets` `send_email` `browser` `containers` `flagship` `pipelines` `vpc` `placement` `site` | 显式拒绝 + 错误码 |
+| 本地预览 | `containers` + SQLite DO `exports` | `cellhive deploy --config` 本机 Docker，或原版 Wrangler 4.171.0 + 平台 OCI Registry；支持应用、实例和镜像查询及镜像 tag 删除。见 [配置](../deploy/compose/README.md#remote-registry-with-stock-wrangler-41710) |
+| 不支持 | `ai_search*` `dispatch_namespaces` `secrets_store_secrets` `send_email` `browser` `flagship` `pipelines` `vpc` `placement` `site` | 显式拒绝 + 错误码 |
 | `vectorize` | **支持**（ADR-158）：`vectorize[{binding,index_name}]` → 注册资源（kind `vectorize`，配置 dims/metric）；`cellhive wrangler vectorize ...` 前缀透传原生命令；原版 Wrangler API 已提供 V2 `create/list/get/delete/info`，其余原版 Vectorize 数据面命令尚未对齐。原生 `--deprecated-v1` 接受但按 V2 处理，无 V1 兼容模式 |
+
+**Sandbox 默认关闭。** 托管发布需要平台管理员同时配置 OpenSandbox 和 OCI Registry。OpenSandbox 用于镜像预检和运行沙箱，Registry 用于推送并按摘要拉取镜像。两者留空时，普通 Worker 和 Durable Object 仍可运行。平台管理员可在同一 Docker daemon 上运行本地预览，此方式只需配置 OpenSandbox Docker。[部署配置](../deploy/compose/README.md#cloudflare-sandbox-10-local-preview)
 
 ## `cellhive wrangler` 前缀（ADR-138）
 

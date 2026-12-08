@@ -49,6 +49,7 @@ type Deploy struct {
 	AssetsBinding string
 	Migrations    []map[string]any
 	Limits        *control.WorkerLimits
+	Containers    []Container
 
 	// Bundling inputs.
 	NoBundle   bool
@@ -67,7 +68,7 @@ type Deploy struct {
 // knownKeys are top-level (and env-level) configuration keys the platform
 // recognises. Unknown keys fail the deploy (docs/wrangler-compat.md).
 var knownKeys = map[string]bool{
-	"name": true, "main": true, "compatibility_date": true, "compatibility_flags": true,
+	"$schema": true, "name": true, "main": true, "compatibility_date": true, "compatibility_flags": true,
 	"vars": true, "define": true, "minify": true, "keep_names": true, "rules": true,
 	"no_bundle": true, "find_additional_modules": true, "base_dir": true,
 	"preserve_file_names": true, "tsconfig": true, "build": true,
@@ -82,6 +83,7 @@ var knownKeys = map[string]bool{
 	"vectorize": true, "hyperdrive": true, "browser": true, "images": true,
 	"send_email": true, "dispatch_namespaces": true, "secrets_store_secrets": true,
 	"pipelines": true, "flagship": true, "containers": true, "artifacts": true,
+	"exports":      true,
 	"vpc_services": true, "vpc_networks": true, "cache": true, "unsafe": true,
 }
 
@@ -90,7 +92,7 @@ var knownKeys = map[string]bool{
 // supported (BYO AI / self-built engine) and therefore absent here.
 var rejectedKeys = []string{
 	"browser", "send_email",
-	"dispatch_namespaces", "secrets_store_secrets", "containers", "pipelines",
+	"dispatch_namespaces", "secrets_store_secrets", "pipelines",
 	"flagship", "vpc_services", "vpc_networks", "cache", "analytics_engine_datasets",
 	"python_workers", "mtls_certificates", "artifacts", "cloudchamber",
 }
@@ -138,6 +140,9 @@ func Load(path, envName string) (*Deploy, error) {
 		}
 	}
 	d.mapBindings(base)
+	if err := d.mapContainers(base, path); err != nil {
+		return nil, err
+	}
 	d.mapBuild(base)
 	d.mapAssets(base, path)
 	if d.Assets != nil {
@@ -222,7 +227,7 @@ func isBindingKey(k string) bool {
 		"workflows", "durable_objects", "ai", "hyperdrive", "analytics_engine_datasets",
 		"vectorize", "browser", "images", "send_email",
 		"dispatch_namespaces", "secrets_store_secrets", "pipelines", "flagship",
-		"containers", "mtls_certificates", "artifacts", "vpc_services", "vpc_networks", "cache":
+		"containers", "exports", "mtls_certificates", "artifacts", "vpc_services", "vpc_networks", "cache":
 		return true
 	}
 	return false

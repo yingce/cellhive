@@ -8,6 +8,8 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 
 	"cellhive/internal/config"
 	"cellhive/internal/doruntime"
+	"cellhive/internal/opensandbox"
 	"cellhive/internal/runtimelog"
 )
 
@@ -117,6 +120,38 @@ func Main() {
 		GateURL:           gateURL,
 		PagingLifecycle:   *gate || os.Getenv("CELLHIVE_DO_PAGING_URL") != "",
 		OutboundAllow:     outboundAllow(),
+	}
+	if base := os.Getenv("CELLHIVE_OPENSANDBOX_URL"); base != "" || os.Getenv("CELLHIVE_OPENSANDBOX_KEY") != "" {
+		client, err := opensandbox.New(base, os.Getenv("CELLHIVE_OPENSANDBOX_KEY"))
+		if err != nil {
+			log.Error("configure OpenSandbox", "err", err)
+			os.Exit(1)
+		}
+		if err := client.ConfigureRegistry(os.Getenv("CELLHIVE_SANDBOX_REGISTRY_HOST"), os.Getenv("CELLHIVE_SANDBOX_REGISTRY_PULL_USERNAME"), os.Getenv("CELLHIVE_SANDBOX_REGISTRY_PULL_PASSWORD")); err != nil {
+			log.Error("configure OpenSandbox registry", "err", err)
+			os.Exit(1)
+		}
+		binary, err := os.ReadFile(getenv("CELLHIVE_SANDBOX_EXEC", "/usr/local/bin/cellhive-sandbox-exec"))
+		if err != nil {
+			log.Error("read sandbox process relay", "err", err)
+			os.Exit(1)
+		}
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			log.Error("listen for sandbox operations", "err", err)
+			os.Exit(1)
+		}
+		runtimeCfg.SandboxURL = listener.Addr().String()
+		server := &http.Server{
+			Handler:           &opensandbox.Handler{Client: client, Token: cellToken, Binary: binary},
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		defer server.Close()
+		go func() {
+			if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+				log.Error("sandbox adapter stopped", "err", err)
+			}
+		}()
 	}
 	capnpPath, err := doruntime.Render(runtimeDir, runtimeCfg)
 	if err != nil {

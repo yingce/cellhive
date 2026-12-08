@@ -4510,3 +4510,82 @@ DO facet 用同一不可变版本的兼容日期和 flags 构造。WebSocket 转
 追加预计超过 512 MiB 时，follower 可以把当前文件保留为前一代，并在同一 owner session 内启用一个新的物理日志。新文件继续使用绝对序号和字节游标，原节点租约、node-log 和恢复 HTTP 协议不变。只有写入和 fsync 成功才发出原有 fleet ACK。每个文件仍限制 512 MiB，同一 owner session 最多保留一个前一代和一个写入文件。前一代挡住回收且新文件也到上限时继续背压并告警。物理切换不替代缺失 LTX 的补齐。
 
 前一代在新日志可见前必须持久化。前一代只有在完整桶覆盖并校验原内容后才允许回收。已封存且收到 reclaim 请求的切换会话持久化本地延迟回收标记，等剩余记录也有桶恢复链和内容证明后删除。旧二进制不能读取切换期间的本地磁盘标记，存在该标记时应使用支持此格式的版本读取和恢复。其他 follower 继续使用原有恢复接口。
+
+## ADR-315 Cloudflare Sandbox 1.0 的单机 OpenSandbox 后端（2026-12-04）
+
+CellHive CLI 接受 Wrangler 的 `containers` 和 SQLite DO `exports` 子集，
+在本机 Docker 构建命名镜像，并将镜像引用随 Worker 版本保存。
+配置了 OpenSandbox 的 do-runtime 为指定租户 DO 提供 `ctx.container`，
+通过现有 DO 平台基类挂载按对象授权的能力。单机预览复用现有 workerd 二进制。
+Go 适配器持有 OpenSandbox 凭据，通过 OpenSandbox 管理生命周期，并使用沙箱内
+进程服务转发 sandbox-shim 所需的字节流。跨进程 DO RPC 文件数据沿用现有
+有界 envelope。沙箱身份使用稳定 DO 存储身份。实例重连和显式删除走后端
+实例 ID。多 DO runtime 竞态、Containers 应用删除、快照、
+预览域名和 PTY 待实现。详见 [设计](superpowers/specs/2026-12-04-opensandbox-compat-design.md)。
+
+ADR-315 规格补充：`ctx.container.start({ instance })` 支持 `lite`、`basic`、
+`standard-1` 至 `standard-4`，省略时默认 `lite`。OpenSandbox Docker 按
+Cloudflare 标准设置 CPU 和内存限额。命名规格仅在创建实例时生效，已附着的
+实例保留创建时的资源限制。Cloudflare 磁盘限额和自定义规格不在本次范围。
+
+ADR-315 原版 Wrangler 发布路径（本机隔离验收）：固定 Wrangler 4.171.0。用户通过
+`CLOUDFLARE_CONTAINER_REGISTRY` 指向平台 OCI Registry。CLI 构建并直接推送，
+CellHive 提供符合 Wrangler 形状的仓库凭据、镜像准备与 DO Container 应用查询接口。
+上传元数据中的命名镜像绑定到 Worker 不可变版本。发布前通过配置的 OpenSandbox
+创建一次短命沙箱并等待 execd 就绪，仅接受本命名空间下的 digest 引用。
+平台为每个命名空间配置 Registry 推送账号，Registry 负责限制其 push/pull
+权限。OpenSandbox 凭据和运行节点的只读镜像拉取凭据由平台管理。
+
+
+验收使用带认证的 OCI Registry 与 OpenSandbox Docker 1.1.0。原版 Wrangler
+执行构建、推送和 Worker 发布。清除本地镜像引用后，OpenSandbox 从 Registry
+按摘要拉取，`sandbox-minimal` 完成命令、文件、DO 重连和销毁。提交不存在的
+镜像摘要返回 400，原版本保持激活。多机集群和生产未验收。
+
+ADR-315 管理接口补充（单机隔离验收）：原版 Wrangler 4.171.0 支持
+`containers list`、`containers info`、`containers instances`、
+`containers images list` 和 `containers images delete`。应用由租户、Worker 和
+DO 存储身份确定，实例查询按 OpenSandbox 标签验证所属租户和应用。升级前创建且
+缺少标签的实例可继续重连，由新创建的实例进入管理列表。Registry 管理入口签发
+命名空间范围的短时凭据。镜像删除仅移除 tag，保留 Worker 版本引用 tag 或相应
+摘要时拒绝删除。Registry 必须支持独立 untag，层数据回收由仓库运维流程管理。
+验收使用原版 Wrangler、Distribution 3 和 OpenSandbox Docker 1.1.0，覆盖实例
+创建和销毁前后的查询、保留版本镜像删除被拒绝和闲置 tag 删除。
+
+ADR-315 Registry 凭据补充：配置管理网关时，CellHive 签发带命名空间、推拉权限和
+到期时间的短期 Registry 凭据。网关在请求到达 Registry 前验证凭据、仓库路径及
+跨仓库 blob mount 的源路径，再以运营方配置的仓库账号访问上游。跨命名空间的
+挂载尝试降级为普通上传，源仓库信息不会转发。原版 Wrangler 的镜像管理命令仍请求五分钟有效期。直连 Registry 的部署继续由上游决定实际的权限和有效期。单机 Compose 使用原版
+Wrangler 验证了 Registry 列表、短时凭据、独立构建和推送。
+
+ADR-315 Compose 自建 Registry：可选的 `docker-compose.registry.yml` 使用
+Distribution 3 和独立命名卷，Registry 源站只连接内部 Compose 网络。cell-agent
+复用现有 Registry 网关，面向 Wrangler 的 HTTPS 入口由部署方配置。分发镜像
+走 OCI Distribution API，平台持有上游账号，租户使用网关签发的命名空间凭据。
+镜像 tag 删除默认关闭，可由部署方显式启用。
+
+ADR-315 Compose Registry HTTPS：可选的 `docker-compose.registry-tls.yml`
+提供默认仅绑定宿主机回环地址的 TLS 入口，使用部署方证书。入口只转发
+`/v2/`，保留 Registry Host 并流式转发上传。部署方也可以复用现有 HTTPS 入口。
+
+ADR-315 Compose Registry Zot 示例：`docker-compose.registry.yml` 的自建后端改为
+Zot 2.1.23。独立的 `sandbox-zot-data` 卷保存 OCI 镜像，原 Distribution 3 卷
+可通过 Registry 协议迁移镜像。Zot 删除最后一个 tag 时可能同时移除 manifest，
+因此该示例关闭网关 tag 删除和 Zot 后台 GC。推送、按摘要拉取、短期凭据和镜像列表
+继续经现有 CellHive 网关与 HTTPS 入口。
+
+ADR-315 Compose 编排收敛：OpenSandbox 连接、Zot 和 Registry TLS 入口统一定义在
+主 `docker-compose.yml`。OpenSandbox 仍由部署方提供，Zot 和 HTTPS 分别由
+`registry` 和 `registry-tls` profile 启用。默认启动无需 Registry 或
+OpenSandbox 凭据。Zot 的持久卷沿用 `sandbox-zot-data`。
+
+ADR-315 远端端点：OpenSandbox 返回的运行时端点若省略协议，沿用生命周期 API 的
+HTTP(S) 协议。显式端点协议优先，生命周期与运行时客户端继续禁用重定向。
+
+ADR-315 发布预检复用：镜像准备接口和 Worker 上传仍分别校验命名空间及完整
+`repository@digest`。同一个 cell-agent 内，同一命名空间、镜像引用与 OpenSandbox
+及 Registry 拉取配置的成功预检可复用 2 分钟，最多保留 1024 条成功记录。
+并发请求可共享进行中的探测，单个请求取消允许其他请求重新探测。失败可以重试。
+缓存随进程重启丢弃，不影响实际沙箱的创建和就绪等待。
+
+ADR-315 发布与重连接边界。配置托管 Registry 时，原生发布与 Wrangler 都校验本租户的不可变镜像摘要，并复用 OpenSandbox 镜像预检。未配置托管 Registry 时，只有平台管理员可以通过原生发布使用单机 Docker 构建出的 `cellhive-sandbox:<image-id>` 引用。当前 Worker 版本只重连其声明的镜像。原实例的镜像已经移出声明时，下次启动在同一 attachment 下替换旧实例。取消 exec 会取消正在等待的执行通道请求。

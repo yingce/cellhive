@@ -20,7 +20,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { bindingStub } from "bindings.js";
 import { authorized, bearer, verifyJWT, internalHeaders } from "jwt.js";
 import {
-  decode, encode, encodedSize, MAX_RPC_BYTES,
+  decode, encodeRPC, encodedSize, MAX_RPC_BYTES,
   MAX_DO_ENVELOPE_BYTES,
   RPC_METHOD_RE, RPC_RESERVED_METHODS,
 } from "rpc-codec.js";
@@ -990,7 +990,7 @@ async function dispatchRPC(facet, rpc) {
   }
   let encoded;
   try {
-    encoded = encode(result);
+    encoded = await encodeRPC(result);
   } catch (e) {
     return rpcErrorResponse(500, e && e.code ? e.code : "do_rpc_result_invalid", errMessage(e));
   }
@@ -1515,6 +1515,29 @@ export class Host extends DurableObject {
       const tailOn = policyLoaded && tailEnabled(this.env, spec.namespace, spec.worker);
       const facetMain = facetSrc ? "cellhive-facet.js" : "bindings-wrapper.js";
       const buildPolicy = bs.bundle_sha === spec.bundle_sha ? bs : spec;
+      let sandbox;
+      const container = bs.containers?.find(c => c.class_name === spec.class);
+      if (container && this.env.SANDBOX) {
+        const identity = new TextEncoder().encode(JSON.stringify([
+          spec.namespace, spec.storage_id || spec.worker, spec.storage_class || spec.class, spec.id,
+        ]));
+        const scope = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", identity)), byte => byte.toString(16).padStart(2, "0")).join("");
+        assertAdmission();
+        const appBytes = new TextEncoder().encode([
+          spec.namespace, spec.worker, spec.storage_id || "", spec.storage_class || spec.class,
+        ].join("\0"));
+        const appDigest = new Uint8Array(await crypto.subtle.digest("SHA-256", appBytes)).subarray(0, 16);
+        const application = Array.from(appDigest, byte => byte.toString(16).padStart(2, "0")).join("");
+        assertAdmission();
+        const props = {scope, application, namespace: spec.namespace, images: container.images || {}};
+        const status = await sandboxCall(this.env, props, "GET", "/status");
+        assertAdmission();
+        sandbox = {
+          transport: this.ctx.exports.SandboxTransport({props}),
+          images: props.images,
+          id: status.state === "Running" || status.state === "Pending" ? status.id : undefined,
+        };
+      }
       const workerCode = {
         compatibilityDate: buildPolicy.compat_date || "2026-06-15",
         compatibilityFlags: [...new Set([...(buildPolicy.compat_flags || []).filter(f => f !== "no_nodejs_als"), "nodejs_als"])],
@@ -1541,6 +1564,7 @@ export class Host extends DurableObject {
             "cellhive-do.js": this.env.CELLHIVE_DO_SRC,
             "facades.js": this.env.FACADES_SRC,
             "rpc-codec.js": this.env.RPC_CODEC_SRC,
+            "__cellhive-container.js": this.env.CONTAINER_SRC,
             "__cellhive-quota.js": quotaSource(spec.limits?.subrequests, bs.bindings),
           },
         ),
@@ -1558,6 +1582,7 @@ export class Host extends DurableObject {
         props: {
           namespace: spec.namespace, worker: spec.worker, class: spec.class, shard: spec.shard,
           cellObjectID: spec.id,
+          ...(sandbox ? {sandbox} : {}),
           alarmBridge: this.ctx.exports.AlarmScheduler({ props: {
             namespace: spec.namespace, worker: spec.worker, class: spec.class,
             shard: spec.shard, id: spec.id, storage_class: spec.storage_class, storage_id: spec.storage_id,
@@ -1745,4 +1770,58 @@ function json(o, status) {
     status: status || 200,
     headers: { "content-type": "application/json" },
   });
+}
+
+async function sandboxCall(env, props, method, path, {id, options, input, body, signal} = {}) {
+  const headers = {
+    authorization: "Bearer " + env.CELL_TOKEN,
+    "x-cellhive-attachment": props.scope,
+    "x-cellhive-images": JSON.stringify(Object.values(props.images)),
+  };
+  if (path === "/start" && props.application) {
+    headers["x-cellhive-application"] = props.application;
+    headers["x-cellhive-sandbox-namespace"] = props.namespace;
+  }
+  if (id !== undefined) headers["x-cellhive-instance"] = id;
+  if (options !== undefined) headers["x-cellhive-exec"] = options;
+  const response = await env.SANDBOX.fetch("http://sandbox" + path, {
+    method, headers, body: body === undefined ? input : JSON.stringify(body), signal,
+  });
+  if (!response.ok) {
+    const error = new Error("Sandbox " + path + " failed (HTTP " + response.status + ")");
+    if (response.status === 404) error.name = "ContainerStopped";
+    throw error;
+  }
+  if (path === "/exec") return response;
+  if (response.status === 204) return undefined;
+  return response.json();
+}
+
+export class SandboxTransport extends WorkerEntrypoint {
+  call(path, body, id) {
+    const props = this.ctx.props;
+    if (path !== "/start" && path !== "/timeout" && path !== "/destroy") throw new Error("Unsupported sandbox operation");
+    if (path === "/start" && (!body || !Object.values(props.images).includes(body.image))) {
+      throw new TypeError("Expected a configured container image");
+    }
+    return sandboxCall(this.env, props, "POST", path, {body, id});
+  }
+
+  async exec(id, options, input, cancellation) {
+    // A stream can cross the workerd RPC boundary. The caller closes it
+    // when aborting while the sandbox request is waiting for response headers.
+    const reader = cancellation?.getReader();
+    const abort = new AbortController();
+    let watching = true;
+    const stop = () => { if (watching) abort.abort(); };
+    if (reader) void reader.read().then(stop, stop);
+    try {
+      return await sandboxCall(this.env, this.ctx.props, "POST", "/exec", {id, options, input, signal: abort.signal});
+    } finally {
+      // Once headers arrive, cancellation travels over the exec response body.
+      // Canceling the watch also resolves read(), so disarm it first.
+      watching = false;
+      if (reader) void reader.cancel().catch(() => {});
+    }
+  }
 }

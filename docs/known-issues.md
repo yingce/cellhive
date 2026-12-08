@@ -4,6 +4,12 @@ _更新：2026-11-15；历史验收按日期列出。当前数据安全修复已
 
 历史问题、逐轮修复与旧阶段清单已移到 [历史记录](archive/known-issues-history-2026-11-10.md)。其中“待实现/验证中”只描述当时状态，不应直接作为当前任务；归档也不等于把未核实事项自动关闭。设计契约见 [decisions](decisions.md)，产品边界见 [compatibility matrix](compatibility-matrix.md)。
 
+## Cloudflare Sandbox 1.0（本地预览）
+
+Sandbox 默认关闭。租户托管发布需要配置 OpenSandbox 和 OCI Registry。平台管理员的单机 Docker 预览可直接使用同一 Docker daemon 上构建的镜像。[部署配置](../deploy/compose/README.md#cloudflare-sandbox-10-local-preview)
+
+单机 Compose 已用 OpenSandbox Docker 后端 1.1.0 验收。[`examples/sandbox-minimal`](../examples/sandbox-minimal) 使用官方 Sandbox SDK 1.0.3，完成命令执行、二进制文件读写、DO runtime 重启后重连和显式销毁。原版 Wrangler 4.171.0 已在隔离 Compose 验收 Registry 推送、摘要绑定和 OpenSandbox 冷拉取。同一隔离环境已验证 `wrangler containers list/info/instances` 和 `containers images list/delete`。同环境也验证了 `containers registries list/credentials` 和独立 `containers build/push`。Registry 配置新增和删除仍由平台完成。镜像删除仅移除 tag。升级前无管理标签的实例可继续重连，管理列表只显示带标签的实例。多节点 takeover、应用级删除、SSH 和快照尚待实现。见 [ADR-315](decisions.md#adr-315-cloudflare-sandbox-10-的单机-opensandbox-后端2026-12-04)。
+
 ## EmDash D1 兼容（本地修订）
 
 D1 的语句校验支持 SQLite 触发器体内的分号和 `BEGIN … END`。Wrangler 上传按 `database_id` 绑定已登记数据库，保留旧 `id` 输入。EmDash 1.6.0 本地验收覆盖全新库和从 migration 061 续跑，两者均执行到 098，安装状态返回 HTTP 200。原版 Wrangler 4.169.1 已通过多模块和静态资源部署，验收覆盖 Passkey 注册、文章发布、全文搜索及 R2 媒体上传读回。显式启用 co-editing 后，两个已认证会话通过 DO/WebSocket 双向同步同一篇草稿。本轮修订尚未部署。

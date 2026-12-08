@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"cellhive/internal/control"
+	"cellhive/internal/opensandbox"
 )
 
 // cloudflareVersionBindings describes one immutable version; never expose secret values.
@@ -35,6 +36,11 @@ func (s *Server) cloudflareVersionBindings(ctx context.Context, view control.Wor
 			item["type"], item["queue_name"] = "queue", displayName
 		case "do":
 			item["type"], item["class_name"] = "durable_object_namespace", b.ID
+			class := view.ClassStorage[b.ID]
+			if class == "" {
+				class = b.ID
+			}
+			item["namespace_id"] = opensandbox.ApplicationID(view.Namespace, view.Worker, view.StorageID, class)
 		case "service":
 			item["type"], item["service"] = "service", b.ID
 			if b.Entrypoint != "" {

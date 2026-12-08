@@ -181,6 +181,8 @@ type Server struct {
 	adminHandler  http.Handler
 	adminBuilds   atomic.Int32
 
+	sandboxPreflight sandboxPreflightCache
+
 	// Observability (ADR-165).
 	proofByNS            sync.Map // ns -> *proofHist (ADR-179)
 	ensureByNS           sync.Map // ns -> *proofHist for capture.Ensure (ADR-272)
@@ -1697,6 +1699,10 @@ func (s *Server) forwardAdmin(w http.ResponseWriter, r *http.Request, sc cell.Sc
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "admin_forward_failed", err.Error())
 		return true
+	}
+	// The Registry gateway validates its public virtual host on every hop.
+	if s.Cfg.SandboxRegistryHost != "" && strings.HasPrefix(r.URL.Path, "/v2/") {
+		req.Host = r.Host
 	}
 	req.ContentLength = contentLength
 	for k, vs := range r.Header {

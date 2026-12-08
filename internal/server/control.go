@@ -140,6 +140,7 @@ func (s *Server) buildAdminHandler() http.Handler {
 	// translate into the native CellHive control plane; account_id is the
 	// CellHive namespace for this compatibility surface.
 	s.registerCloudflareWorkerRoutes(mux)
+	s.registerSandboxRegistry(mux)
 	if s.Cfg.D1PITR {
 		s.registerD1PITRRoutes(mux)
 		s.registerDOPITRRoutes(mux)
@@ -763,22 +764,23 @@ func (s *Server) handleControlResource(w http.ResponseWriter, r *http.Request) {
 
 type deployReq struct {
 	inheritConsumerIDs bool
-	StageOnly          bool                  `json:"stage_only,omitempty"`
-	StageReinstall     bool                  `json:"stage_reinstall,omitempty"`
-	Namespace          string                `json:"namespace"`
-	Worker             string                `json:"worker"`
-	BundleSHA          string                `json:"bundle_sha"`
-	AssetsSHA          string                `json:"assets_sha,omitempty"`
-	Bindings           []control.Binding     `json:"bindings,omitempty"`
-	Vars               map[string]string     `json:"vars,omitempty"`
-	CompatibilityDate  string                `json:"compatibility_date,omitempty"`
-	CompatibilityFlags []string              `json:"compatibility_flags,omitempty"`
-	Limits             *control.WorkerLimits `json:"limits,omitempty"`
-	Consumers          []control.Consumer    `json:"consumers,omitempty"`
-	Crons              []string              `json:"crons,omitempty"`
-	Assets             *control.AssetsConfig `json:"assets,omitempty"`
-	Migrations         []map[string]any      `json:"migrations,omitempty"`
-	IdempotencyKey     string                `json:"idempotency_key,omitempty"`
+	StageOnly          bool                      `json:"stage_only,omitempty"`
+	StageReinstall     bool                      `json:"stage_reinstall,omitempty"`
+	Namespace          string                    `json:"namespace"`
+	Worker             string                    `json:"worker"`
+	BundleSHA          string                    `json:"bundle_sha"`
+	AssetsSHA          string                    `json:"assets_sha,omitempty"`
+	Bindings           []control.Binding         `json:"bindings,omitempty"`
+	Vars               map[string]string         `json:"vars,omitempty"`
+	CompatibilityDate  string                    `json:"compatibility_date,omitempty"`
+	CompatibilityFlags []string                  `json:"compatibility_flags,omitempty"`
+	Limits             *control.WorkerLimits     `json:"limits,omitempty"`
+	Containers         []control.ContainerConfig `json:"containers,omitempty"`
+	Consumers          []control.Consumer        `json:"consumers,omitempty"`
+	Crons              []string                  `json:"crons,omitempty"`
+	Assets             *control.AssetsConfig     `json:"assets,omitempty"`
+	Migrations         []map[string]any          `json:"migrations,omitempty"`
+	IdempotencyKey     string                    `json:"idempotency_key,omitempty"`
 	// SessionPolicy ("preserve" | "restart") selects the Durable Object restart
 	// behavior on deploy (ADR-107). Empty honors CELLHIVE_DO_EAGER_RESTART.
 	SessionPolicy string `json:"session_policy,omitempty"`
@@ -871,6 +873,11 @@ func (s *Server) validateDeploy(ctx context.Context, req deployReq) (wranglercom
 		in.Bindings = append(in.Bindings, wranglercompat.Binding{Type: b.Type, Name: b.Name, ID: b.ID, ClassName: b.ClassName, Entrypoint: b.Entrypoint})
 	}
 	res := wranglercompat.Validate(in)
+	if err := control.ValidateContainers(req.Containers, req.Bindings); err != nil {
+		res.Errors = append(res.Errors, wranglercompat.Finding{
+			Severity: wranglercompat.SeverityError, Code: "invalid_container", FieldPath: "containers", Message: err.Error(),
+		})
+	}
 	res.Errors = append(res.Errors, wranglercompat.ValidateMigrations(req.Migrations)...)
 	res.Errors = append(res.Errors, wranglercompat.ValidateCrons(req.Crons)...)
 	res.Errors = append(res.Errors, s.validateServiceBindings(ctx, req.Namespace, req.Bindings)...)
@@ -899,10 +906,10 @@ func (s *Server) validateDeploy(ctx context.Context, req deployReq) (wranglercom
 
 // controlFixedRuntimeCodeBytes is a conservative manifest for every fixed
 // source/name byte that any current user-runtime, workflow or do-runtime
-// WorkerCode path can inject. Checked-in sources currently total about 85 KiB;
+// WorkerCode path can inject. Checked-in sources currently total about 105 KiB;
 // keep explicit headroom while generated binding metadata and facet classes are
 // charged separately below.
-const controlFixedRuntimeCodeBytes int64 = 96 * 1024
+const controlFixedRuntimeCodeBytes int64 = 112 * 1024
 
 func deployPlatformConsts(bindings []control.Binding) string {
 	kvNames := make([]string, 0)
@@ -1079,6 +1086,28 @@ func (s *Server) handleControlDeploy(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if len(req.Containers) != 0 {
+		if s.Cfg.SandboxRegistryHost != "" {
+			if err := s.prepareCloudflareSandboxImages(r.Context(), req.Namespace, req.Containers); err != nil {
+				writeErr(w, http.StatusBadRequest, "container_image_not_ready", err.Error())
+				return
+			}
+		} else {
+			p, _ := principalFrom(r.Context())
+			if p.Kind != "admin" {
+				writeErr(w, http.StatusForbidden, "container_registry_required", "namespace deployments require a managed container registry")
+				return
+			}
+			for _, container := range req.Containers {
+				for _, image := range container.Images {
+					if !localSandboxImage.MatchString(image) {
+						writeErr(w, http.StatusBadRequest, "invalid_container_image", "expected an image built for the local OpenSandbox Docker daemon")
+						return
+					}
+				}
+			}
+		}
+	}
 	if err := s.checkDeployBudgets(r.Context(), req, bundleSize); err != nil {
 		if !writeDeployBudgetError(w, err) {
 			writeErr(w, http.StatusBadRequest, "worker_budget_invalid", err.Error())
@@ -1140,6 +1169,7 @@ func (s *Server) handleControlDeploy(w http.ResponseWriter, r *http.Request) {
 			CompatDate:     req.CompatibilityDate,
 			CompatFlags:    req.CompatibilityFlags,
 			Limits:         req.Limits,
+			Containers:     req.Containers,
 		}, "admin")
 		if e == nil && !req.StageOnly {
 			// The built-in worker domain is part of the deploy. Keep it in the

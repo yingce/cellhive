@@ -39,7 +39,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=1 go build -tags "sqlite_fts5 sqlite_dbstat sqlite_math_functions sqlite_column_metadata sqlite_preupdate_hook" \
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/cellhive-sandbox-exec ./cmd/cellhive-sandbox-exec && CGO_ENABLED=1 go build -tags "sqlite_fts5 sqlite_dbstat sqlite_math_functions sqlite_column_metadata sqlite_preupdate_hook" \
       -trimpath -ldflags="-s -w" -o "/out/cell-agent" ./cmd/cell-agent \
  && for svc in cellhive user-runtime do-runtime; do \
       CGO_ENABLED=1 go build -tags "sqlite_fts5 sqlite_dbstat sqlite_math_functions sqlite_column_metadata sqlite_preupdate_hook" \

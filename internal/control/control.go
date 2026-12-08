@@ -62,9 +62,10 @@ type Version struct {
 	SessionPolicy string `json:"session_policy,omitempty"`
 	// CompatDate/CompatFlags are the compatibility settings applied when the
 	// runtime loads this version (ADR-134).
-	CompatDate  string        `json:"compat_date,omitempty"`
-	CompatFlags []string      `json:"compat_flags,omitempty"`
-	Limits      *WorkerLimits `json:"limits,omitempty"`
+	CompatDate  string            `json:"compat_date,omitempty"`
+	CompatFlags []string          `json:"compat_flags,omitempty"`
+	Limits      *WorkerLimits     `json:"limits,omitempty"`
+	Containers  []ContainerConfig `json:"containers,omitempty"`
 }
 
 // Consumer configures a queue consumer (Cloudflare queues.consumers subset).
@@ -118,6 +119,7 @@ type DeploySpec struct {
 	CompatDate  string
 	CompatFlags []string
 	Limits      *WorkerLimits
+	Containers  []ContainerConfig
 }
 
 // Release is one entry of a worker's release log.
@@ -199,9 +201,10 @@ type WorkerView struct {
 	StorageID string            `json:"storage_id,omitempty"`
 	// CompatDate/CompatFlags are forwarded to the runtime loader so production
 	// behaves like `cellhive dev` (ADR-134).
-	CompatDate  string        `json:"compat_date,omitempty"`
-	CompatFlags []string      `json:"compat_flags,omitempty"`
-	Limits      *WorkerLimits `json:"limits,omitempty"`
+	CompatDate  string            `json:"compat_date,omitempty"`
+	CompatFlags []string          `json:"compat_flags,omitempty"`
+	Limits      *WorkerLimits     `json:"limits,omitempty"`
+	Containers  []ContainerConfig `json:"containers,omitempty"`
 	// HostLabel is the worker's built-in domain label (ADR-131); empty means the
 	// label is derived from the namespace + worker name.
 	HostLabel      string            `json:"host_label,omitempty"`

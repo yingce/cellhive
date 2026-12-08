@@ -54,6 +54,7 @@ build:
 	$(GO) build $(GOTAGS) -o $(BIN)/cellhive ./cmd/cellhive
 	$(GO) build $(GOTAGS) -o $(BIN)/user-runtime ./cmd/user-runtime
 	$(GO) build $(GOTAGS) -o $(BIN)/do-runtime ./cmd/do-runtime
+	CGO_ENABLED=0 GOOS=linux $(GO) build -o $(BIN)/cellhive-sandbox-exec ./cmd/cellhive-sandbox-exec
 	$(GO) build $(GOTAGS) -o $(BIN)/cellbench ./cmd/cellbench
 	$(GO) build $(GOTAGS) -o $(BIN)/realbench ./cmd/realbench
 	$(GO) build $(GOTAGS) -o $(BIN)/sqlbench ./cmd/sqlbench

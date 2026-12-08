@@ -66,8 +66,11 @@ unsupported.
 | Environment | `env.<name>` | Independent app/namespace per environment |
 | Auto-provisioning | No automatic resource creation by id | **Rejected**; create production resources explicitly with Wrangler resource commands, then reference their returned IDs in configuration; deploy never implicitly creates them |
 | Images | `images.binding` | Worker image processing and hosted images on self-hosted user-runtime. See [Images](bindings.md#images-local-implementation). |
-| Unsupported | `ai_search*` `dispatch_namespaces` `secrets_store_secrets` `send_email` `browser` `containers` `flagship` `pipelines` `vpc` `placement` `site` | Explicitly rejected + error code |
+| Local preview | `containers` with SQLite DO `exports` | `cellhive deploy --config` with local Docker or stock Wrangler 4.171.0 with a managed OCI Registry for deployment, application and instance queries, and image list and untag |
+| Unsupported | `ai_search*` `dispatch_namespaces` `secrets_store_secrets` `send_email` `browser` `flagship` `pipelines` `vpc` `placement` `site` | Explicitly rejected + error code |
 | `vectorize` | **Supported** (ADR-158): `vectorize[{binding,index_name}]` → registered resource (kind `vectorize`, configured with dims/metric); `cellhive wrangler vectorize ...` forwards to native CellHive commands. The official Wrangler API supports V2 `create/list/get/delete/info`; other official Vectorize data commands are not yet aligned. Native `--deprecated-v1` is accepted with V2 semantics, without a V1 compatibility mode. |
+
+**Sandbox is disabled by default.** Managed tenant deployments require both OpenSandbox and an OCI Registry. Ordinary Workers and Durable Objects can run with those settings left empty. Platform admins can preview on a shared Docker daemon with OpenSandbox Docker alone. [Deployment configuration](../../deploy/compose/README.md#cloudflare-sandbox-10-local-preview)
 
 Native Vectorize commands resolve a registered name before sending the fixed resource ID for queries, writes, statistics, ANN, and metadata indexes. To delete by immutable ID, use `delete <namespace> <id> --id` on the native KV, D1, R2, Queue, or Vectorize command. Native KV, D1, Queue, R2, and Workflow statistics accept display names. The stats API gives an explicit `resource_id` precedence over a name.
 

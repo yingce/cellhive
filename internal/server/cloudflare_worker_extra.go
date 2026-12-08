@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,6 +67,10 @@ func (s *Server) handleCloudflareWorkerDelete(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "result": nil})
 }
 
+func cloudflareLegacyDeploymentID(version int) string {
+	return fmt.Sprintf("00000000-0000-0000-0000-%012d", version)
+}
+
 func (s *Server) handleCloudflareWorkerVersionDeploy(w http.ResponseWriter, r *http.Request) {
 	if s.forwardOrClaim(w, r, control.Scope(), nil) {
 		return
@@ -78,7 +83,7 @@ func (s *Server) handleCloudflareWorkerVersionDeploy(w http.ResponseWriter, r *h
 	}
 	version := 0
 	for _, rel := range releases {
-		if wanted == rel.BundleSHA || wanted == strconv.Itoa(rel.Version) {
+		if wanted == rel.BundleSHA || wanted == strconv.Itoa(rel.Version) || wanted == cloudflareLegacyDeploymentID(rel.Version) {
 			version = rel.Version
 			break
 		}
@@ -161,7 +166,7 @@ func (s *Server) handleCloudflareWorkerVersionGet(w http.ResponseWriter, r *http
 		return
 	}
 	for _, rel := range releases {
-		if wanted == rel.BundleSHA || wanted == strconv.Itoa(rel.Version) {
+		if wanted == rel.BundleSHA || wanted == strconv.Itoa(rel.Version) || wanted == cloudflareLegacyDeploymentID(rel.Version) {
 			view, ok, err := s.Control.VersionEnv(r.Context(), ns, worker, rel.Version)
 			if err != nil || !ok {
 				writeErr(w, 500, "version_failed", "version environment unavailable")
@@ -174,6 +179,9 @@ func (s *Server) handleCloudflareWorkerVersionGet(w http.ResponseWriter, r *http
 			}
 
 			runtime := map[string]any{"compatibility_date": view.CompatDate, "compatibility_flags": view.CompatFlags}
+			if len(view.Containers) > 0 {
+				runtime["containers"] = view.Containers
+			}
 			if view.Limits != nil {
 				limits := map[string]any{}
 				if view.Limits.CpuMs != nil {
@@ -239,7 +247,7 @@ func (s *Server) handleCloudflareWorkerSchedules(w http.ResponseWriter, r *http.
 	var newV control.Version
 	err = s.capturedWrite(r.Context(), control.Scope(), func() error {
 		var err error
-		newV, err = s.Control.Deploy(r.Context(), r.PathValue("account_id"), r.PathValue("script_name"), control.DeploySpec{BundleSHA: v.BundleSHA, Bindings: v.Bindings, Vars: v.Vars, Consumers: v.Consumers, Crons: crons, AssetsSHA: v.AssetsSHA, Assets: v.Assets, CompatDate: v.CompatDate, CompatFlags: v.CompatFlags, Limits: v.Limits, SessionPolicy: v.SessionPolicy}, "wrangler-schedules")
+		newV, err = s.Control.Deploy(r.Context(), r.PathValue("account_id"), r.PathValue("script_name"), control.DeploySpec{BundleSHA: v.BundleSHA, Bindings: v.Bindings, Vars: v.Vars, Consumers: v.Consumers, Crons: crons, AssetsSHA: v.AssetsSHA, Assets: v.Assets, CompatDate: v.CompatDate, CompatFlags: v.CompatFlags, Limits: v.Limits, Containers: v.Containers, SessionPolicy: v.SessionPolicy}, "wrangler-schedules")
 		return err
 	})
 	if err != nil {

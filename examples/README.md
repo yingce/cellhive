@@ -26,6 +26,7 @@ The development CLI uses Miniflare and does not need a cell-agent. For the produ
 | Queues | [`queues`](./queues) | Async jobs, load smoothing, background work, retries/DLQ | `queue JOBS`, `queue DLQ` | `GET /?n=1`; inspect consumer logs |
 | Cron | [`cron`](./cron) | Scheduled cleanup, reports, checks | — | Wait for `scheduled` (example runs every minute) |
 | Durable Object + SQLite | [`do-counter`](./do-counter) | Per-room/user serialized state, counters, sessions | — | `GET /?name=a` |
+| Cloudflare Sandbox | [`sandbox-minimal`](./sandbox-minimal) | Run Linux commands and read or write sandbox files | OpenSandbox Docker backend | Run `scripts/e2e/sandbox-minimal.sh` |
 | DO alarm | [`do-alarm`](./do-alarm) | Delayed work, reminders, object-level alarms | — | `GET /arm`, wait 2s, then `GET /` |
 | DO RPC | [`do-rpc`](./do-rpc) | Object-oriented method calls, typed DO APIs | — | `POST /`, `GET /` |
 | DO WebSocket | [`do-websocket`](./do-websocket) | Realtime collaboration, chat, games, hibernating sockets | — | WebSocket upgrade `/` (plain request returns 426) |

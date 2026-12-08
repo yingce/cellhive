@@ -4,7 +4,7 @@
 // Fetcher. Trusted transports mint binding JWTs per call (ADR-304).
 
 import {
-  decode, encode, encodedSize, MAX_RPC_BYTES,
+  decode, encode, encodeRPC, encodedSize, MAX_RPC_BYTES,
   MAX_DO_ENVELOPE_BYTES, MAX_DO_REQUEST_BYTES,
   RPC_METHOD_RE, RPC_RESERVED_METHODS, DO_ID_HEADER,
 } from "rpc-codec.js";
@@ -698,7 +698,7 @@ export function makeDO(platform, spec) {
         method.startsWith("__ch") || RPC_RESERVED_METHODS.has(method)) {
       throw new Error("do: rpc method " + method + " is not allowed");
     }
-    const encodedArgs = encode(args);
+    const encodedArgs = await encodeRPC(args);
     if (encodedSize(encodedArgs) > MAX_RPC_BYTES) {
       const err = tooLarge("rpc arguments", MAX_RPC_BYTES);
       err.code = "do_rpc_args_too_large";

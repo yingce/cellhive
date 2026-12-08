@@ -63,7 +63,8 @@
 | **Hyperdrive** | Supported（运行时配置）；绑定给 `connectionString`（+ host/port/user/password/database）；origin URL 作为**注册资源信封加密**存储（`resource create --connection-string`），`--hyperdrive NAME=<resource>` / `wrangler.jsonc hyperdrive[{binding,id}]` 按名解析（ADR-129）；**平台不做连接池**；原版 Wrangler 管理 API 已支持 create/list/get/update/delete（id=资源名，caching/mtls 拒绝）。dev 走 Miniflare `hyperdrives`（`localConnectionString`）。 |
 | **Vectorize** | Supported（运行时配置，ADR-158/159）；注册资源（`--dimensions`/`--metric`，不可变）+ facade `env.<BINDING>`（`insert/upsert/query/queryById/getByIds/deleteByIds/describe`）；SQLite **vec1** 默认 flat 精确，可用 `vectorize rebuild` 建 ANN；**`dot-product` 不支持**；metadata 后置过滤；资源 = `index_name`；dev 不支持（Miniflare 无实现，明确报错）。原版 Wrangler 命令范围见上表。 |
 | `images.binding` | Partial（本地修订）。支持变换、叠图、文字与 hosted API。本地算法、编码及容量上限与 Cloudflare 有差异。见 [Bindings](bindings.md) |
-| `ai_search*` / `dispatch_namespaces` / `secrets_store_secrets` / `send_email` / `browser` / `containers` / `flagship` / `pipelines` / `vpc` / `placement` / `site` | Rejected |
+| `containers` with SQLite DO `exports` | OpenSandbox preview via `cellhive deploy --config` with local Docker or Wrangler 4.171.0 with managed OCI Registry for deployment, application and instance queries, and image list and untag |
+| `ai_search*` / `dispatch_namespaces` / `secrets_store_secrets` / `send_email` / `browser` / `flagship` / `pipelines` / `vpc` / `placement` / `site` | Rejected |
 | 未知字段 | Rejected（显式报错） |
 
 ## 打包

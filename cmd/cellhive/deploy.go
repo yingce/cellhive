@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -156,6 +157,13 @@ func deployCore(ns, worker string, o deployOptions) error {
 		"crons":     []string(o.crons),
 	}
 	if mapped != nil {
+		if len(mapped.Containers) > 0 {
+			containers, err := buildSandboxImages(mapped.Containers, filepath.Dir(o.configPath), o.dryRun)
+			if err != nil {
+				return err
+			}
+			payload["containers"] = containers
+		}
 		if mapped.Limits != nil {
 			payload["limits"] = mapped.Limits
 		}

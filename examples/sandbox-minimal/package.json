@@ -1,0 +1,8 @@
+{
+  "name": "sandbox-minimal",
+  "private": true,
+  "dependencies": {
+    "@cloudflare/sandbox": "1.0.3",
+    "zod": "4.3.6"
+  }
+}

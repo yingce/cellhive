@@ -192,10 +192,14 @@ func (s *Server) handleInternalBindings(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusServiceUnavailable, "worker_secret_failed", "worker bindings or secrets unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"bindings": spec, "vars": vars,
 		"version": view.Version, "bundle_sha": view.BundleSHA, "storage_id": view.StorageID,
 		"compat_date": view.CompatDate, "compat_flags": view.CompatFlags,
 		"limits": view.Limits,
-	})
+	}
+	if r.URL.Path == "/v1/internal/do/bindings" && len(view.Containers) > 0 {
+		payload["containers"] = view.Containers
+	}
+	writeJSON(w, http.StatusOK, payload)
 }

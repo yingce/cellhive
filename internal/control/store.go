@@ -423,7 +423,7 @@ func migrateColumns(ctx context.Context, db *sql.DB) error {
 		"purges":             {"job_id TEXT NOT NULL DEFAULT ''", "op_id TEXT NOT NULL DEFAULT ''", "holder TEXT NOT NULL DEFAULT ''"},
 		"apps":               {"deleted_ms INTEGER NOT NULL DEFAULT 0"},
 		"workers":            {"host_label TEXT NOT NULL DEFAULT ''", "created_ms INTEGER NOT NULL DEFAULT 0", "deleted_ms INTEGER NOT NULL DEFAULT 0"},
-		"versions":           {"compat_date TEXT NOT NULL DEFAULT ''", "compat_flags TEXT NOT NULL DEFAULT '[]'", "limits TEXT NOT NULL DEFAULT '{}'", "log_policy TEXT NOT NULL DEFAULT '{}'", "secret_snapshot INTEGER NOT NULL DEFAULT 0"},
+		"versions":           {"compat_date TEXT NOT NULL DEFAULT ''", "compat_flags TEXT NOT NULL DEFAULT '[]'", "limits TEXT NOT NULL DEFAULT '{}'", "log_policy TEXT NOT NULL DEFAULT '{}'", "secret_snapshot INTEGER NOT NULL DEFAULT 0", "containers TEXT NOT NULL DEFAULT '[]'"},
 		"deploy_idempotency": {"created_ms INTEGER NOT NULL DEFAULT 0", "fingerprint TEXT NOT NULL DEFAULT ''"},
 		"audit":              {"actor_kind TEXT NOT NULL DEFAULT ''", "on_behalf_of TEXT NOT NULL DEFAULT ''", "request_id TEXT NOT NULL DEFAULT ''"},
 	}
@@ -1137,19 +1137,20 @@ func (s *Store) Binding(ctx context.Context, ns, kind, name string) (string, boo
 // --- workers / versions ------------------------------------------------------
 
 type versionScanRow struct {
-	number    int
-	bindings  string
-	vars      string
-	consumers string
-	crons     string
-	assets    sql.NullString
-	flags     string
-	limits    string
+	number     int
+	bindings   string
+	vars       string
+	consumers  string
+	crons      string
+	assets     sql.NullString
+	flags      string
+	limits     string
+	containers string
 }
 
 func (r *versionScanRow) dest(v *Version) []any {
 	return []any{&r.number, &v.BundleSHA, &v.AssetsSHA, &v.StorageID, &v.SessionPolicy,
-		&r.bindings, &r.vars, &r.consumers, &r.crons, &r.assets, &v.CompatDate, &r.flags, &r.limits, &v.CreatedMs, &v.Actor}
+		&r.bindings, &r.vars, &r.consumers, &r.crons, &r.assets, &v.CompatDate, &r.flags, &r.limits, &r.containers, &v.CreatedMs, &v.Actor}
 }
 
 func (r *versionScanRow) finish(v *Version) (Version, error) {
@@ -1162,6 +1163,9 @@ func (r *versionScanRow) finish(v *Version) (Version, error) {
 			return Version{}, err
 		}
 		v.Limits = &l
+	}
+	if err := unmarshal([]byte(r.containers), &v.Containers); err != nil {
+		return Version{}, err
 	}
 	v.Number = r.number
 	if err := unmarshal([]byte(r.bindings), &v.Bindings); err != nil {
@@ -1209,11 +1213,11 @@ func scanVersionWithPrefix(scan func(dest ...any) error, prefix ...any) (Version
 	return row.finish(&v)
 }
 
-const versionCols = `number, bundle_sha, assets_sha, storage_id, session_policy, bindings, vars, consumers, crons, assets, compat_date, compat_flags, limits, created_ms, actor`
+const versionCols = `number, bundle_sha, assets_sha, storage_id, session_policy, bindings, vars, consumers, crons, assets, compat_date, compat_flags, limits, containers, created_ms, actor`
 
 // versionColsAliased is versionCols qualified with the versions-table alias "v"
 // for queries that join workers (both tables have storage_id).
-const versionColsAliased = `v.number, v.bundle_sha, v.assets_sha, v.storage_id, v.session_policy, v.bindings, v.vars, v.consumers, v.crons, v.assets, v.compat_date, v.compat_flags, v.limits, v.created_ms, v.actor`
+const versionColsAliased = `v.number, v.bundle_sha, v.assets_sha, v.storage_id, v.session_policy, v.bindings, v.vars, v.consumers, v.crons, v.assets, v.compat_date, v.compat_flags, v.limits, v.containers, v.created_ms, v.actor`
 
 func (s *Store) getVersion(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
@@ -1300,6 +1304,9 @@ func (s *Store) Deploy(ctx context.Context, ns, worker string, spec DeploySpec, 
 	}
 	if worker == "" || spec.BundleSHA == "" {
 		return Version{}, fmt.Errorf("control: worker and bundle sha are required")
+	}
+	if err := ValidateContainers(spec.Containers, spec.Bindings); err != nil {
+		return Version{}, err
 	}
 	if spec.Limits != nil && spec.Limits.SubRequests != nil && *spec.Limits.SubRequests <= 0 {
 		return Version{}, fmt.Errorf("control: limits.subrequests must be positive")
@@ -1404,7 +1411,7 @@ func (s *Store) Deploy(ctx context.Context, ns, worker string, spec DeploySpec, 
 			Number: next, BundleSHA: spec.BundleSHA, AssetsSHA: spec.AssetsSHA,
 			Bindings: bindings, Vars: spec.Vars, Consumers: spec.Consumers,
 			Crons: spec.Crons, Assets: spec.Assets, StorageID: storageID,
-			CompatDate: spec.CompatDate, CompatFlags: spec.CompatFlags, Limits: spec.Limits,
+			CompatDate: spec.CompatDate, CompatFlags: spec.CompatFlags, Limits: spec.Limits, Containers: spec.Containers,
 			CreatedMs: s.now().UnixMilli(), Actor: actor, SessionPolicy: spec.SessionPolicy,
 		}
 		var assets any
@@ -1415,11 +1422,11 @@ func (s *Store) Deploy(ctx context.Context, ns, worker string, spec DeploySpec, 
 		limits := jsonOr(v.Limits, "{}")
 		if _, err := t.ExecContext(ctx,
 			`INSERT INTO versions(ns, worker, number, bundle_sha, assets_sha, storage_id, session_policy,
-				                      bindings, vars, consumers, crons, assets, compat_date, compat_flags, limits, created_ms, actor, secret_snapshot)
-			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`,
+				                      bindings, vars, consumers, crons, assets, compat_date, compat_flags, limits, containers, created_ms, actor, secret_snapshot)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`,
 			ns, worker, v.Number, v.BundleSHA, v.AssetsSHA, v.StorageID, v.SessionPolicy,
 			jsonOr(v.Bindings, "[]"), jsonOr(v.Vars, "{}"), jsonOr(v.Consumers, "[]"),
-			jsonOr(v.Crons, "[]"), assets, v.CompatDate, jsonOr(v.CompatFlags, "[]"), limits, v.CreatedMs, v.Actor); err != nil {
+			jsonOr(v.Crons, "[]"), assets, v.CompatDate, jsonOr(v.CompatFlags, "[]"), limits, jsonOr(v.Containers, "[]"), v.CreatedMs, v.Actor); err != nil {
 			return err
 		}
 		nextActive, nextPrevious := next, active
@@ -2401,7 +2408,7 @@ func (s *Store) VersionEnv(ctx context.Context, ns, worker string, number int) (
 	return WorkerView{
 		Namespace: ns, Worker: worker, Version: v.Number, BundleSHA: v.BundleSHA,
 		AssetsSHA: v.AssetsSHA, Assets: v.Assets, Bindings: v.Bindings, Vars: v.Vars,
-		StorageID: v.StorageID, CompatDate: v.CompatDate, CompatFlags: v.CompatFlags, Limits: v.Limits,
+		StorageID: v.StorageID, CompatDate: v.CompatDate, CompatFlags: v.CompatFlags, Limits: v.Limits, Containers: v.Containers,
 		HostLabel: hostLabel, ClassStorage: aliases, DeletedClasses: deleted,
 	}, true, nil
 }
@@ -2458,7 +2465,7 @@ func (s *Store) VersionEnvBySHA(ctx context.Context, ns, worker, sha string) (Wo
 	return WorkerView{
 		Namespace: ns, Worker: worker, Version: v.Number, BundleSHA: v.BundleSHA,
 		AssetsSHA: v.AssetsSHA, Assets: v.Assets, Bindings: v.Bindings, Vars: v.Vars,
-		StorageID: v.StorageID, CompatDate: v.CompatDate, CompatFlags: v.CompatFlags, Limits: v.Limits,
+		StorageID: v.StorageID, CompatDate: v.CompatDate, CompatFlags: v.CompatFlags, Limits: v.Limits, Containers: v.Containers,
 		HostLabel: hostLabel, ClassStorage: aliases, DeletedClasses: deleted,
 	}, true, nil
 }

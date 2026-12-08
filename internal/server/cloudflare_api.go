@@ -42,6 +42,7 @@ func cfErr(code, format string, args ...any) error {
 func (s *Server) registerCloudflareWorkerRoutes(mux *http.ServeMux) {
 	compat := s.cloudflareCFAuth
 	for _, prefix := range []string{"", "/client/v4"} {
+		s.registerCloudflareContainers(mux, prefix)
 		mux.HandleFunc("GET "+prefix+"/memberships", compat(s.handleCloudflareMemberships))
 		mux.HandleFunc("GET "+prefix+"/user/tokens/verify", compat(s.handleCloudflareTokenVerify))
 		mux.HandleFunc("GET "+prefix+"/user", compat(s.handleCloudflareUser))
@@ -297,6 +298,14 @@ func (s *Server) handleCloudflareWorkerUpload(w http.ResponseWriter, r *http.Req
 		writeErr(w, http.StatusBadRequest, "invalid_multipart", err.Error())
 		return
 	}
+	if err := control.ValidateContainers(metadata.Containers, metadata.Bindings); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_container", err.Error())
+		return
+	}
+	if err := s.prepareCloudflareSandboxImages(r.Context(), ns, metadata.Containers); err != nil {
+		writeErr(w, http.StatusBadRequest, "container_image_not_ready", err.Error())
+		return
+	}
 	if len(module) == 0 && metadata.Assets != nil && metadata.Assets.Binding == "" {
 		// Assets-only Wrangler deployments have no main module. CellHive uses
 		// a fixed 404 Worker, matching the native assets-only path.
@@ -437,6 +446,7 @@ func (s *Server) handleCloudflareWorkerUpload(w http.ResponseWriter, r *http.Req
 		Crons:              metadata.Crons, Consumers: metadata.Consumers,
 		Limits:     metadata.Limits,
 		Migrations: metadata.Migrations,
+		Containers: metadata.Containers,
 	}
 	body, _ := json.Marshal(req)
 	inner := r.Clone(context.WithValue(r.Context(), cloudflareInheritedConsumersKey{}, true))
@@ -492,7 +502,7 @@ func (s *Server) handleCloudflareWorkerUpload(w http.ResponseWriter, r *http.Req
 			// through parseNonHyphenedUuid. CellHive version numbers are integers,
 			// so expose a deterministic UUID-shaped deployment id for the CLI
 			// output while version_id remains the numeric platform version.
-			"deployment_id":   fmt.Sprintf("00000000-0000-0000-0000-%012d", version.Number),
+			"deployment_id":   cloudflareLegacyDeploymentID(version.Number),
 			"etag":            version.BundleSHA,
 			"number":          version.Number,
 			"startup_time_ms": 0,
@@ -504,6 +514,7 @@ func (s *Server) handleCloudflareWorkerUpload(w http.ResponseWriter, r *http.Req
 }
 
 type cloudflareWorkerMetadata struct {
+	Containers         []control.ContainerConfig
 	Inherit            []string
 	Vars               map[string]string
 	Bindings           []control.Binding
@@ -657,11 +668,13 @@ func decodeRunWorkerFirst(raw json.RawMessage) (bool, []string, error) {
 
 func decodeCloudflareMetadata(data []byte, out *cloudflareWorkerMetadata) error {
 	var raw struct {
-		MainModule         string           `json:"main_module"`
-		CompatibilityDate  string           `json:"compatibility_date"`
-		CompatibilityFlags []string         `json:"compatibility_flags"`
-		Bindings           []map[string]any `json:"bindings"`
-		Migrations         json.RawMessage  `json:"migrations"`
+		MainModule         string                                    `json:"main_module"`
+		CompatibilityDate  string                                    `json:"compatibility_date"`
+		CompatibilityFlags []string                                  `json:"compatibility_flags"`
+		Bindings           []map[string]any                          `json:"bindings"`
+		Migrations         json.RawMessage                           `json:"migrations"`
+		Containers         []control.ContainerConfig                 `json:"containers"`
+		Exports            map[string]struct{ Type, Storage string } `json:"exports"`
 		Limits             struct {
 			CpuMs       *int `json:"cpu_ms"`
 			CpuMsNative *int `json:"cpuMs"`
@@ -683,6 +696,16 @@ func decodeCloudflareMetadata(data []byte, out *cloudflareWorkerMetadata) error 
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return cfErr("invalid_metadata", "invalid metadata: %v", err)
 	}
+	for _, container := range raw.Containers {
+		if !cfContainerName.MatchString(container.Name) {
+			return cfErr("invalid_container", "invalid managed container name")
+		}
+		export := raw.Exports[container.ClassName]
+		if export.Type != "durable-object" || export.Storage != "sqlite" {
+			return cfErr("unsupported_binding", "containers require a SQLite Durable Object export")
+		}
+	}
+	out.Containers = raw.Containers
 	out.MainModule, out.CompatibilityDate, out.CompatibilityFlags = raw.MainModule, raw.CompatibilityDate, raw.CompatibilityFlags
 	if raw.Limits.CpuMs != nil && raw.Limits.CpuMsNative != nil && *raw.Limits.CpuMs != *raw.Limits.CpuMsNative {
 		return cfErr("invalid_metadata", "limits.cpu_ms and limits.cpuMs disagree")

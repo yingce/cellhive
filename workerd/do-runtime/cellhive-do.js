@@ -13,6 +13,7 @@
 import { DurableObject as NativeDurableObject } from "cloudflare:workers";
 
 export * from "cloudflare:workers";
+import { SandboxContainer } from "__cellhive-container.js";
 
 // Reserved storage key for the object's single alarm (KV semantics, durable).
 const ALARM_KEY = "__cellhive_alarm";
@@ -26,6 +27,7 @@ function define(target, name, value) {
 export class DurableObject extends NativeDurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    if (ctx.props?.sandbox && ctx.container === undefined) define(ctx, "container", new SandboxContainer(ctx.props.sandbox));
     const name = ctx.props?.cellObjectID;
     const id = ctx.id;
     if (id?.name === undefined && typeof name === "string" && name !== "" &&

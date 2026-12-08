@@ -51,12 +51,23 @@ x-common-env: &common-env
   CELLHIVE_PROXYSQL_SAVE: ${CELLHIVE_PROXYSQL_SAVE:-0}
   CELLHIVE_HYPERDRIVE_DB_MODE: ${CELLHIVE_HYPERDRIVE_DB_MODE:-origin}
 
+x-sandbox-registry-env: &sandbox-registry-env
+  CELLHIVE_SANDBOX_REGISTRY_HOST: ${CELLHIVE_SANDBOX_REGISTRY_HOST:-}
+  CELLHIVE_SANDBOX_REGISTRY_PULL_USERNAME: ${CELLHIVE_SANDBOX_REGISTRY_PULL_USERNAME:-}
+  CELLHIVE_SANDBOX_REGISTRY_PULL_PASSWORD: ${CELLHIVE_SANDBOX_REGISTRY_PULL_PASSWORD:-}
+
 services:
   cell-agent:
     <<: *image
     command: ["cell-agent"]
     environment:
-      <<: *common-env
+      <<: [*common-env, *sandbox-registry-env]
+      CELLHIVE_SANDBOX_REGISTRY_UPSTREAM_URL: ${CELLHIVE_SANDBOX_REGISTRY_UPSTREAM_URL:-}
+      CELLHIVE_SANDBOX_REGISTRY_PUSH_FILE: /run/cellhive/registry-push.json
+      # Zot can remove the manifest when its last tag is deleted.
+      CELLHIVE_SANDBOX_REGISTRY_UNTAG: "false"
+      CELLHIVE_SANDBOX_PREPARE_URL: ${CELLHIVE_SANDBOX_PREPARE_URL:-${CELLHIVE_OPENSANDBOX_URL:-}}
+      CELLHIVE_SANDBOX_PREPARE_KEY: ${CELLHIVE_SANDBOX_PREPARE_KEY:-${CELLHIVE_OPENSANDBOX_KEY:-}}
       CELLHIVE_NODE_ID: cell-agent-a
       CELLHIVE_ADVERTISE: cell-agent:7001
       CELLHIVE_REST_ADDR: ":7001"
@@ -78,6 +89,15 @@ services:
     expose: ["7001", "8082"]
     volumes:
       - cell-agent-data:/data
+      - type: bind
+        source: ${CELLHIVE_SANDBOX_REGISTRY_PUSH_FILE:-/dev/null}
+        target: /run/cellhive/registry-push.json
+        read_only: true
+        bind:
+          create_host_path: false
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    networks: [default, sandbox-registry]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7001/readyz"]
       interval: 5s
@@ -124,13 +144,17 @@ services:
       nofile: {soft: 65536, hard: 65536}
     command: ["do-runtime", "-gate=false"]
     environment:
-      <<: *common-env
+      <<: [*common-env, *sandbox-registry-env]
+      CELLHIVE_OPENSANDBOX_URL: ${CELLHIVE_OPENSANDBOX_URL:-}
+      CELLHIVE_OPENSANDBOX_KEY: ${CELLHIVE_OPENSANDBOX_KEY:-}
       CELLHIVE_DO_ADDR: "*:8788"
       CELLHIVE_DO_NODE: do-runtime-1
       CELLHIVE_DO_ADVERTISE: do-runtime:8788
       CELLHIVE_DISPATCH_URL: http://user-runtime:8088
       CELLHIVE_DO_RUNTIME_JS: /app/workerd/do-runtime
       CELLHIVE_DATA_DIR: /data/state
+    extra_hosts:
+      - host.docker.internal:host-gateway
     expose: ["8788"]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8788/ready"]
@@ -177,6 +201,46 @@ services:
     depends_on:
       cell-agent:
         condition: service_healthy
+
+  # Private OCI Registry and optional TLS endpoint for Sandbox images.
+  sandbox-registry:
+    image: ghcr.io/project-zot/zot:v2.1.23
+    restart: unless-stopped
+    profiles: ["registry"]
+    volumes:
+      - sandbox-zot-data:/var/lib/zot
+      - ./registry-zot.json:/etc/zot/config.json:ro
+      - type: bind
+        source: ${CELLHIVE_SANDBOX_REGISTRY_HTPASSWD_FILE:-/dev/null}
+        target: /run/cellhive/registry.htpasswd
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [sandbox-registry]
+
+  sandbox-registry-tls:
+    image: nginx:alpine
+    restart: unless-stopped
+    profiles: ["registry-tls"]
+    depends_on:
+      cell-agent:
+        condition: service_healthy
+    ports:
+      - "${CELLHIVE_SANDBOX_REGISTRY_TLS_BIND:-127.0.0.1}:${CELLHIVE_SANDBOX_REGISTRY_TLS_PORT:-5443}:443"
+    volumes:
+      - ./registry-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - type: bind
+        source: ${CELLHIVE_SANDBOX_REGISTRY_TLS_CERT_FILE:-/dev/null}
+        target: /run/cellhive/tls/cert.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CELLHIVE_SANDBOX_REGISTRY_TLS_KEY_FILE:-/dev/null}
+        target: /run/cellhive/tls/key.pem
+        read_only: true
+        bind:
+          create_host_path: false
 
   # Local coordination authority; no published host port. Keep the volume:
   # losing it requires offline recovery, never automatic object-store fallback.
@@ -271,7 +335,12 @@ services:
     ports: ["80:80", "443:443"]
     depends_on: [user-runtime]
 
+networks:
+  sandbox-registry:
+    internal: true
+
 volumes:
+  sandbox-zot-data:
   redis-data:
   cell-agent-data:
   user-runtime-data:

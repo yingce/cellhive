@@ -6,7 +6,8 @@
 // between the tenant isolate and the DO host: undefined, -0/NaN/±Infinity,
 // bigint, Date, RegExp, Map, Set, ArrayBuffer, TypedArray, DataView, Error,
 // URL, URLSearchParams, plus shared references and cycles. Functions, symbols,
-// promises, weak collections, streams and RPC stubs are rejected. Class
+// promises, weak collections and RPC stubs are unsupported. encodeRPC also
+// supports bounded byte streams and HTTP responses. Class
 // instances degrade to plain objects (own enumerable string keys), matching
 // structured clone's observable behaviour for prototypes.
 
@@ -84,6 +85,47 @@ function ownStringKeys(v) {
  * @returns {unknown}
  */
 export function encode(value) {
+  return encodeTree(value);
+}
+
+// The DO wire envelope is bounded JSON. Buffer only byte streams, with a
+// combined cap that leaves room for base64 expansion and envelope metadata.
+export async function encodeRPC(value) {
+  const bodies = [];
+  const tree = encodeTree(value, (body, node) => bodies.push({body, node}));
+  let remaining = MAX_DO_REQUEST_BYTES;
+  for (const {body, node} of bodies) {
+    const reader = body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const {done, value: chunk} = await reader.read();
+        if (done) break;
+        if (!(chunk instanceof Uint8Array)) throw unsupported("expected a stream of bytes");
+        remaining -= chunk.byteLength;
+        if (remaining < 0) throw new RpcCodecError("do_rpc_body_too_large", "DO RPC byte body exceeds the wire budget");
+        chunks.push(chunk.slice());
+        size += chunk.byteLength;
+      }
+    } catch (error) {
+      void reader.cancel(error).catch(() => {});
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    node.b = bytesToBase64(bytes);
+  }
+  return tree;
+}
+
+function encodeTree(value, addBody) {
   const refs = new Map();
   let next = 0;
 
@@ -144,6 +186,21 @@ export function encode(value) {
     }
     if (v instanceof URL) return { t: "URL", i: idx, v: v.href };
     if (v instanceof URLSearchParams) return { t: "URLSearchParams", i: idx, v: v.toString() };
+    if (v instanceof ReadableStream || v instanceof Response) {
+      if (!addBody) throw unsupported("HTTP bodies require the asynchronous RPC encoder");
+      if (v instanceof ReadableStream) {
+        const node = { t: "ReadableStream", i: idx };
+        addBody(v, node);
+        return node;
+      }
+      if (v.webSocket || v.status < 200 || v.status > 599 || v.type === "error") {
+        throw unsupported("cannot serialize a WebSocket or network error Response");
+      }
+      const node = { t: "Response", i: idx, s: v.status, m: v.statusText, h: [...v.headers], b: null };
+      if (v.body !== null) addBody(v.body, node);
+      return node;
+    }
+
 
     // Plain objects and (degraded) class instances: own enumerable string keys.
     const proto = Object.getPrototypeOf(v);
@@ -241,6 +298,17 @@ export function decode(node) {
         const r = new RegExp(n.s, n.f);
         reserve(i, r);
         return r;
+      }
+      case "ReadableStream": {
+        const stream = new Response(base64ToBytes(n.b)).body;
+        reserve(i, stream);
+        return stream;
+      }
+      case "Response": {
+        const body = n.b === null ? null : base64ToBytes(n.b);
+        const response = new Response(body, {status: n.s, statusText: n.m, headers: n.h});
+        reserve(i, response);
+        return response;
       }
       case "ArrayBuffer": {
         const buf = base64ToBytes(n.b).buffer;

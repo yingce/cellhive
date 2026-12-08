@@ -19,6 +19,15 @@ import (
 
 // Config is the cell-agent runtime configuration.
 type Config struct {
+	SandboxRegistryHost     string
+	SandboxRegistryUpstream string
+	SandboxRegistryUntag    bool
+	SandboxRegistryPushFile string
+	SandboxPrepareURL       string
+	SandboxPrepareKey       string
+	SandboxPullUsername     string
+	SandboxPullPassword     string
+
 	D1PITR               bool
 	coordinationError    error
 	CoordinationBackend  string
@@ -622,6 +631,14 @@ func FromEnv() Config {
 		CronInterval:                 envDuration("CELLHIVE_CRON_INTERVAL", 30*time.Second),
 		DoRuntimes:                   splitList(env("CELLHIVE_DO_RUNTIMES", "")),
 		BaseDomain:                   strings.Trim(strings.TrimSpace(env("CELLHIVE_BASE_DOMAIN", "")), "."),
+		SandboxRegistryHost:          strings.TrimSpace(env("CELLHIVE_SANDBOX_REGISTRY_HOST", "")),
+		SandboxRegistryUpstream:      env("CELLHIVE_SANDBOX_REGISTRY_UPSTREAM_URL", ""),
+		SandboxRegistryUntag:         envBool("CELLHIVE_SANDBOX_REGISTRY_UNTAG", false),
+		SandboxRegistryPushFile:      env("CELLHIVE_SANDBOX_REGISTRY_PUSH_FILE", ""),
+		SandboxPrepareURL:            env("CELLHIVE_SANDBOX_PREPARE_URL", ""),
+		SandboxPrepareKey:            env("CELLHIVE_SANDBOX_PREPARE_KEY", ""),
+		SandboxPullUsername:          env("CELLHIVE_SANDBOX_REGISTRY_PULL_USERNAME", ""),
+		SandboxPullPassword:          env("CELLHIVE_SANDBOX_REGISTRY_PULL_PASSWORD", ""),
 		AutoCreateApp:                envBool("CELLHIVE_AUTO_CREATE_APP", true),
 		CellWALCheckpointBytes:       int64(envBytes("CELLHIVE_CELL_WAL_CHECKPOINT", 1<<20)),
 		AllowInsecureDefaults:        allowInsecure,
