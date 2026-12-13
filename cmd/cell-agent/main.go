@@ -1292,6 +1292,13 @@ func main() {
 			if err != nil && !errors.Is(err, owner.ErrUnowned) {
 				return false, err
 			}
+			if sc.Class == cell.CronClass && current.RetirementJob != "" {
+				// A stale schedule hint must not reclaim a purged namespace.
+				active, err := controlReads.AppActive(tctx, sc.Namespace)
+				if err != nil || !active {
+					return false, err
+				}
+			}
 			if srv.Overloaded != nil && srv.Overloaded() {
 				return false, nil
 			}

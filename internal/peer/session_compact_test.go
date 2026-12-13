@@ -13,6 +13,7 @@ import (
 	"cellhive/internal/bucket"
 	"cellhive/internal/cell"
 	"cellhive/internal/ltx"
+	"cellhive/internal/purge"
 	"cellhive/internal/replica"
 	"cellhive/internal/restore"
 
@@ -166,6 +167,63 @@ func TestCompactSessionTrimsVerifiedPrefixBeforeBrokenScope(t *testing.T) {
 	fragments, err = s.TailOpenPage("mixed", 1, 3, 10, 0)
 	if err != nil || len(fragments) != 2 || fragments[0].Scope != broken.String() {
 		t.Fatalf("expected the unverified suffix: %+v, %v", fragments, err)
+	}
+}
+
+func TestNamespacePurgeUnblocksMixedFollowerSession(t *testing.T) {
+	ctx := t.Context()
+	spool, err := NewSpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := bucket.NewFSBucket(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := replica.New(b)
+	cron := cell.Scope{Namespace: "deleted", Class: cell.CronClass, ID: "job"}
+	kv := cell.Scope{Namespace: "live", Class: "__kv__", ID: "cache"}
+	const session = "mixed-purge"
+	base := nativePeerFile(ltx.Header{StartTxID: 1, EndTxID: 1}, []byte("base"))
+	delta := nativePeerFile(ltx.Header{StartTxID: 2, EndTxID: 2}, []byte("delta"))
+	if _, _, err := rep.Append(ctx, cron, 8, base); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := rep.Append(ctx, kv, 1, base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spool.AppendSessionGroup(ctx, session, []SessionAppend{
+		{Scope: cron, Epoch: 8, Segments: [][]byte{delta}},
+		{Scope: kv, Epoch: 1, Segments: [][]byte{base}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := spool.compact(ctx, spool.sessionDir(session), 1, rep.VerifyFollowerSegments); err != nil {
+		t.Fatal(err)
+	}
+	if tail, err := spool.TailOpenPage(session, 0, 2, 10, 0); err != nil || len(tail) != 2 || tail[0].BucketCovered {
+		t.Fatalf("unproven Cron frames must remain: %+v, %v", tail, err)
+	}
+
+	p := &purge.Purger{Bucket: b, RetireCron: rep.RetireCronForPurge}
+	if done, err := p.Run(ctx, cron.Namespace, ""); err != nil || !done {
+		t.Fatalf("purge: done=%v err=%v", done, err)
+	}
+	follower := replica.New(b)
+	if err := spool.compact(ctx, spool.sessionDir(session), 1, follower.VerifyFollowerSegments); err != nil {
+		t.Fatal(err)
+	}
+	if tail, err := spool.TailOpenPage(session, 0, 2, 10, 0); err != nil || len(tail) != 1 || !tail[0].BucketCovered || tail[0].Sequence != 2 {
+		t.Fatalf("both records should be reclaimed: %+v, %v", tail, err)
+	}
+	if _, _, err := follower.Append(ctx, cron, 8, delta); !errors.Is(err, replica.ErrResourceDeleted) {
+		t.Fatalf("old writer must not recreate retired payloads: %v", err)
+	}
+	if _, _, err := follower.Append(ctx, cron, 9, base); err != nil {
+		t.Fatalf("new incarnation must remain writable: %v", err)
+	}
+	if matched, err := follower.VerifyFollowerSegments(ctx, cron, 10, [][]byte{base}); err != nil || len(matched) != 1 || matched[0] != 0 {
+		t.Fatalf("retirement must not cover future epochs: %v, %v", matched, err)
 	}
 }
 

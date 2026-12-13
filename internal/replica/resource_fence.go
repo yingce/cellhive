@@ -55,7 +55,7 @@ type fenceCacheEntry struct {
 // (admission + post-gate recheck), adding ~100ms per GET in SG. A one-second
 // cache bounds delete-fence staleness to the same order as the owner cache.
 func (m *Manager) readResourceFence(ctx context.Context, sc cell.Scope) (resourceFence, string, error) {
-	if sc.Class != "__kv__" && sc.Class != "__queue__" {
+	if sc.Class != "__kv__" && sc.Class != "__queue__" && sc.Class != cell.CronClass {
 		return resourceFence{}, "", nil
 	}
 	return m.readResourceFenceShared(ctx, sc, false)
@@ -181,7 +181,7 @@ func (m *Manager) readResourceFenceOwner(ctx context.Context, sc cell.Scope) (ce
 	if err := sc.Validate(); err != nil {
 		return cell.Owner{}, "", err
 	}
-	if sc.Class != "__kv__" && sc.Class != "__queue__" {
+	if sc.Class != "__kv__" && sc.Class != "__queue__" && sc.Class != cell.CronClass {
 		return cell.Owner{}, "", nil
 	}
 	raw, etag, err := m.resourceObjects().GetVersion(ctx, resourceFenceKey(sc))
@@ -225,6 +225,22 @@ func (m *Manager) resourceWriteGuard(ctx context.Context, sc cell.Scope, epoch u
 	return lock.RUnlock, nil
 }
 func (m *Manager) updateResourceFence(ctx context.Context, sc cell.Scope, change func(*resourceFence) error, ownerChecks ...func(cell.Owner) error) error {
+	return m.updateFenceOwner(ctx, sc, func(o *cell.Owner) error {
+		for _, check := range ownerChecks {
+			if err := check(*o); err != nil {
+				return err
+			}
+		}
+		f := resourceFence{JobID: o.RetirementJob, Deleted: o.Retired, Epoch: o.RetiredEpoch, OwnerEpoch: o.Epoch}
+		if err := change(&f); err != nil {
+			return err
+		}
+		o.Retired, o.RetirementJob, o.RetiredEpoch = f.Deleted, f.JobID, f.Epoch
+		return nil
+	})
+}
+
+func (m *Manager) updateFenceOwner(ctx context.Context, sc cell.Scope, change func(*cell.Owner) error) error {
 	lock := m.resourceLock(sc)
 	lock.Lock()
 	defer lock.Unlock()
@@ -236,17 +252,10 @@ func (m *Manager) updateResourceFence(ctx context.Context, sc cell.Scope, change
 		if err != nil {
 			return err
 		}
-		for _, check := range ownerChecks {
-			if err := check(o); err != nil {
-				return err
-			}
-		}
-		f := resourceFence{JobID: o.RetirementJob, Deleted: o.Retired, Epoch: o.RetiredEpoch, OwnerEpoch: o.Epoch}
-		if err := change(&f); err != nil {
+		if err := change(&o); err != nil {
 			return err
 		}
 		objects := m.resourceObjects()
-		o.Retired, o.RetirementJob, o.RetiredEpoch = f.Deleted, f.JobID, f.Epoch
 		raw, _ := cell.MarshalOwner(o)
 		if ownerETag == "" {
 			_, err = objects.ConditionalCreate(ctx, resourceFenceKey(sc), raw)
@@ -268,11 +277,39 @@ func (m *Manager) updateResourceFence(ctx context.Context, sc cell.Scope, change
 			continue
 		}
 		if err == nil {
+			f := resourceFence{JobID: o.RetirementJob, Deleted: o.Retired, Epoch: o.RetiredEpoch, OwnerEpoch: o.Epoch}
 			m.cacheFence(sc, f, "")
 		}
 		return err
 	}
 	return bucket.ErrPrecondition
+}
+
+// RetireCronForPurge is called while a durable namespace purge excludes
+// recreation. Leave a released owner record so a successor allocates above
+// the deleted incarnation and recovery can still prove retirement.
+func (m *Manager) RetireCronForPurge(ctx context.Context, sc cell.Scope, observedEpoch uint64) error {
+	if sc.Class != cell.CronClass {
+		return fmt.Errorf("replica: Cron scope required for namespace purge")
+	}
+	return m.updateFenceOwner(ctx, sc, func(o *cell.Owner) error {
+		floor := max(observedEpoch, o.Epoch, o.RetiredEpoch)
+		raw, _, err := m.resourceObjects().GetVersion(ctx, sc.Key()+"/owner-gen")
+		if err == nil {
+			generation, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+			if err != nil {
+				return fmt.Errorf("replica: invalid Cron owner generation: %w", err)
+			}
+			floor = max(floor, generation)
+		} else if !errors.Is(err, bucket.ErrNotFound) {
+			return err
+		}
+		if floor == 0 {
+			return fmt.Errorf("replica: missing epoch for Cron scope %s", sc.String())
+		}
+		*o = cell.Owner{Epoch: floor, RetirementJob: "cron-namespace-purge", RetiredEpoch: floor}
+		return nil
+	})
 }
 func (m *Manager) BlockResource(ctx context.Context, sc cell.Scope, jobID string) error {
 	if jobID == "" {
@@ -476,7 +513,11 @@ func (m *Manager) uploadSegment(ctx context.Context, sc cell.Scope, epoch uint64
 }
 
 func (m *Manager) finishPublication(ctx context.Context, sc cell.Scope, epoch uint64, key, etag string, created bool) (string, error) {
-	fence, _, err := m.readResourceFence(ctx, sc)
+	readFence := m.readResourceFence
+	if sc.Class == cell.CronClass {
+		readFence = m.readResourceFenceFresh
+	}
+	fence, _, err := readFence(ctx, sc)
 	if err != nil {
 		return "", err
 	}

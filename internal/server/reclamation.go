@@ -130,6 +130,9 @@ func (s *Server) NewPurgeExecutor() *control.PurgeExecutor {
 		p := &purge.Purger{Bucket: s.Bucket, Cells: s.Store, BeforeDeleteAssets: func(ctx context.Context, keys []string) error {
 			return s.reclamationCommit(ctx, func() error { return s.Control.FencePurgeAssetKeys(ctx, ns, worker, holder, keys) })
 		}}
+		if s.Replica != nil {
+			p.RetireCron = s.Replica.RetireCronForPurge
+		}
 		return p.Run(ctx, ns, worker)
 	}}
 }

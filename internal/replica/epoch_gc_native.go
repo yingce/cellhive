@@ -357,6 +357,12 @@ func (m *Manager) rememberRetiredMark(s cell.Scope, mark *uint64, at time.Time) 
 
 // EpochRetired reports whether the epoch payload was retired.
 func (m *Manager) EpochRetired(ctx context.Context, s cell.Scope, epoch uint64) (bool, error) {
+	if s.Class == cell.CronClass {
+		fence, _, err := m.readResourceFence(ctx, s)
+		if err != nil || (fence.JobID != "" && epoch <= fence.Epoch) {
+			return err == nil, err
+		}
+	}
 	mark, err := m.cachedRetiredMark(ctx, s)
 	return mark != nil && epoch < *mark, err
 }
