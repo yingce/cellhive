@@ -370,3 +370,7 @@ Tail 引用残留与 ring 共享预算、R2 平台 JS 全量缓冲、共享 trac
 ## 2026-12-04 SG 单条 LTX 缺链耗尽共享副本日志
 
 SG follower 持续报告 TXID 5 缺少完整前序，随后活跃文件触及 512 MiB 容量保护，影响同一 owner session 的多个 scope。只读核验定位到 `vwork-sg-rid-smoke-432e4dd26e48/__queue__/6aaf8082-7d7e-472a-81ab-12dc8ab58dec` 的 epoch 1。COS 仅有 TXID 5–6，保全的旧日志含 TXID 2–6。DRAMA epoch 15 的桶链规划成功。ADR-314 在本地增加错误定位、已验证前缀回收和有界物理日志切换。生产补链、旧日志回收和线上写入验收仍待完成。
+
+## 2026-12-13 命名空间删除与 Cron 副本日志回收
+
+命名空间 purge 曾清除 Cron 的 LTX，但缺少副本回收可读取的退役凭证。SG 两条会话分别残留已删除的 Unipay Commerce 和 Unipay Pay 定时任务记录。修复在清除对象前通过 owner CAS 持久化具体 scope 的退役 epoch，保全 owner 代次，并使恢复与迟到上传遵守该界限。已有混合 Cron/KV 会话的回归验证。其他未获恢复证明的记录仍会占用共享会话空间。

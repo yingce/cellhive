@@ -4511,6 +4511,8 @@ DO facet 用同一不可变版本的兼容日期和 flags 构造。WebSocket 转
 
 前一代在新日志可见前必须持久化。前一代只有在完整桶覆盖并校验原内容后才允许回收。已封存且收到 reclaim 请求的切换会话持久化本地延迟回收标记，等剩余记录也有桶恢复链和内容证明后删除。旧二进制不能读取切换期间的本地磁盘标记，存在该标记时应使用支持此格式的版本读取和恢复。其他 follower 继续使用原有恢复接口。
 
+命名空间 purge 先用 owner CAS 持久化 Cron scope 的退役 epoch 上界并释放旧 owner，再删除该页 LTX。上界取已发现的 LTX epoch、持久 owner 代次及已有退役上界的最大值。副本回收、重放和上传识别这个保留记录。已退役 Cron 重新 claim 前读取命名空间是否已恢复为活跃状态，旧调度提示无权重建已删除的 scope。
+
 ## ADR-315 Cloudflare Sandbox 1.0 的单机 OpenSandbox 后端（2026-12-04）
 
 CellHive CLI 接受 Wrangler 的 `containers` 和 SQLite DO `exports` 子集，

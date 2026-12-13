@@ -429,3 +429,5 @@ sealed tail 仅缓存服务端已经校验过的 sequence/offset，after、seale
 副本追加预计超过 512 MiB 时，follower 可以保留原日志并在同一 owner session 下启用新文件。两个文件共享连续的绝对序号和恢复游标，各自受 512 MiB 上限约束。前一代仍待验证而新文件再次达到上限时，follower 拒绝超额写入，记录 `session_capacity` 告警并累加 `cellhive_peer_session_capacity_rejections_total`。现有 fleet ACK 仍须等待写入和 fsync。
 
 单个 scope/epoch 的桶证明失败时，只回收错误记录之前连续、有证明的完整上传组。已有封存和上传检查点的会话如果发生过切换，回收可延迟至剩余记录都有桶恢复链及内容证明。物理切换的本地磁盘格式需要支持 ADR-314 的 follower 读取，跨节点的恢复接口沿用原协议。
+
+命名空间 purge 删除 Cron 的 LTX 前，先在该 scope 的 owner 记录中持久化退役 epoch 上界并释放旧 owner。退役凭证随 owner 记录保留，副本回收及尾日志重放可确认旧记录已授权删除。晚到的旧 epoch 上传会被拒绝，新建的同名 Cron 从更高 epoch 开始恢复。
