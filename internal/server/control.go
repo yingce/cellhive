@@ -145,7 +145,8 @@ func (s *Server) buildAdminHandler() http.Handler {
 		s.registerD1PITRRoutes(mux)
 		s.registerDOPITRRoutes(mux)
 	}
-	mux.HandleFunc("GET /admin", s.adminAuth(s.handleAdminUI))
+	s.registerAdminUI(mux)
+	s.registerDashboardRoutes(mux)
 	mux.HandleFunc("GET /v1/control/logs", s.adminAuth(s.handleLogQuery))
 	mux.HandleFunc("POST /v1/control/logs/subscribe", s.adminAuth(s.handleLogSubscribe))
 	mux.HandleFunc("GET /v1/control/status", s.adminAuth(s.handleControlStatus))

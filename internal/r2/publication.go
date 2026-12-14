@@ -18,12 +18,13 @@ import (
 // publication is the single authority for both the body and its metadata.
 // Body objects are never overwritten or reclaimed while readers may hold them.
 type publication struct {
-	Format   int       `json:"format"`
-	Key      string    `json:"key"`
-	Body     string    `json:"body"`
-	ETag     string    `json:"etag"`
-	Size     int64     `json:"size"`
-	Metadata *Metadata `json:"metadata,omitempty"`
+	Format              int             `json:"format"`
+	Key                 string          `json:"key"`
+	Body                string          `json:"body"`
+	ETag                string          `json:"etag"`
+	Size                int64           `json:"size"`
+	Metadata            *Metadata       `json:"metadata,omitempty"`
+	DashboardOpaqueETag json.RawMessage `json:"opaque_etag,omitempty"`
 }
 
 func (s *Store) metadataObjects() *objectstore.Objects {

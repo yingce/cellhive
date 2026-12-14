@@ -365,8 +365,59 @@ func (a *Archive) Restore(ctx context.Context, scope cell.Scope, id, dest string
 	if err != nil {
 		return err
 	}
-	_, err = restore.ApplyFileWithFinalize(dest, raws, func(path string, tx uint64) error {
-		if tx != m.TXID {
+	return applyArchiveImage(ctx, dest, m.TXID, raws)
+}
+
+// ErrRestoreBudget means the published chain exceeds the interactive export budget.
+var ErrRestoreBudget = errors.New("pitr: archive exceeds the interactive restore budget")
+
+// RestoreBounded checks the cumulative encoded bytes and each image's page
+// count before creating a local SQLite file for an interactive download.
+func (a *Archive) RestoreBounded(ctx context.Context, scope cell.Scope, id, dest string, maxImage, maxChain int64) error {
+	dir, err := scopeDir(scope)
+	if err != nil {
+		return err
+	}
+	m, err := a.lookup(ctx, scope, id)
+	if err != nil {
+		return err
+	}
+	raws := make([][]byte, 0, len(m.Blobs))
+	for _, ref := range m.Blobs {
+		if !validDigest(ref) {
+			return errors.New("pitr: invalid data reference")
+		}
+		key := dir + "data/" + ref + ".ltx"
+		size, _, err := a.objects.Stat(ctx, key)
+		if err != nil {
+			return err
+		}
+		if size <= 0 || size > maxChain {
+			return ErrRestoreBudget
+		}
+		raw, _, err := a.objects.RangedGet(ctx, key, 0, size)
+		if err != nil {
+			return err
+		}
+		if int64(len(raw)) != size || digest(raw) != ref {
+			return errors.New("pitr: data checksum mismatch")
+		}
+		header, err := ltx.ParseNativeHeader(raw)
+		if err != nil {
+			return err
+		}
+		if int64(header.PageSize)*int64(header.Commit) > maxImage {
+			return ErrRestoreBudget
+		}
+		raws = append(raws, raw)
+		maxChain -= size
+	}
+	return applyArchiveImage(ctx, dest, m.TXID, raws)
+}
+
+func applyArchiveImage(ctx context.Context, dest string, txid uint64, raws [][]byte) error {
+	_, err := restore.ApplyFileWithFinalize(dest, raws, func(path string, tx uint64) error {
+		if tx != txid {
 			return errors.New("pitr: restored watermark differs")
 		}
 		abs, err := filepath.Abs(path)

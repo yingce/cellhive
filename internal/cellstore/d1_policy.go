@@ -234,12 +234,58 @@ func (c *d1Conn) ExecContext(ctx context.Context, q string, args []driver.NamedV
 	return c.SQLiteConn.ExecContext(ctx, q, args)
 }
 
+type d1RawResultsKey struct{}
+
+// D1RawResults preserves SQLite storage classes for Dashboard results. Normal
+// D1 callers retain the driver's declared-type conversions.
+func D1RawResults(ctx context.Context) context.Context {
+	return context.WithValue(ctx, d1RawResultsKey{}, true)
+}
+
+type d1RawRows struct {
+	*sqlite3.SQLiteRows
+	types      []string
+	converters map[int]string
+}
+
+func (r *d1RawRows) Next(dest []driver.Value) error {
+	// The pinned driver exposes its declaration slice through DeclTypes.
+	// Temporarily suppress its DATE/TIMESTAMP/BOOLEAN conversions while
+	// database/sql holds the connection for this row. Restore metadata for
+	// cached statements and ordinary queries on the same connection.
+	for index := range r.converters {
+		r.types[index] = ""
+	}
+	defer func() {
+		for index, declaration := range r.converters {
+			r.types[index] = declaration
+		}
+	}()
+	return r.SQLiteRows.Next(dest)
+}
+
 func (c *d1Conn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	if err := c.policy(ctx, q); err != nil {
 		return nil, err
 	}
 	// Keep the policy during Rows.Next: virtual tables can prepare SQL lazily.
-	return c.SQLiteConn.QueryContext(ctx, q, args)
+	rows, err := c.SQLiteConn.QueryContext(ctx, q, args)
+	if raw, _ := ctx.Value(d1RawResultsKey{}).(bool); err == nil && raw {
+		if sqliteRows, ok := rows.(*sqlite3.SQLiteRows); ok {
+			types := sqliteRows.DeclTypes()
+			converters := map[int]string{}
+			for index, declaration := range types {
+				switch declaration {
+				case "date", "datetime", "timestamp", "boolean":
+					converters[index] = declaration
+				}
+			}
+			if len(converters) > 0 {
+				rows = &d1RawRows{sqliteRows, types, converters}
+			}
+		}
+	}
+	return rows, err
 }
 
 func (c *d1Conn) Prepare(q string) (driver.Stmt, error) {

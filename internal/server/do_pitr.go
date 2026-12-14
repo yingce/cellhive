@@ -55,7 +55,7 @@ func (s *Server) handleDOPITR(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, point)
 	case "POST " + doPITRPath + "restore":
-		s.exportDOPITR(w, r, sc, archive)
+		s.exportDOPITR(w, r, sc, archive, 0)
 	default:
 		servePITRLookup(w, r, doPITRPath, sc, archive)
 	}
@@ -106,7 +106,7 @@ func (s *Server) syncDOPITR(ctx context.Context, archive *pitr.Archive, sc, shar
 	return archive.SyncReplica(ctx, s.Replica, sc, authority, 0, manual)
 }
 
-func (s *Server) exportDOPITR(w http.ResponseWriter, r *http.Request, sc cell.Scope, archive *pitr.Archive) {
+func (s *Server) exportDOPITR(w http.ResponseWriter, r *http.Request, sc cell.Scope, archive *pitr.Archive, maxBytes int64) {
 	var req struct {
 		Bookmark string `json:"bookmark"`
 	}
@@ -130,7 +130,16 @@ func (s *Server) exportDOPITR(w http.ResponseWriter, r *http.Request, sc cell.Sc
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "do.sqlite")
-	if err := archive.Restore(r.Context(), sc, req.Bookmark, path); err != nil {
+	if maxBytes > 0 {
+		err = archive.RestoreBounded(r.Context(), sc, req.Bookmark, path, maxBytes, 2*maxBytes)
+	} else {
+		err = archive.Restore(r.Context(), sc, req.Bookmark, path)
+	}
+	if errors.Is(err, pitr.ErrRestoreBudget) {
+		writeErr(w, http.StatusRequestEntityTooLarge, "do_export_too_large", "The archive exceeds the Dashboard download budget.")
+		return
+	}
+	if err != nil {
 		writePITRError(w, err)
 		return
 	}

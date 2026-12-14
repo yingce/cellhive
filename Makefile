@@ -195,3 +195,11 @@ e2e-fleet-upgrade: build
 
 e2e-fleet-follower: build
 	python3 scripts/e2e/fleet-upgrade.py --case follower
+
+.PHONY: dashboard-web dashboard-agent
+dashboard-web:
+	cd internal/dashboard/web && npm ci $(NPM_FLAGS) && npm run build
+
+dashboard-agent: dashboard-web
+	@mkdir -p $(BIN)
+	$(GO) build -tags "$(TAGS) cellhive_dashboard" -o $(BIN)/cell-agent ./cmd/cell-agent

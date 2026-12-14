@@ -374,3 +374,7 @@ SG follower 持续报告 TXID 5 缺少完整前序，随后活跃文件触及 51
 ## 2026-12-13 命名空间删除与 Cron 副本日志回收
 
 命名空间 purge 曾清除 Cron 的 LTX，但缺少副本回收可读取的退役凭证。SG 两条会话分别残留已删除的 Unipay Commerce 和 Unipay Pay 定时任务记录。修复在清除对象前通过 owner CAS 持久化具体 scope 的退役 epoch，保全 owner 代次，并使恢复与迟到上传遵守该界限。已有混合 Cron/KV 会话的回归验证。其他未获恢复证明的记录仍会占用共享会话空间。
+
+### Dashboard 管理能力限制
+
+在线 DO KV / SQL 与 D1 同库替换暂不可用。DO 历史读取、D1 时间点浏览与复制到新数据库仍走相应的归档路径，详见 [Dashboard 管理入口](control-plane.md#dashboard-管理入口候选)。
