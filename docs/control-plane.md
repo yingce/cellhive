@@ -312,6 +312,4 @@ KV 编辑比较 value、metadata、到期时间的快照 revision。D1 lossless 
 
 DO 的已发布历史仍可浏览与导出，管理查询仅按活动 Worker 声明定位已授权的物理存储。此候选没有安全访问同一在线 DO 存储的原语，KV 和 SQL 页明确显示不可用。D1 支持复制恢复到新数据库，替换原库需额外的原子维护协议，现有候选显示不可用。
 
-旧部署的 Wrangler/Cloudflare D1 `format=ordered` 继续提供已有的有序列与行结果。该选项只投影普通 SQL 层已经生成的结果，管理端的 typed params 和 raw SQLite 结果仅可通过上述新管理路由取得。
-
 D1 Data 支持当前页多选、Shift 范围选取、Ctrl/Cmd 追加、双击字段编辑与删除确认。单行写入使用 Dashboard 的 `row-edit`，批量删除调用管理监听的 `POST /v1/control/dashboard/d1/row-batch`，每批 1–25 条条件语句。现有 D1 事务比较原行身份、列值、storage class 和 schema_version，任一语句未恰好影响一行则整批回滚。收到未知写结果时，当前编辑流程要求重新检查行数据后才能再次提交。

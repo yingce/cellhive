@@ -366,4 +366,4 @@ Tail 引用残留与 ring 共享预算、R2 平台 JS 全量缓冲、共享 trac
 SG follower 持续报告 TXID 5 缺少完整前序，随后活跃文件触及 512 MiB 容量保护，影响同一 owner session 的多个 scope。只读核验定位到 `vwork-sg-rid-smoke-432e4dd26e48/__queue__/6aaf8082-7d7e-472a-81ab-12dc8ab58dec` 的 epoch 1。COS 仅有 TXID 5–6，保全的旧日志含 TXID 2–6。DRAMA epoch 15 的桶链规划成功。ADR-314 在本地增加错误定位、已验证前缀回收和有界物理日志切换。生产补链、旧日志回收和线上写入验收仍待完成。
 ### Dashboard 管理能力限制
 
-在线 DO KV / SQL 与 D1 同库替换暂不可用。DO 历史读取、D1 时间点浏览与复制到新数据库仍走相应的归档路径，详见 [Dashboard 管理入口](control-plane.md#dashboard-管理入口候选)。
+在线 DO KV / SQL 与 D1 同库替换暂不可用。DO 历史读取、D1 时间点浏览与复制到新数据库仍走相应的归档路径，详见 [Dashboard 管理入口](control-plane.md#dashboard-管理入口)。
