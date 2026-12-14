@@ -110,7 +110,7 @@ CELLHIVE_WRANGLER_BIN=/tmp/cellhive-wrangler-4.133/node_modules/wrangler/bin/wra
 | 目标 | 本地替代 | 证据（命令 / 测试） |
 |---|---|---|
 | 对象存储条件写/条件删除 | 固定版 MinIO 仅覆盖条件写/ranged/ListPage，**条件删除不兼容** | `make s3-test` 的 stale `DeleteObject If-Match` 断言失败；`cellhive diagnose` 拒绝该桶。完整权威桶验收需使用通过条件删除探针的后端（如独立 E2E COS 桶） |
-| 多进程崩溃 / 接管 / RPO=0 | 双进程真实 crate（`make rpo-test`） | `RPO-ZERO: PASS (1200 acked keys all present and exact)`，restoreverify `integrity:ok` |
+| 多进程崩溃 / 接管 / RPO=0 | 本地双进程（`make rpo-test`）。写入节点的上传 spool 不可用，写入等待对象存储 PUT 后再确认，随后销毁 owner 本地盘。 | 接管后 1200 条已确认的键值全部一致，restoreverify 返回 `integrity:ok`。 |
 | 跨节点 RTT / peer 流水线 | 合成延迟注入 | `internal/peer TestLatencyTransportInjectsRoundTripDelay`（`CELLHIVE_PEER_LATENCY` 往返 2×） |
 | 慢/轮换/异常的 OIDC IdP | `httptest` mock IdP | `internal/auth TestJWTBearerRS256`、`TestJWTWithoutExpiryRejected`、`TestJWKSServesStaleDuringRefresh` |
 | owner 时序/分区仿真 | 确定性模型 | `internal/owner`（`sim_test.go`）全部通过 |
