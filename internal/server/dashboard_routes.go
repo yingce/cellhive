@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 
 	"cellhive/internal/control"
 )
@@ -84,4 +87,27 @@ func (s *Server) dashboardBinding(kind string, handler http.HandlerFunc) http.Ha
 		}
 		scoped(w, r)
 	}
+}
+
+func dashboardOwnerUnavailable(w http.ResponseWriter, resp *http.Response) bool {
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		writeErr(w, http.StatusBadGateway, "dashboard_owner_redirect", "The owner redirected this Dashboard request. Check the outcome before trying again.")
+		return true
+	}
+	if resp.StatusCode != http.StatusNotFound || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain") {
+		return false
+	}
+	const missingRoute = "404 page not found\n"
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(missingRoute)+1)))
+	if err != nil || string(body) != missingRoute {
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, "dashboard_owner_response_failed", "The owner response could not be read.")
+			return true
+		}
+		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), resp.Body))
+		return false
+	}
+	writeErr(w, http.StatusServiceUnavailable, "dashboard_owner_upgrade_required", "This Dashboard operation is temporarily unavailable on the current owner. No change was made.")
+	return true
 }

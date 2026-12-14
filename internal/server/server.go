@@ -1715,6 +1715,14 @@ func (s *Server) forwardAdmin(w http.ResponseWriter, r *http.Request, sc cell.Sc
 	}
 	req.Header.Set(ownerclient.ForwardedHeader, "1")
 	client := s.forwardHTTPClient()
+	dashboard := strings.HasPrefix(r.URL.Path, dashboardPath)
+	if dashboard {
+		clientWithoutRedirect := *client
+		clientWithoutRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &clientWithoutRedirect
+	}
 	if r.Method == http.MethodPost && r.URL.Path == "/v1/control/cell/import" {
 		transferClient := *client
 		transferClient.Timeout = 30 * time.Minute
@@ -1726,6 +1734,9 @@ func (s *Server) forwardAdmin(w http.ResponseWriter, r *http.Request, sc cell.Sc
 		return true
 	}
 	defer resp.Body.Close()
+	if dashboard && dashboardOwnerUnavailable(w, resp) {
+		return true
+	}
 	copyForwardResponse(w, resp)
 	return true
 }
