@@ -304,9 +304,9 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);   -- 'rev
 
 _最后更新：2026-09-25_
 
-## Dashboard 管理入口（候选）
+## Dashboard 管理入口
 
-带 `cellhive_dashboard` build tag 的 cell-agent 在 admin listener 的 `/admin/` 提供登录壳与静态资源。数据仍要求 admin JWT 或具有目标 namespace 的 issuer JWT。Dashboard 专用的目录、版本、日志、KV、D1、R2、Queue、Vectorize 和 DO 历史使用 `/v1/control/dashboard/`。数据操作额外使用现有 binding 资源授权、owner 路由以及已有的生命周期、限流和捕获检查。客户端参数无法在普通 REST、Wrangler 或租户调用上开启 Dashboard 投影。
+用 `make dashboard-agent` 或 `deploy/Dockerfile.agent` 构建时，React 静态资源通过 Go embed 打包进 cell-agent。用 agent 镜像发布时，`RUNTIME_IMAGE` 应指定目标区域现役镜像 digest。带 `cellhive_dashboard` build tag 的 cell-agent 在 admin listener 的 `/admin/` 提供登录壳与静态资源。数据仍要求 admin JWT 或具有目标 namespace 的 issuer JWT。Dashboard 专用的目录、版本、日志、KV、D1、R2、Queue、Vectorize 和 DO 历史使用 `/v1/control/dashboard/`。数据操作额外使用现有 binding 资源授权、owner 路由以及已有的生命周期、限流和捕获检查。客户端参数无法在普通 REST、Wrangler 或租户调用上开启 Dashboard 投影。
 
 KV 编辑比较 value、metadata、到期时间的快照 revision。D1 lossless 结果保留 SQLite 类型与精度，条件行编辑和删除在现有 D1 事务内执行，影响行数不是一行时回滚。R2 预览和下载从一次已发布的不可变版本读取，管理响应预算分别为 8 MiB 和 64 MiB，迁移标签的 Range 验证整读上限为 1 MiB。
 
