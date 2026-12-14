@@ -377,4 +377,4 @@ SG follower 持续报告 TXID 5 缺少完整前序，随后活跃文件触及 51
 
 ### Dashboard 管理能力限制
 
-在线 DO KV / SQL 与 D1 同库替换暂不可用。DO 历史读取、D1 时间点浏览与复制到新数据库仍走相应的归档路径，详见 [Dashboard 管理入口](control-plane.md#dashboard-管理入口候选)。
+在线 DO KV / SQL 与 D1 同库替换暂不可用。DO 历史读取、D1 时间点浏览与复制到新数据库仍走相应的归档路径，详见 [Dashboard 管理入口](control-plane.md#dashboard-管理入口)。
