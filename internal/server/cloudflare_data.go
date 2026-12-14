@@ -372,6 +372,11 @@ func (s *Server) handleCloudflareD1Query(w http.ResponseWriter, r *http.Request)
 	}
 	results := make([]any, 0, len(out.Results))
 	for _, item := range out.Results {
+		meta := map[string]any{"duration": item.DurationMs, "changes": item.RowsAffected, "last_row_id": item.LastInsertID}
+		if r.URL.Query().Get("format") == "ordered" {
+			results = append(results, map[string]any{"success": true, "columns": item.Columns, "rows": item.Rows, "meta": meta})
+			continue
+		}
 		rows := make([]map[string]any, 0, len(item.Rows))
 		for _, values := range item.Rows {
 			row := map[string]any{}
@@ -382,7 +387,7 @@ func (s *Server) handleCloudflareD1Query(w http.ResponseWriter, r *http.Request)
 			}
 			rows = append(rows, row)
 		}
-		results = append(results, map[string]any{"success": true, "results": rows, "meta": map[string]any{"duration": item.DurationMs, "changes": item.RowsAffected, "last_row_id": item.LastInsertID}})
+		results = append(results, map[string]any{"success": true, "results": rows, "meta": meta})
 	}
 	cloudflareResult(w, results)
 }

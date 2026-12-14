@@ -2971,3 +2971,71 @@ func (s *Store) deleteResourceIntent(ctx context.Context, ns, kind, name, expect
 	}
 	return ResourceCleanup{}, nil
 }
+
+// ResourcesPage returns a name-keyed page or one exact dashboard selection.
+func (s *Store) ResourcesPage(ctx context.Context, ns, kind, after, search, detail, detailName string, limit int) ([]ResourceRef, error) {
+	c, err := s.cell(ctx)
+	if err != nil {
+		return nil, err
+	}
+	query := `SELECT ns, kind, name, scope, id FROM resources WHERE ns=? AND kind=?`
+	args := []any{ns, kind}
+	if detail != "" {
+		if CellResourceKind(kind) {
+			query += ` AND (id=? OR (id='' AND name=?))`
+			args = append(args, detail, detail)
+		} else {
+			query += ` AND name=?`
+			args = append(args, detail)
+		}
+	} else if detailName != "" {
+		query += ` AND name=?`
+		args = append(args, detailName)
+	} else {
+		query += ` AND name>? AND instr(lower(name || ' ' || id), ?) > 0 ORDER BY name LIMIT ?`
+		args = append(args, after, strings.ToLower(search), limit)
+	}
+	return s.scanResources(ctx, c, query, args...)
+}
+
+func (s *Store) ReleasesPage(ctx context.Context, ns, worker string, before, limit int) ([]Release, error) {
+	if err := validateNS(ns); err != nil {
+		return nil, err
+	}
+	c, err := s.cell(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var active int
+	_ = c.DB.QueryRowContext(ctx, `SELECT active FROM workers WHERE ns=? AND name=? AND deleted_ms=0`, ns, worker).Scan(&active)
+	query := `SELECT number, bundle_sha, storage_id, actor, created_ms, crons FROM versions WHERE ns=? AND worker=?`
+	args := []any{ns, worker}
+	if before > 0 {
+		query += ` AND number<?`
+		args = append(args, before)
+	}
+	query += ` ORDER BY number DESC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := c.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Release
+	for rows.Next() {
+		var r Release
+		var crons string
+		if err := rows.Scan(&r.Version, &r.BundleSHA, &r.StorageID, &r.Actors, &r.CreatedMs, &crons); err != nil {
+			return nil, err
+		}
+		r.Active = r.Version == active
+		if crons != "" {
+			_ = json.Unmarshal([]byte(crons), &r.Crons)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -44,6 +45,36 @@ func TestD1CreateInsertQuery(t *testing.T) {
 	// int64 normalization: the integer column round-trips as int64.
 	if _, ok := q.Rows[0][0].(int64); !ok {
 		t.Fatalf("id type = %T", q.Rows[0][0])
+	}
+}
+
+func TestD1RowBatchRollsBackOnConflict(t *testing.T) {
+	ctx := t.Context()
+	s := newStore(t)
+	for _, statement := range []string{
+		"CREATE TABLE records (id INTEGER PRIMARY KEY, value TEXT)",
+		"INSERT INTO records VALUES (1,'one'), (2,'current')",
+	} {
+		if _, err := s.Exec(ctx, "acme", "main", statement, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const deleteRow = "DELETE FROM records WHERE id=? AND value=?"
+	statements := []Statement{
+		{SQL: deleteRow, Params: []any{1, "one"}},
+		{SQL: deleteRow, Params: []any{2, "stale"}},
+	}
+	if _, err := s.RowBatch(ctx, "acme", "main", statements); !errors.Is(err, ErrRowConflict) {
+		t.Fatalf("stale delete: %v", err)
+	}
+	result, err := s.Query(ctx, "acme", "main", "SELECT count(*) FROM records", nil)
+	if err != nil || !reflect.DeepEqual(result.Rows, [][]any{{int64(2)}}) {
+		t.Fatalf("after rollback: %+v, %v", result, err)
+	}
+	statements[1].Params[1] = "current"
+	results, err := s.RowBatch(ctx, "acme", "main", statements)
+	if err != nil || len(results) != 2 || results[0].RowsAffected != 1 || results[1].RowsAffected != 1 {
+		t.Fatalf("valid batch: %+v, %v", results, err)
 	}
 }
 

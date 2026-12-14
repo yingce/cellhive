@@ -68,3 +68,5 @@ deploy/workerd-fork/
 /docs/reports/artifacts/
 __pycache__/
 *.py[cod]
+
+/internal/dashboard/dist/

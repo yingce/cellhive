@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -232,6 +233,18 @@ func (s *Store) Exec(ctx context.Context, ns, db, sqlText string, params []any) 
 
 // Batch runs several statements in one transaction, so a failure rolls all back.
 func (s *Store) Batch(ctx context.Context, ns, db string, stmts []Statement) ([]Result, error) {
+	return s.batch(ctx, ns, db, stmts, false)
+}
+
+var ErrRowConflict = errors.New("d1: a selected row changed or is no longer available")
+
+// RowBatch rolls back every conditional mutation if any statement fails to
+// affect exactly one row.
+func (s *Store) RowBatch(ctx context.Context, ns, db string, stmts []Statement) ([]Result, error) {
+	return s.batch(ctx, ns, db, stmts, true)
+}
+
+func (s *Store) batch(ctx context.Context, ns, db string, stmts []Statement, expectOneRow bool) ([]Result, error) {
 	if len(stmts) == 0 {
 		return nil, fmt.Errorf("d1: batch requires at least one statement")
 	}
@@ -254,6 +267,9 @@ func (s *Store) Batch(ctx context.Context, ns, db string, stmts []Statement) ([]
 			if rerr != nil {
 				return fmt.Errorf("d1: batch statement %d: %w", i, rerr)
 			}
+			if expectOneRow && r.RowsAffected != 1 {
+				return ErrRowConflict
+			}
 			out = append(out, r)
 		}
 		return nil
@@ -267,6 +283,9 @@ func (s *Store) Batch(ctx context.Context, ns, db string, stmts []Statement) ([]
 	}
 	return out, nil
 }
+
+// RealParam binds a SQLite REAL even when it has an integral value.
+type RealParam float64
 
 // ValidateInput applies the common Cloudflare D1 statement/value limits before
 // SQLite sees the request. The limits prevent a large body from becoming an
@@ -286,7 +305,7 @@ func ValidateInput(sqlText string, params []any) error {
 		switch v := p.(type) {
 		case string:
 			size = len(v)
-		case bool, nil, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		case RealParam, bool, nil, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
 			// Scalar values are accepted by the D1 binding contract.
 		case []byte:
 			size = len(v)
@@ -750,6 +769,10 @@ func containsWord(up, word string) bool {
 func normalizeParams(params []any) []any {
 	out := make([]any, len(params))
 	for i, p := range params {
+		if real, ok := p.(RealParam); ok {
+			out[i] = float64(real)
+			continue
+		}
 		if f, ok := p.(float64); ok && f == float64(int64(f)) {
 			out[i] = int64(f)
 			continue

@@ -4,8 +4,10 @@
 package logbuf
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -220,6 +222,7 @@ func (b *Buffer) ensureRing(k string) *ring {
 
 // Buffer keeps the last MaxPerKey entries for each of at most MaxKeys workers.
 type Buffer struct {
+	instance  string
 	mu        sync.Mutex
 	maxPerKey int
 	maxKeys   int
@@ -434,4 +437,27 @@ func (b *Buffer) Since(ns, worker string, after uint64, limit int) []Entry {
 		}
 	}
 	return out
+}
+
+// History returns the newest retained lines strictly before a cursor, in
+// chronological order. The instance ID changes with the process-local buffer.
+func (b *Buffer) History(ns, worker string, before uint64, limit int) (entries []Entry, next uint64, instance string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.instance == "" {
+		b.instance = rand.Text()
+	}
+	r := b.rings[key(ns, worker)]
+	if r == nil {
+		return []Entry{}, 0, b.instance
+	}
+	end := len(r.entries)
+	if before != 0 {
+		end = sort.Search(end, func(i int) bool { return r.entries[i].Seq >= before })
+	}
+	start := max(0, end-limit)
+	if start > 0 {
+		next = r.entries[start].Seq
+	}
+	return append([]Entry{}, r.entries[start:end]...), next, b.instance
 }
