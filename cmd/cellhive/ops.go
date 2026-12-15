@@ -146,7 +146,32 @@ func newGCCommand() *cobra.Command {
 		printJSON(data)
 		return nil
 	}
-	gc.AddCommand(scope)
+	var fingerprint, resolve string
+	retiredCron := &cobra.Command{
+		Use: "retired-cron <scope>", Short: "preview a legacy Cron retirement on the control owner",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("apply") && len(fingerprint) != 64 {
+				return fmt.Errorf("--apply requires the exact preview fingerprint")
+			}
+			body := map[string]string{"scope": args[0], "apply": fingerprint}
+			if cmd.Flags().Changed("resolve") {
+				if resolve == "" {
+					return fmt.Errorf("--resolve requires pending_operation")
+				}
+				body["resolve"] = resolve
+			}
+			data, err := adminCallTimeout(http.MethodPost, "/v1/control/gc/retired-cron", body, time.Minute)
+			if err != nil {
+				return err
+			}
+			printJSON(data)
+			return nil
+		}}
+	retiredCron.Flags().StringVar(&fingerprint, "apply", "", "apply the exact preview fingerprint once")
+	retiredCron.Flags().StringVar(&resolve, "resolve", "", "resolve an interrupted operation without replaying retirement")
+	retiredCron.MarkFlagsMutuallyExclusive("apply", "resolve")
+	gc.AddCommand(scope, retiredCron)
 	for _, target := range []string{"bundles", "assets"} {
 		target := target
 		gc.AddCommand(&cobra.Command{

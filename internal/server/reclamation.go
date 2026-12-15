@@ -16,6 +16,8 @@ import (
 	"cellhive/internal/purge"
 )
 
+var errRemoteControlOwner = fmt.Errorf("control owner on another node: %w", owner.ErrNotOwner)
+
 // reclamationCommit has no local-only fallback. A durable exclusion is required
 // even when the object upload is a deduplicated same-SHA no-op.
 func (s *Server) reclamationCommit(ctx context.Context, write func() error) error {
@@ -25,6 +27,9 @@ func (s *Server) reclamationCommit(ctx context.Context, write func() error) erro
 	before, err := s.cleanupControlOwner(ctx, "")
 	if err != nil {
 		return err
+	}
+	if before.Node != "" && before.Node != s.Owner.NodeID && before.Session != "" {
+		return errRemoteControlOwner
 	}
 	if before.Node != s.Owner.NodeID || before.Session != s.Owner.Session {
 		return owner.ErrNotOwner
@@ -126,7 +131,7 @@ func (s *Server) ArtifactGCPass(ctx context.Context, kind string) (objgc.Result,
 
 func (s *Server) NewPurgeExecutor() *control.PurgeExecutor {
 	holder := rand.Text()
-	return &control.PurgeExecutor{Store: s.Control, Holder: holder, Commit: s.reclamationCommit, Hook: func(ctx context.Context, ns, worker string) (bool, error) {
+	return &control.PurgeExecutor{Store: s.Control, Holder: holder, StandbyErr: errRemoteControlOwner, Commit: s.reclamationCommit, Hook: func(ctx context.Context, ns, worker string) (bool, error) {
 		p := &purge.Purger{Bucket: s.Bucket, Cells: s.Store, BeforeDeleteAssets: func(ctx context.Context, keys []string) error {
 			return s.reclamationCommit(ctx, func() error { return s.Control.FencePurgeAssetKeys(ctx, ns, worker, holder, keys) })
 		}}

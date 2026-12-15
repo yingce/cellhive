@@ -363,7 +363,9 @@ func (s *Store) RunPurgeLoop(ctx context.Context, log *slog.Logger, interval tim
 		case <-timer.C:
 		}
 		err := executor.Pass(ctx)
-		if err != nil {
+		if _, standby := err.(idlePurgeStandby); standby {
+			log.Debug("purge: standby", "err", err)
+		} else if err != nil {
 			log.Warn("purge: retained", "err", err)
 		}
 		next := max(time.Minute, interval)

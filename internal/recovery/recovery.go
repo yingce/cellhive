@@ -157,15 +157,74 @@ func (m *Manager) collectSealed(ctx context.Context, rec nodelog.Record, nl *nod
 // out of an active cell-agent session. Other cells keep using that session.
 // The DO owner must already have changed before this function is called.
 func (m *Manager) RecoverLiveScope(ctx context.Context, rec nodelog.Record, scope cell.Scope) (int, error) {
-	live, ok := m.Peer.(peer.LiveRecoveryTransport)
-	if !ok {
-		return 0, fmt.Errorf("recovery: peer transport lacks live tail support")
-	}
 	if (rec.ProtoVersion != nodelog.ProtoVersionSession && rec.ProtoVersion != nodelog.ProtoVersionIdentity) || rec.Status != nodelog.StatusOpen {
 		return 0, fmt.Errorf("recovery: active session has unsupported state %s/%s", rec.ProtoVersion, rec.Status)
 	}
 	if len(rec.Followers) == 0 {
 		return 0, fmt.Errorf("recovery: open session has no followers")
+	}
+	return m.copyScope(ctx, rec, scope, false)
+}
+
+// RecoverScope gates one ownership transition. Only full recovery may advance
+// the global checkpoint or reclaim the immutable log.
+func (m *Manager) RecoverScope(ctx context.Context, nl *nodelog.Manager, node, session string, scope cell.Scope) (int, error) {
+	if err := scope.Validate(); err != nil {
+		return 0, err
+	}
+	rec, _, err := nl.Get(ctx, node, session)
+	if errors.Is(err, nodelog.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if rec.Status == nodelog.StatusSealed {
+		return 0, nil
+	}
+	if rec.ProtoVersion != nodelog.ProtoVersionSession && rec.ProtoVersion != nodelog.ProtoVersionIdentity {
+		return m.Recover(ctx, nl, node, session)
+	}
+	seen := make(map[string]bool, len(rec.Followers))
+	for _, addr := range rec.Followers {
+		if addr == "" || seen[addr] {
+			return 0, fmt.Errorf("recovery: invalid or duplicate follower")
+		}
+		seen[addr] = true
+	}
+	if err = m.checkSession(ctx, node, session); err != nil {
+		return 0, err
+	}
+	if rec.Status == nodelog.StatusOpen {
+		rec, err = nl.SetStatus(ctx, node, session, nodelog.StatusRecovering)
+		if err != nil {
+			// Concurrent claim or background archiver may have won the CAS.
+			rec, _, err = nl.Get(ctx, node, session)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+	if rec.Status == nodelog.StatusSealed {
+		return 0, nil
+	}
+	if rec.Status != nodelog.StatusRecovering || len(rec.Followers) == 0 || (rec.ProtoVersion == nodelog.ProtoVersionIdentity && len(rec.FollowerRefs) != len(rec.Followers)) {
+		return 0, fmt.Errorf("recovery: invalid scoped recovery record")
+	}
+	n, err := m.copyScope(ctx, rec, scope, true)
+	if err != nil {
+		// Reclaim may race a reader after the complete session was archived.
+		if latest, _, readErr := nl.Get(ctx, node, session); readErr == nil && latest.Status == nodelog.StatusSealed {
+			return n, nil
+		}
+	}
+	return n, err
+}
+
+func (m *Manager) copyScope(ctx context.Context, rec nodelog.Record, scope cell.Scope, seal bool) (int, error) {
+	live, ok := m.Peer.(peer.LiveRecoveryTransport)
+	if !ok || (seal && m.Sealed == nil) {
+		return 0, fmt.Errorf("recovery: peer transport lacks scoped recovery support")
 	}
 	total := 0
 	for _, follower := range rec.Followers {
@@ -173,9 +232,17 @@ func (m *Manager) RecoverLiveScope(ctx context.Context, rec nodelog.Record, scop
 		if err != nil {
 			return total, err
 		}
-		final, err := live.Head(peerCtx, addr, rec.Session)
+		var final uint64
+		if seal {
+			final, err = m.Sealed.Seal(peerCtx, addr, rec.Session)
+		} else {
+			final, err = live.Head(peerCtx, addr, rec.Session)
+		}
 		if err != nil {
-			return total, fmt.Errorf("recovery: follower head %s: %w", follower, err)
+			return total, fmt.Errorf("recovery: follower final %s: %w", follower, err)
+		}
+		if seal && rec.Progress[follower] > final {
+			return total, fmt.Errorf("recovery: follower final regressed below durable checkpoint")
 		}
 		var after uint64
 		var offset int64
@@ -188,18 +255,32 @@ func (m *Manager) RecoverLiveScope(ctx context.Context, rec nodelog.Record, scop
 				return total, fmt.Errorf("recovery: follower %s tail did not advance correctly at %d/%d", follower, after, final)
 			}
 			previous := after
+			batch := recoveryBatch{rep: m.Replica}
 			for _, fragment := range fragments {
-				if fragment.Sequence <= previous || fragment.Sequence > next || fragment.Scope != scope.String() {
+				if fragment.Sequence <= previous || fragment.Sequence > next || fragment.Scope != scope.String() || fragment.BucketCovered || len(fragment.Segments) == 0 {
 					return total, fmt.Errorf("recovery: follower %s invalid scoped tail at %d", follower, fragment.Sequence)
 				}
+				previous = fragment.Sequence
+				if seal && fragment.Sequence <= rec.Progress[follower] {
+					continue
+				}
 				for _, segment := range fragment.Segments {
+					if seal {
+						if err := batch.add(ctx, scope, fragment.Epoch, segment); err != nil {
+							return total + batch.uploaded, err
+						}
+						continue
+					}
 					if _, _, err := m.Replica.Append(ctx, scope, fragment.Epoch, segment); err != nil {
 						return total, fmt.Errorf("recovery: append %s: %w", scope.String(), err)
 					}
 					total++
 				}
-				previous = fragment.Sequence
 			}
+			if err := batch.flush(ctx); err != nil {
+				return total + batch.uploaded, err
+			}
+			total += batch.uploaded
 			after, offset = next, nextOffset
 		}
 	}
@@ -257,8 +338,10 @@ func (m *Manager) Recover(ctx context.Context, nl *nodelog.Manager, deadNode, se
 	if rec.ProtoVersion != "" && rec.ProtoVersion != nodelog.ProtoVersionLegacy && rec.ProtoVersion != nodelog.ProtoVersionSession && rec.ProtoVersion != nodelog.ProtoVersionIdentity {
 		return 0, fmt.Errorf("unsupported node-log protocol %q", rec.ProtoVersion)
 	}
-	if _, err := nl.SetStatus(ctx, deadNode, session, nodelog.StatusRecovering); err != nil {
-		return 0, err
+	if rec.Status != nodelog.StatusRecovering {
+		if _, err := nl.SetStatus(ctx, deadNode, session, nodelog.StatusRecovering); err != nil {
+			return 0, err
+		}
 	}
 	var n int
 	covered := map[string]uint64{}

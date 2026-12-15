@@ -137,7 +137,7 @@ func TestRetirementAcquiresOnlyDeadOrUnownedAuthority(t *testing.T) {
 				}
 			}
 			recovered := 0
-			authority.Owner.BeforeTakeover = func(context.Context, cell.Owner) error { recovered++; return nil }
+			authority.Owner.BeforeTakeover = func(context.Context, cell.Scope, cell.Owner) error { recovered++; return nil }
 			got, err := authority.prepareResourceRetirement(t.Context(), j)
 			if mode == "live-unreachable" || mode == "recreated" {
 				if err == nil {

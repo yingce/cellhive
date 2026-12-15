@@ -200,7 +200,7 @@ bucket commits are performed **in "blocks"** (a batch of writes for the same `(s
 
 ### Takeover
 
-1. Check the predecessor owner's node-log records; if open/recovering, first perform **recovery**: fence the record, seal followers, upload its retained segments, and mark sealed;
+1. Check the predecessor owner's node-log records; if open/recovering, first perform **recovery**: fence the record, seal followers, upload the requested scope’s retained segments (ADR-316);
 2. Restore along the epoch chain (from the snapshot start point or the predecessor handoff point);
 3. Claim the owner record (epoch+1) and then start serving.
 
@@ -219,12 +219,11 @@ Large numbers of dead nodes may make recovery take several minutes; requests wai
 - **Invalidation**: after a node restarts, it does not use the old session; the old log is left for recovery to process.
 
 **Recovery execution** (before the new owner takes over):
-1. Read all open/recovering records under bucket `node-logs/<dead-node>/`;
-2. For each open session, set it to recovering with CAS;
-3. Contact the followers recorded in the session (addresses come from their node leases at that time) and request seal (streaming the unuploaded segments they hold);
-4. Upload the received segments to the corresponding `cells/<scope>/ltx/e<epoch>/`;
-5. After confirming completeness, mark the session sealed;
-6. Continue the normal takeover flow.
+1. Check the predecessor node and session by exact key. Boot checks new session freshness and replays the local upload spool synchronously. The background runner discovers pending sessions.
+2. Verify the previous session is no longer live, transition it to recovering and seal each recorded follower.
+3. For v2/v3, verify the continuous tail through each final sequence and recover the requested scope across epochs. Legacy recovery still processes the entire session.
+4. Only then attempt the owner CAS. On failure leave the previous owner intact.
+5. The background runner checkpoints complete pages for all scopes. Only full coverage permits sealing and reclaiming the session.
 
 **fast path**: if the node stops gracefully (SIGTERM completes handoff), it seals its own log and ensures upload is complete, so takeover skips the recovery step directly.
 
@@ -391,6 +390,8 @@ kind ∈ { do-alarm, cron, queue-delay, queue-retry, workflow-sleep, workflow-ti
 
 _Last updated: 2026-09-25_
 
-The follower checks local session logs of at least 64 MiB every 30 seconds. It verifies bucket recovery coverage and compares retained segment bytes against immutable LTX objects, reproducing upload batches where needed. The compacted file records the covered logical sequence and byte offset. A sealed-tail reader behind the checkpoint receives an explicit covered-prefix record before reading the suffix. A log that would exceed 512 MiB may rotate to a new file under the same owner session. Absolute sequence and byte cursors span both files. One retained predecessor is allowed. If the replacement also fills, appends are rejected and the follower emits a warning and increments `cellhive_peer_session_capacity_rejections_total`. Unverified data remains on disk and deferred reclaim requires bucket chain and content proof. Roll out checkpoint-aware recovery to the fleet before relying on recovery from a compacted follower. Older readers fail closed at the checkpoint.
+The follower checks local session logs of at least 8 MiB every 30 seconds. It also checks smaller logs on the first pass and every five minutes thereafter. It verifies bucket recovery coverage and compares retained segment bytes against immutable LTX objects, reproducing upload batches where needed. ADR-317 preserves the original order and records verified ranges of sequence numbers and logical byte offsets in a checksummed header. Independent groups beyond a failed proof can be reclaimed. Files with interior ranges require an ADR-317 reader. A sealed-tail reader behind the checkpoint receives an explicit covered-prefix record before reading the suffix. A log that would exceed 512 MiB may rotate to a new file under the same owner session. Absolute sequence and byte cursors span both files. One retained predecessor is allowed. If the replacement also fills, appends are rejected and the follower emits a warning and increments `cellhive_peer_session_capacity_rejections_total`. Unverified data remains on disk and deferred reclaim requires bucket chain and content proof. Roll out checkpoint-aware recovery to the fleet before relying on recovery from a compacted follower. Older readers fail closed at the checkpoint.
 
 Before removing a Cron scope's LTX, namespace purge advances its retirement epoch and releases its owner in one durable owner-record update. Retained follower records from those epochs are eligible for reclamation and omitted from replay. Late uploads from those epochs are rejected. A recreated Cron allocates a higher epoch and recovers independently.
+
+ADR-316 legacy Cron retirement requires a completed namespace purge and either a proven missing predecessor or a verified empty history. Only the empty case permits a missing owner. It requires a positive owner-gen and a conditional create. Explicit resolution reserves the same generation if the record is still missing. Preview is read-only. Apply checks the receipt and reserves the namespace in one control transaction, then flushes the guard to the bucket before the owner CAS. An uncertain outcome keeps the guard. Explicit resolution checks the original owner version. If unchanged, a conditional write records the operation ID in `cron_backfill_cancel` to invalidate any delayed CAS before releasing the guard.

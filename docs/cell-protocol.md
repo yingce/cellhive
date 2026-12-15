@@ -206,11 +206,11 @@ bucket 提交**以"块"为单位**（同一 `(scope, epoch)` 的一批写攒成�
 
 ### 接管
 
-1. 检查前任 owner 的 node-log 记录；若 open/recovering，先 **recovery**：fence 记录、seal followers、上传其保留段、标记 sealed；
+1. 检查前任 owner 的 node-log 记录；若 open/recovering，先 **recovery**：fence 记录、seal followers、上传目标 scope 保留段，全局封存交给后台；
 2. 沿 epoch 链恢复（快照起点或 predecessor 的衔接点）；
 3. 领取 owner 记录（epoch+1）后开始服务。
 
-大规模 dead node 可能让恢复持续数分钟；期间请求等待，按退避重试，超过预算才失败（可配）。
+目标 scope 大量积压可能让恢复持续数分钟；期间请求等待，按退避重试，超过预算才失败（可配）。
 
 ### node-log 与 recovery 协议（C-03 fix）
 
@@ -229,13 +229,13 @@ bucket 提交**以"块"为单位**（同一 `(scope, epoch)` 的一批写攒成�
 1. 读取前任 owner 的 `{node, session}` node-log；不存在或 sealed 才可走 fast path；
 2. open/recovering 记录 CAS 为 recovering；
 3. 对记录中的每个 follower 发 seal，取得该 session 的最终序号；
-4. 从序号 1 读取不可变 tail，要求无缺口且恰好到最终序号，将其中所有段上传到对应 `cells/<scope>/ltx/e<epoch>/`；
-5. node-log 以单次 CAS 写入 `covered_seq` 并标记 sealed；随后 best-effort 回收 follower session fragment；
-6. **只有上述 recovery 成功后**，接管节点才 CAS owner 记录、恢复 bucket 链并开始服务。recovery 失败则旧 owner 记录保持不变，接管失败关闭。
+4. v2/v3 由 follower 验证连续序号到 final，仅返回目标 scope 的保留段。接管方验证分页推进、scope 和序号，补传未覆盖写入。旧格式仍完整恢复；
+5. 成功后才 CAS owner 并恢复 bucket 链。失败保留旧 owner。局部恢复不推进全局 checkpoint；
+6. 后台独立从持久 checkpoint 逐页恢复所有 scope。全部 follower 到达 final 后 CAS 写 covered_seq 和 sealed，再回收日志（ADR-316）。
 
 **fast path**：若 node-log 不存在（该 session 从未以 fleet 证明 ack）或已经 sealed，接管无需联系 follower。优雅停止必须先排空异步 bucket 上传，再写 sealed，不能仅因收到 SIGTERM 就声明完整。
 
-**身份与启动恢复（ADR-285）**：v3 node-log 保存 follower 的 `{node, instance}` 及创建时 URL。身份在首次 fleet ACK 前固定，HTTP/stream 校验目标身份与响应证明。恢复按身份点查当前地址，v1/v2 仅使用原 URL，不自动推断映射。`nodes/<node>/recovery/<instance>` 是启动恢复地址，不是 lease；Sample 不枚举它作为成员。启动监听先提供恢复接口，恢复旧 session 后才发布新租约及开放业务。稳定 DNS 仍推荐，headless Service 须允许未 Ready 节点互相寻址。
+**身份与启动恢复（ADR-285）**：v3 node-log 保存 follower 的 `{node, instance}` 及创建时 URL。身份在首次 fleet ACK 前固定，HTTP/stream 校验目标身份与响应证明。恢复按身份点查当前地址，v1/v2 仅使用原 URL，不自动推断映射。`nodes/<node>/recovery/<instance>` 是启动恢复地址，不是 lease；Sample 不枚举它作为成员。启动监听先提供恢复接口，同步重放本地 upload-spool 并点查确认新 session 未使用后即可发布新租约及开放业务。稳定 DNS 仍推荐，headless Service 须允许未 Ready 节点互相寻址。
 
 **自动编排**：按 `{node, session}` 判断旧会话；当前租约存活且 session 相同则跳过，读取不确定则失败关闭。包括本机在内的旧 session 独立重试并记录失败/进度，后台恢复不阻塞 timer 派发。
 
@@ -428,6 +428,8 @@ sealed tail 仅缓存服务端已经校验过的 sequence/offset，after、seale
 
 副本追加预计超过 512 MiB 时，follower 可以保留原日志并在同一 owner session 下启用新文件。两个文件共享连续的绝对序号和恢复游标，各自受 512 MiB 上限约束。前一代仍待验证而新文件再次达到上限时，follower 拒绝超额写入，记录 `session_capacity` 告警并累加 `cellhive_peer_session_capacity_rejections_total`。现有 fleet ACK 仍须等待写入和 fsync。
 
-单个 scope/epoch 的桶证明失败时，只回收错误记录之前连续、有证明的完整上传组。已有封存和上传检查点的会话如果发生过切换，回收可延迟至剩余记录都有桶恢复链及内容证明。物理切换的本地磁盘格式需要支持 ADR-314 的 follower 读取，跨节点的恢复接口沿用原协议。
+按 ADR-317，后台每 30 秒检查达到 8 MiB 的副本日志，首轮和之后每 5 分钟也检查更小的日志，按完整证明组回收。失败的 scope/epoch 保留原文，后续已证明区间可独立回收，序号和逻辑字节位置保持不变。含中间覆盖区间的磁盘格式要求 ADR-317 读取器。已有封存和上传检查点的会话如果发生过切换，回收可延迟至剩余记录都有桶恢复链及内容证明。物理切换的本地磁盘格式需要支持 ADR-314 的 follower 读取，跨节点的恢复接口沿用原协议。
 
 命名空间 purge 删除 Cron 的 LTX 前，先在该 scope 的 owner 记录中持久化退役 epoch 上界并释放旧 owner。退役凭证随 owner 记录保留，副本回收及尾日志重放可确认旧记录已授权删除。晚到的旧 epoch 上传会被拒绝，新建的同名 Cron 从更高 epoch 开始恢复。
+
+ADR-316 旧 Cron 凭证补录要求已完成命名空间清理，且旧代缺少前序或经核实历史已清空。有 owner 时按原版本 CAS。仅在空历史且 owner 缺失时允许按正数 owner-gen 条件创建退役记录，未知结果按 ADR-316 显式核对。不对活跃命名空间、未封存会话或未知缺口放宽恢复校验。预览只读。提交前在控制库事务内复核删除记录并建立命名空间级清理保护。保护持久化到桶后才允许执行退役 CAS。结果不明时保留保护，显式核对原版本。若原版本未变，条件写入 cron_backfill_cancel 操作号以阻止迟到的 CAS，再解除保护。详见 ADR-316。

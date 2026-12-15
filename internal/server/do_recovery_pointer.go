@@ -116,10 +116,8 @@ func (s *Server) recoverDOPointer(ctx context.Context, sc cell.Scope, p doRecove
 	switch {
 	case err == nil && l.Live(time.Now()) && l.Session == p.CaptureSession:
 		return s.Recovery.RecoverLiveScope(ctx, rec, sc)
-	case err == nil && l.Live(time.Now()):
-		return s.Recovery.Recover(ctx, s.NodeLog, p.CaptureNode, p.CaptureSession)
 	case err == nil || errors.Is(err, bucket.ErrNotFound):
-		return s.Recovery.Recover(ctx, s.NodeLog, p.CaptureNode, p.CaptureSession)
+		return s.Recovery.RecoverScope(ctx, s.NodeLog, p.CaptureNode, p.CaptureSession, sc)
 	default:
 		return 0, fmt.Errorf("capture node lease uncertain: %w", err)
 	}
