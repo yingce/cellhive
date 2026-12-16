@@ -133,3 +133,47 @@ test('multipart workflows bind retry errors and entrypoints to the platform modu
   const chunk = code.modules['__cellhive-tenant/chunks/flow.js'].js;
   assert.equal((chunk.match(/from "\.\.\/\.\.\/cellhive-workflow\.js"/g) || []).length, 2);
 });
+
+for (const kind of ['cron', 'queue/service', 'workflow']) {
+  test(kind + ' rebuilds request-bound channels on reload and idle retirement', async () => {
+    const c = harness(() => ({ ...spec('one'), bindings: { DATA: { kind: 'kv' } } }));
+    c.env.CH_LOG_CAPTURE = '1';
+    c.readLogCapture = async () => ({ mode: 'all' });
+    c.bindingStub = ctx => ctx.exports.KV();
+    const context = request => ({ exports: {
+      KV: () => ({ request }),
+      TenantTail: ({ props }) => ({ request, props }),
+    } });
+    const load = request => {
+      c.env.OUTBOUND = { request };
+      return kind === 'workflow'
+        ? c.loadWorkflowWorker(c.env, context(request), body)
+        : c.loadWorker(c.env, context(request), body, kind === 'cron');
+    };
+    const first = await load(1);
+    const second = await load(2);
+    assert.equal(second.id, first.id);
+    assert.equal(second.code.modules, first.code.modules);
+    function check(code, request) {
+      assert.equal(code.env.DATA.request, request);
+      assert.equal(code.globalOutbound.request, request);
+      assert.equal(code.tails[0].request, request);
+      assert.deepEqual(code.tails[0].props, first.code.tails[0].props);
+      if (kind !== 'workflow') {
+        const key = code.tails[0].props.tailKey;
+        assert.ok(key && code.modules['wrapper.js'].includes(key));
+      }
+    }
+    check(second.code, 2);
+    await c.scheduleDispatchSweep(c.env, context(2));
+    vm.runInContext('dispatchSweptAt = 0; for (const e of dispatchWorkers.values()) e.lastUsed = 0;', c);
+    let retired;
+    c.env.OUTBOUND = { request: 3 };
+    c.env.LOADER = { get(id, factory) {
+      return { getEntrypoint: () => ({ retire: () => { retired = { id, code: factory() }; } }) };
+    } };
+    await c.scheduleDispatchSweep(c.env, context(3));
+    assert.equal(retired.id, first.id);
+    check(retired.code, 3);
+  });
+}

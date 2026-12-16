@@ -452,7 +452,7 @@ async function loadWorkflowWorker(env, ctx, body) {
   const cached = dispatchWorkers.get(loaderId);
   if (cached) {
     cached.lastUsed = Date.now();
-    return checkedWorkerGet(env.LOADER, loaderId, cached.code, spec.vars, spec.bindings, "user");
+    return getDispatchWorker(env, ctx, loaderId, cached);
   }
   const workerCode = {
     compatibilityDate: body.compat_date || spec.compat_date || "2026-06-15",
@@ -470,14 +470,14 @@ async function loadWorkflowWorker(env, ctx, body) {
       "rpc-codec.js": env.RPC_CODEC_SRC,
       "__cellhive-quota.js": quotaSource((body.limits || spec.limits)?.subrequests, spec.bindings),
     },
-    env: tenantEnv(env, ctx, spec.bindings, spec.vars),
-    globalOutbound: env.OUTBOUND,
-    ...(tailOn ? { tails: [ctx.exports.TenantTail({
-      props: { namespace: body.namespace, worker: body.worker, version: body.version || 0 },
-    })] } : {}),
   };
-  const loaded = checkedWorkerGet(env.LOADER, loaderId, workerCode, spec.vars, spec.bindings, "user");
-  dispatchWorkers.set(loaderId, { code: workerCode, lastUsed: Date.now(), idleMs: DISPATCH_WORKFLOW_IDLE_MS });
+  const entry = {
+    template: workerCode, vars: spec.vars, bindings: spec.bindings,
+    tailProps: tailOn ? { namespace: body.namespace, worker: body.worker, version: body.version || 0 } : null,
+    lastUsed: Date.now(), idleMs: DISPATCH_WORKFLOW_IDLE_MS,
+  };
+  const loaded = getDispatchWorker(env, ctx, loaderId, entry);
+  dispatchWorkers.set(loaderId, entry);
   scheduleDispatchSweep(env, ctx);
   return loaded;
 }
@@ -524,7 +524,7 @@ async function loadWorker(env, ctx, body, cron = false) {
   const cached = dispatchWorkers.get(loaderId);
   if (cached) {
     cached.lastUsed = Date.now();
-    return checkedWorkerGet(env.LOADER, loaderId, cached.code, spec.vars, spec.bindings, "user");
+    return getDispatchWorker(env, ctx, loaderId, cached);
   }
   const tailKey = tailOn ? crypto.randomUUID() : "";
   const workerCode = {
@@ -552,16 +552,32 @@ async function loadWorker(env, ctx, body, cron = false) {
       "__cellhive-invocation.js": invocationSource(),
       "__cellhive-invocation-workers.js": `export * from 'cloudflare:workers'; import {waitUntil as nativeWaitUntil} from 'cloudflare:workers'; import {trackBackground} from '__cellhive-invocation.js'; export const waitUntil=p=>trackBackground(p,nativeWaitUntil);`,
     },
-    env: tenantEnv(env, ctx, spec.bindings, spec.vars, body.namespace, body.worker),
-    globalOutbound: env.OUTBOUND,
-    ...(tailOn ? { tails: [ctx.exports.TenantTail({
-      props: { namespace: body.namespace, worker: body.worker, version: body.version || 0, tailKey },
-    })] } : {}),
   };
-  const loaded = checkedWorkerGet(env.LOADER, loaderId, workerCode, spec.vars, spec.bindings, "user");
-  dispatchWorkers.set(loaderId, { code: workerCode, lastUsed: Date.now() });
+  const entry = {
+    template: workerCode, vars: spec.vars, bindings: spec.bindings,
+    tailProps: tailOn ? { namespace: body.namespace, worker: body.worker, version: body.version || 0, tailKey } : null,
+    lastUsed: Date.now(),
+  };
+  const loaded = getDispatchWorker(env, ctx, loaderId, entry);
+  dispatchWorkers.set(loaderId, entry);
   scheduleDispatchSweep(env, ctx);
   return loaded;
+}
+
+// The native loader may evict a worker independently of dispatchWorkers.
+// Keep only plain data in the map. Even retirement can invoke the loader
+// factory again, so build all channels in the request performing the get.
+function dispatchCode(env, ctx, entry) {
+  return {
+    ...entry.template,
+    env: tenantEnv(env, ctx, entry.bindings, entry.vars),
+    globalOutbound: env.OUTBOUND,
+    ...(entry.tailProps ? { tails: [ctx.exports.TenantTail({ props: entry.tailProps })] } : {}),
+  };
+}
+
+function getDispatchWorker(env, ctx, id, entry) {
+  return checkedWorkerGet(env.LOADER, id, dispatchCode(env, ctx, entry), entry.vars, entry.bindings, "user");
 }
 
 function dispatchIdleMs(env) {
@@ -584,7 +600,7 @@ function scheduleDispatchSweep(env, ctx) {
       // this request before calling its lifecycle entrypoint; calling retire
       // on a stub created by an earlier request fails with WorkerStubChannel.
       try {
-        const current = env.LOADER.get(id, () => entry.code);
+        const current = env.LOADER.get(id, () => dispatchCode(env, ctx, entry));
         retired.push(current.getEntrypoint("CellHiveLifecycle").retire());
       } catch (e) {
         // Already aborted/unloaded.
@@ -607,7 +623,7 @@ const SPEC_CACHE_MAX = 64;
 // aborted. Queue/cron/service dispatch only uses a loaded worker briefly, so
 // track the loader-owned descriptors and retire variants that have been idle
 // for CH_INTERNAL_IDLE_MS. This mirrors do-runtime's loadedWorkers lifecycle.
-const dispatchWorkers = new Map(); // loader id -> { code, lastUsed }
+const dispatchWorkers = new Map(); // loader id -> plain template, binding specs and idle metadata
 let dispatchSweepInflight = null;
 const DISPATCH_IDLE_MS = 10 * 60 * 1000;
 // Workflows can legitimately run for a long time; do not reuse the short
