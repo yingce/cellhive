@@ -16,6 +16,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"cellhive/internal/bucket"
@@ -357,14 +358,14 @@ func (s *Store) Seal(ctx context.Context, ns, worker, token string, manifest map
 			return errors.Join(fmt.Errorf("artifacts: cannot prove complete token identity; publish a new token: %w", err), finish(ctx, "", 0, false))
 		}
 	}
-	for path, f := range manifest {
+	if err := ForEachAsset(ctx, manifest, func(path string, f File) error {
 		data, err := s.GetAsset(ctx, ns, worker, token, path)
 		if err == nil && (int64(len(data)) != f.Size || Hash(data) != f.SHA256) {
-			err = fmt.Errorf("artifacts: manifest mismatch: %s", path)
+			return fmt.Errorf("artifacts: manifest mismatch: %s", path)
 		}
-		if err != nil {
-			return errors.Join(err, finish(ctx, "", 0, false))
-		}
+		return err
+	}); err != nil {
+		return errors.Join(err, finish(ctx, "", 0, false))
 	}
 	commitment, err := json.Marshal(manifest)
 	if err != nil {
@@ -414,4 +415,43 @@ func (s *Store) PresignAsset(ctx context.Context, ns, worker, token, path string
 		return "", err
 	}
 	return objects.PresignGet(ctx, key, ttl)
+}
+
+// ForEachAsset stops scheduling after failure and joins every started operation
+// before the caller releases its reservation. Large files run alone.
+func ForEachAsset(ctx context.Context, files map[string]File, visit func(string, File) error) error {
+	var wg sync.WaitGroup
+	var once sync.Once
+	var first error
+	stopped := make(chan struct{})
+	slots := make(chan struct{}, 8)
+	for path, f := range files {
+		large := f.Size > 4<<20
+		if large {
+			wg.Wait()
+		}
+		slots <- struct{}{}
+		select {
+		case <-stopped:
+			<-slots
+			wg.Wait()
+			return first
+		case <-ctx.Done():
+			<-slots
+			wg.Wait()
+			return ctx.Err()
+		default:
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if err := visit(path, f); err != nil {
+				once.Do(func() { first = err; close(stopped) })
+			}
+		})
+		if large {
+			wg.Wait()
+		}
+	}
+	wg.Wait()
+	return first
 }
