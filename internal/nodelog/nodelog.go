@@ -214,6 +214,18 @@ func sameFollowers(a, b []string) bool {
 
 // Get reads a record for a node/session.
 func (m *Manager) Get(ctx context.Context, node, session string) (Record, string, error) {
+	r, e, err := m.Inspect(ctx, node, session)
+	if err != nil {
+		return Record{}, "", err
+	}
+	if err := m.removeSealed(ctx, r); err != nil {
+		return Record{}, "", err
+	}
+	return r, e, nil
+}
+
+// Inspect reads the authoritative record without mutating recovery discovery.
+func (m *Manager) Inspect(ctx context.Context, node, session string) (Record, string, error) {
 	data, e, err := m.get(ctx, Key(node, session))
 	if err != nil {
 		if errors.Is(err, bucket.ErrNotFound) {
@@ -227,9 +239,6 @@ func (m *Manager) Get(ctx context.Context, node, session string) (Record, string
 	}
 	if r.Node != node || r.Session != session {
 		return Record{}, "", fmt.Errorf("nodelog: identity mismatch for %s", Key(node, session))
-	}
-	if err := m.removeSealed(ctx, r); err != nil {
-		return Record{}, "", err
 	}
 	return r, e, nil
 }

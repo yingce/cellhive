@@ -114,12 +114,8 @@ func (s *Server) handleDORecoverScope(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err == nil && l.Live(time.Now()) && l.Session == captureOwner.Session:
 		n, err = s.Recovery.RecoverLiveScope(r.Context(), rec, sc)
-	case err == nil && l.Live(time.Now()):
-		// A restarted node has a new session. The old session may still contain
-		// acknowledged data and must be recovered before this file is read.
-		n, err = s.Recovery.Recover(r.Context(), s.NodeLog, captureOwner.Node, captureOwner.Session)
-	case errors.Is(err, bucket.ErrNotFound) || err == nil:
-		n, err = s.Recovery.Recover(r.Context(), s.NodeLog, captureOwner.Node, captureOwner.Session)
+	case err == nil || errors.Is(err, bucket.ErrNotFound):
+		n, err = s.Recovery.RecoverScope(r.Context(), s.NodeLog, captureOwner.Node, captureOwner.Session, sc)
 	default:
 		err = fmt.Errorf("capture node lease uncertain: %w", err)
 	}

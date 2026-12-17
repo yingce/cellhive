@@ -172,7 +172,14 @@ func (r *Runner) Pass(ctx context.Context) (nodes, segments, sessions int, err e
 				}
 				retry.after = r.now().Add(retry.delay)
 				r.retries[key] = retry
-				r.log().Warn("recovery: session recovery failed", "node", node, "session", rec.Session, "retry_in", retry.delay, "recovered_seq", rec.Progress, "err", rerr)
+				// Redis discovery hints predate checkpoints. Never report them as progress.
+				var progress any = "unknown"
+				probe, stop := context.WithTimeout(ctx, 2*time.Second)
+				if latest, _, readErr := r.Nodelog.Get(probe, node, rec.Session); readErr == nil {
+					progress = latest.Progress
+				}
+				stop()
+				r.log().Warn("recovery: session recovery failed", "node", node, "session", rec.Session, "retry_in", retry.delay, "recovered_seq", progress, "segments", n, "err", rerr)
 				continue
 			}
 			delete(r.retries, key)

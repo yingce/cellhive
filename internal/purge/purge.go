@@ -7,9 +7,11 @@ package purge
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"cellhive/internal/bucket"
+	"cellhive/internal/cell"
 	"cellhive/internal/objectstore"
 )
 
@@ -32,6 +34,7 @@ type Purger struct {
 	// BeforeDeleteAssets persists exact token tombstones for this already-listed
 	// page. Returning an error prevents any asset deletion in that page.
 	BeforeDeleteAssets func(context.Context, []string) error
+	RetireCron         func(context.Context, cell.Scope, uint64) error
 }
 
 func (p *Purger) budget() int {
@@ -46,8 +49,9 @@ func (p *Purger) budget() int {
 // the worker boundary is inside a path segment, and not every bucket backend can
 // list by a partial segment (the filesystem bucket needs a real directory).
 type target struct {
-	dir   string
-	match func(string) bool
+	dir           string
+	match         func(string) bool
+	cronNamespace string
 }
 
 // Run cleans the data for (ns, worker). worker=="" is an app-level delete (every
@@ -67,7 +71,7 @@ func (p *Purger) Run(ctx context.Context, ns, worker string) (bool, error) {
 			}
 		}
 		return p.delete(ctx, []target{
-			{dir: "cells/" + ns + "/", match: func(key string) bool {
+			{dir: "cells/" + ns + "/", cronNamespace: ns, match: func(key string) bool {
 				// Small resource fences and monotonic owner generations must
 				// outlive app metadata: offline writers/recovery can finish after
 				// this payload purge, and the durable retirement sweeper still
@@ -113,10 +117,16 @@ func (p *Purger) delete(ctx context.Context, targets []target) (bool, error) {
 		// (ADR-169). Deletes are monotonic, so the next page's exclusive cursor
 		// stays valid even as earlier keys disappear.
 		after := ""
+		retired := make(map[cell.Scope]uint64)
 		for {
 			items, next, err := st.ListPage(ctx, tg.dir, after, 1000)
 			if err != nil {
 				return false, err
+			}
+			if tg.cronNamespace != "" && p.RetireCron != nil {
+				if err := p.retireCronPage(ctx, tg.cronNamespace, items, retired); err != nil {
+					return false, err
+				}
 			}
 			if strings.HasPrefix(tg.dir, "assets/") && len(items) > 0 && p.BeforeDeleteAssets != nil {
 				keys := make([]string, 0, len(items))
@@ -153,6 +163,45 @@ func (p *Purger) delete(ctx context.Context, targets []target) (bool, error) {
 	}
 	// Every target was walked to the end within budget.
 	return true, nil
+}
+
+// Bind each listed Cron scope to a durable epoch floor before deleting any
+// payload in the page. Owner records also identify scopes whose ACKed writes
+// were never uploaded to the bucket.
+func (p *Purger) retireCronPage(ctx context.Context, ns string, items []bucket.ObjectInfo, retired map[cell.Scope]uint64) error {
+	prefix := "cells/" + ns + "/" + cell.CronClass + "/"
+	page := make(map[cell.Scope]uint64)
+	for _, item := range items {
+		if !strings.HasPrefix(item.Key, prefix) {
+			continue
+		}
+		id, tail, ok := strings.Cut(strings.TrimPrefix(item.Key, prefix), "/")
+		if !ok {
+			continue
+		}
+		sc := cell.Scope{Namespace: ns, Class: cell.CronClass, ID: id}
+		switch {
+		case tail == "own.json" || tail == "owner-gen":
+			page[sc] = max(page[sc], retired[sc])
+		case strings.HasPrefix(tail, "ltx/e"):
+			epoch, _, _ := strings.Cut(strings.TrimPrefix(tail, "ltx/e"), "/")
+			n, err := strconv.ParseUint(epoch, 10, 64)
+			if err != nil || n == 0 {
+				return fmt.Errorf("purge: invalid Cron epoch in %q", item.Key)
+			}
+			page[sc] = max(page[sc], n)
+		}
+	}
+	for sc, epoch := range page {
+		if floor, ok := retired[sc]; ok && floor >= epoch {
+			continue
+		}
+		if err := p.RetireCron(ctx, sc, epoch); err != nil {
+			return err
+		}
+		retired[sc] = epoch
+	}
+	return nil
 }
 
 // store opens the reserved prefix with its owner (objectstore enforces the

@@ -366,3 +366,17 @@ func TestReclamationRejectsOldControlSession(t *testing.T) {
 		t.Fatal("old owner deleted")
 	}
 }
+
+func TestPurgeStandbyRequiresLiveRemoteNode(t *testing.T) {
+	s := newControlServer(t)
+	e := s.NewPurgeExecutor()
+	s.Owner.NodeID = "node-2"
+	if err := e.Pass(t.Context()); !errors.Is(err, owner.ErrNotOwner) || !errors.Is(err, errRemoteControlOwner) {
+		t.Fatalf("remote owner: %v", err)
+	}
+	s.Owner.NodeID = "node-1"
+	s.Owner.Session = "other"
+	if err := e.Pass(t.Context()); !errors.Is(err, owner.ErrNotOwner) || errors.Is(err, errRemoteControlOwner) {
+		t.Fatalf("session mismatch: %v", err)
+	}
+}

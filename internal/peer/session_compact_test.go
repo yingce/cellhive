@@ -13,6 +13,7 @@ import (
 	"cellhive/internal/bucket"
 	"cellhive/internal/cell"
 	"cellhive/internal/ltx"
+	"cellhive/internal/purge"
 	"cellhive/internal/replica"
 	"cellhive/internal/restore"
 
@@ -132,7 +133,7 @@ func TestSessionBackpressurePreservesPriorACK(t *testing.T) {
 	}
 }
 
-func TestCompactSessionTrimsVerifiedPrefixBeforeBrokenScope(t *testing.T) {
+func TestCompactSessionTrimsVerifiedRangesAroundBrokenScope(t *testing.T) {
 	s, err := NewSpool(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -164,8 +165,69 @@ func TestCompactSessionTrimsVerifiedPrefixBeforeBrokenScope(t *testing.T) {
 		t.Fatalf("expected a checkpoint for only the verified prefix: %+v, %v", fragments, err)
 	}
 	fragments, err = s.TailOpenPage("mixed", 1, 3, 10, 0)
-	if err != nil || len(fragments) != 2 || fragments[0].Scope != broken.String() {
-		t.Fatalf("expected the unverified suffix: %+v, %v", fragments, err)
+	if err != nil || len(fragments) != 1 || fragments[0].Scope != broken.String() {
+		t.Fatalf("expected the unverified record: %+v, %v", fragments, err)
+	}
+	fragments, err = s.TailOpenPage("mixed", 2, 3, 10, 0)
+	if err != nil || len(fragments) != 1 || !fragments[0].BucketCovered || fragments[0].Sequence != 3 {
+		t.Fatal("missing independent coverage", err)
+	}
+}
+
+func TestNamespacePurgeUnblocksMixedFollowerSession(t *testing.T) {
+	ctx := t.Context()
+	spool, err := NewSpool(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := bucket.NewFSBucket(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := replica.New(b)
+	cron := cell.Scope{Namespace: "deleted", Class: cell.CronClass, ID: "job"}
+	kv := cell.Scope{Namespace: "live", Class: "__kv__", ID: "cache"}
+	const session = "mixed-purge"
+	base := nativePeerFile(ltx.Header{StartTxID: 1, EndTxID: 1}, []byte("base"))
+	delta := nativePeerFile(ltx.Header{StartTxID: 2, EndTxID: 2}, []byte("delta"))
+	if _, _, err := rep.Append(ctx, cron, 8, base); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := rep.Append(ctx, kv, 1, base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spool.AppendSessionGroup(ctx, session, []SessionAppend{
+		{Scope: cron, Epoch: 8, Segments: [][]byte{delta}},
+		{Scope: kv, Epoch: 1, Segments: [][]byte{base}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := spool.compact(ctx, spool.sessionDir(session), 1, rep.VerifyFollowerSegments); err != nil {
+		t.Fatal(err)
+	}
+	if tail, err := spool.TailOpenPage(session, 0, 2, 10, 0); err != nil || len(tail) != 1 || tail[0].Scope != cron.String() || tail[0].BucketCovered {
+		t.Fatalf("unproven Cron frames must remain: %+v, %v", tail, err)
+	}
+
+	p := &purge.Purger{Bucket: b, RetireCron: rep.RetireCronForPurge}
+	if done, err := p.Run(ctx, cron.Namespace, ""); err != nil || !done {
+		t.Fatalf("purge: done=%v err=%v", done, err)
+	}
+	follower := replica.New(b)
+	if err := spool.compact(ctx, spool.sessionDir(session), 1, follower.VerifyFollowerSegments); err != nil {
+		t.Fatal(err)
+	}
+	if tail, err := spool.TailOpenPage(session, 0, 2, 10, 0); err != nil || len(tail) != 1 || !tail[0].BucketCovered || tail[0].Sequence != 2 {
+		t.Fatalf("both records should be reclaimed: %+v, %v", tail, err)
+	}
+	if _, _, err := follower.Append(ctx, cron, 8, delta); !errors.Is(err, replica.ErrResourceDeleted) {
+		t.Fatalf("old writer must not recreate retired payloads: %v", err)
+	}
+	if _, _, err := follower.Append(ctx, cron, 9, base); err != nil {
+		t.Fatalf("new incarnation must remain writable: %v", err)
+	}
+	if matched, err := follower.VerifyFollowerSegments(ctx, cron, 10, [][]byte{base}); err != nil || len(matched) != 1 || matched[0] != 0 {
+		t.Fatalf("retirement must not cover future epochs: %v, %v", matched, err)
 	}
 }
 
@@ -256,8 +318,8 @@ func TestSessionRolloverKeepsUnverifiedFramesAndNewACKs(t *testing.T) {
 		next, offset = cursor, pos
 		scoped = append(scoped, page...)
 	}
-	if len(scoped) != 3 || scoped[0].Sequence != 2 || scoped[2].Sequence != 4 ||
-		!bytes.Equal(scoped[2].Segments[0], del.Segments[0]) {
+	if len(scoped) != 2 || scoped[0].Sequence != 3 || scoped[1].Sequence != 4 ||
+		!bytes.Equal(scoped[1].Segments[0], del.Segments[0]) {
 		t.Fatalf("scoped tail did not preserve newer writes: %+v", scoped)
 	}
 	if head, err := s.Seal(session); err != nil || head != 4 {
@@ -267,6 +329,9 @@ func TestSessionRolloverKeepsUnverifiedFramesAndNewACKs(t *testing.T) {
 		p, err := s.TailPage(session, after, 1, 0)
 		if err != nil || len(p) != 1 || p[0].Sequence != after+1 {
 			t.Fatalf("recovery page after %d: %+v, %v", after, p, err)
+		}
+		if after == 1 && !p[0].BucketCovered {
+			t.Fatal("verified frame was replayed")
 		}
 		if after == 0 && (p[0].Scope != broken.String() || !bytes.Equal(p[0].Segments[0], old[0].Segments[0])) {
 			t.Fatal("lost original unverified frame")

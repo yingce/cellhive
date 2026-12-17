@@ -21,6 +21,13 @@ type epochFile struct {
 	min, max uint64
 }
 
+// MissingPredecessor identifies a structural gap independently of I/O failures.
+type MissingPredecessor struct{ TXID uint64 }
+
+func (e *MissingPredecessor) Error() string {
+	return fmt.Sprintf("replica: continuation at txid %d has no complete predecessor", e.TXID)
+}
+
 // epochChain follows celld's client/epochs.rs: newest epoch first, clip older
 // epochs strictly below the successor's first TXID, and accept only a
 // predecessor ending exactly at that cut. A late intermediate epoch is skipped.
@@ -88,7 +95,7 @@ func (m *Manager) epochChain(ctx context.Context, s cell.Scope, maxEpoch uint64)
 	if len(files) == 0 {
 		return nil, nil
 	}
-	return nil, fmt.Errorf("replica: continuation at txid %d has no complete predecessor", above)
+	return nil, &MissingPredecessor{TXID: above}
 }
 
 // planEpochFiles ports celld's longest contiguous coverage selection across

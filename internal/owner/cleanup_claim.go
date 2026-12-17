@@ -59,7 +59,7 @@ func (m *Manager) ClaimForResourceCleanup(ctx context.Context, sc cell.Scope, no
 				return cur, ErrOwnerLive
 			}
 			if m.BeforeTakeover != nil {
-				if err := m.BeforeTakeover(ctx, cur); err != nil {
+				if err := m.BeforeTakeover(ctx, sc, cur); err != nil {
 					return cur, err
 				}
 			}

@@ -102,10 +102,10 @@ func TestRedisDiscoveryRecoversFollowerWithoutNodeLogList(t *testing.T) {
 		t.Fatal(files, err)
 	}
 	// A sealed session vanished from the index but cannot be reused at startup.
-	if err = rec.RecoverLocal(ctx, nl, "writer", "s1", nil); err == nil || !strings.Contains(err.Error(), "already used") {
+	if err = recovery.CheckFreshSession(ctx, nl, "writer", "s1"); err == nil || !strings.Contains(err.Error(), "already used") {
 		t.Fatal(err)
 	}
-	if err = rec.RecoverLocal(ctx, nl, "writer", "fresh-session", nil); err != nil {
+	if err = recovery.CheckFreshSession(ctx, nl, "writer", "fresh-session"); err != nil {
 		t.Fatal(err)
 	}
 	if guard.lists != 0 {
