@@ -192,6 +192,7 @@ func (s *Server) buildAdminHandler() http.Handler {
 	mux.HandleFunc("POST /v1/control/gc/bundles", s.adminAuth(s.handleBundleGC))
 	mux.HandleFunc("POST /v1/control/gc/assets", s.adminAuth(s.handleAssetGC))
 	mux.HandleFunc("POST /v1/control/asset", s.adminAuth(s.handleAssetPut))
+	mux.HandleFunc("POST /v1/control/assets/batch", s.adminAuth(s.handleAssetBatch))
 	mux.HandleFunc("POST /v1/control/assets/seal", s.adminAuth(s.handleAssetSeal))
 	mux.HandleFunc("GET /v1/control/reclamation", s.adminAuth(s.handleReclamationStatus))
 	// Per-domain resource registry + operator stats (ADR-157) mirror the
@@ -481,6 +482,15 @@ func (s *Server) handleControlReleases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.authorizeNS(w, r, ns) {
+		return
+	}
+	if r.URL.Query().Get("asset_manifest") == "1" {
+		token, manifest, err := s.Control.ActiveAssetManifest(r.Context(), ns, worker)
+		if err != nil {
+			writeErr(w, 500, "manifest_failed", err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"asset_upload": "zip-v1", "namespace": ns, "worker": worker, "token": token, "manifest": manifest})
 		return
 	}
 	releases, err := s.Control.Releases(r.Context(), ns, worker)

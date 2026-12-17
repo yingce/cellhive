@@ -477,3 +477,34 @@ func (s *Store) ReclamationStatus(ctx context.Context) ([]map[string]string, err
 	}
 	return out, rows.Err()
 }
+
+// ActiveAssetManifest exposes only the sealed manifest attached to this
+// live worker. A historical manifest alone does not establish liveness.
+func (s *Store) ActiveAssetManifest(ctx context.Context, ns, worker string) (string, map[string]artifacts.File, error) {
+	if err := validateNS(ns); err != nil {
+		return "", nil, err
+	}
+	if _, err := artifacts.AssetKey(ns, worker, "probe", "probe"); err != nil {
+		return "", nil, err
+	}
+	c, err := s.cell(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	var token, encoded string
+	err = c.DB.QueryRowContext(ctx, `SELECT v.assets_sha, m.manifest
+ FROM workers w JOIN versions v ON v.ns=w.ns AND v.worker=w.name AND v.number=w.active
+ JOIN asset_manifests m ON m.id=v.ns||'/'||v.worker||'/'||v.assets_sha
+ WHERE w.ns=? AND w.name=? AND w.deleted_ms=0 AND v.assets_sha<>''`, ns, worker).Scan(&token, &encoded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	var manifest map[string]artifacts.File
+	if err := json.Unmarshal([]byte(encoded), &manifest); err != nil {
+		return "", nil, err
+	}
+	return token, manifest, nil
+}
