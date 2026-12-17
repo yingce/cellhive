@@ -23,7 +23,7 @@ func TestClaimResetRecoveryOrderAndFailure(t *testing.T) {
 	}
 	m := &Manager{B: b, NodeID: "new", Session: "new", OwnerTTL: time.Minute}
 	recovered := false
-	m.BeforeTakeover = func(context.Context, cell.Owner) error { recovered = true; return nil }
+	m.BeforeTakeover = func(context.Context, cell.Scope, cell.Owner) error { recovered = true; return nil }
 	failure := errors.New("reset failed")
 	calls := 0
 	reset := func(context.Context, cell.Scope) error {
@@ -105,7 +105,9 @@ func TestClaimReleasedLineageDoesNotRecoverEmptyPredecessor(t *testing.T) {
 	if _, err := m.B.Put(t.Context(), Key(sc), raw); err != nil {
 		t.Fatal(err)
 	}
-	m.BeforeTakeover = func(context.Context, cell.Owner) error { return errors.New("empty predecessor must not be recovered") }
+	m.BeforeTakeover = func(context.Context, cell.Scope, cell.Owner) error {
+		return errors.New("empty predecessor must not be recovered")
+	}
 	reset := false
 	got, err := m.ClaimWithReset(t.Context(), sc, time.Now(), func(context.Context, cell.Scope) error { reset = true; return nil })
 	if err != nil || !reset || got.Epoch <= 7 || got.RetirementJob != "delete-1" || got.RetiredEpoch != 7 {

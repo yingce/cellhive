@@ -2,7 +2,6 @@ package peer
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -18,61 +17,8 @@ import (
 	"cellhive/internal/cell"
 )
 
-const sessionCompactAt = 64 << 20
+const sessionCompactAt = 8 << 20
 const sessionLimit = 512 << 20
-const prefixSize = 56
-const prefixMagic = "CHPF\x00\x00\x00\x01"
-const rolloverMagic = "CHPF\x00\x00\x00\x02"
-
-type logPrefix struct {
-	seq    uint64
-	offset int64
-	rolled bool
-}
-
-func (p logPrefix) header(dir string) []byte {
-	b := make([]byte, prefixSize)
-	copy(b, prefixMagic)
-	if p.rolled {
-		copy(b, rolloverMagic)
-	}
-	binary.BigEndian.PutUint64(b[8:], p.seq)
-	binary.BigEndian.PutUint64(b[16:], uint64(p.offset))
-	sum := sha256.Sum256(append([]byte(filepath.Base(dir)), b[:24]...))
-	copy(b[24:], sum[:])
-	return b
-}
-
-// logStart leaves the file positioned at the first retained record. Old logs
-// have neither a header nor a discarded prefix.
-type sessionReader interface {
-	io.ReadSeeker
-	io.ReaderAt
-	Name() string
-}
-
-func logStart(f sessionReader) (logPrefix, int64, error) {
-	var p logPrefix
-	var b [prefixSize]byte
-	n, err := f.ReadAt(b[:], 0)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return p, 0, err
-	}
-	if n > 0 && n < len(prefixMagic) && bytes.Equal(b[:n], []byte(prefixMagic[:n])) {
-		return p, 0, fmt.Errorf("spool: truncated prefix checkpoint")
-	}
-	if n < 8 || (string(b[:8]) != prefixMagic && string(b[:8]) != rolloverMagic) {
-		return p, 0, nil
-	}
-	p.rolled = string(b[:8]) == rolloverMagic
-	p.seq = binary.BigEndian.Uint64(b[8:])
-	p.offset = int64(binary.BigEndian.Uint64(b[16:]))
-	if n != prefixSize || p.seq == 0 || p.offset <= 0 || !bytes.Equal(b[:], p.header(filepath.Dir(f.Name()))) {
-		return p, 0, fmt.Errorf("spool: invalid prefix checkpoint")
-	}
-	_, err = f.Seek(prefixSize, io.SeekStart)
-	return p, prefixSize, err
-}
 
 type scopeEpoch struct {
 	scope cell.Scope
@@ -123,7 +69,7 @@ func (s *Spool) discoverLargeSessions() error {
 		if oldErr != nil && !errors.Is(oldErr, os.ErrNotExist) {
 			return oldErr
 		}
-		if info.Size() >= sessionCompactAt || oldErr == nil {
+		if info.Size() > prefixSize || oldErr == nil {
 			s.sessionLogs.LoadOrStore(path, &sessionLog{})
 		}
 	}
@@ -135,15 +81,21 @@ func (s *Spool) RunCompaction(ctx context.Context, proof Coverage, log *slog.Log
 	}
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	var nextSmall time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
+		threshold := int64(sessionCompactAt)
+		if now := time.Now(); !now.Before(nextSmall) {
+			threshold = 1
+			nextSmall = now.Add(5 * time.Minute)
+		}
 		s.sessionLogs.Range(func(key, value any) bool {
 			dir := key.(string)
-			if err := s.compact(ctx, dir, sessionCompactAt, proof); err != nil && ctx.Err() == nil {
+			if err := s.compact(ctx, dir, threshold, proof); err != nil && ctx.Err() == nil {
 				log.Warn("peer spool compaction deferred", "dir", dir, "err", err)
 			}
 			return ctx.Err() == nil
@@ -167,7 +119,7 @@ func (s *Spool) compact(ctx context.Context, dir string, threshold int64, proof 
 		return nil
 	}
 	state := v.(*sessionLog)
-	if state.loaded && !state.reclaimPending && !state.prefix.rolled && state.size < threshold {
+	if state.loaded && !state.reclaimPending && !state.prefix.rolled && (state.size < threshold || state.size == state.prefix.size()) {
 		mu.Unlock()
 		return nil
 	}
@@ -177,175 +129,311 @@ func (s *Spool) compact(ctx context.Context, dir string, threshold int64, proof 
 			return err
 		}
 	}
-	prefix, session, pending := state.prefix, state.id, state.reclaimPending
+	prefix, session := state.prefix, state.id
 	sealed, err := sessionMarkerExists(dir, sealName)
 	if err == nil && sealed && state.reclaimPending && !prefix.rolled && state.size <= prefixSize {
 		err = s.reclaimSessionLogs(dir)
 		mu.Unlock()
 		return err
 	}
-	if err != nil || !state.reclaimPending && !prefix.rolled && (sealed || state.size < threshold) {
+	if err != nil || !state.reclaimPending && !prefix.rolled && (state.size < threshold || state.size == state.prefix.size()) {
 		mu.Unlock()
 		return err
 	}
 	if session == "" {
 		session = filepath.Base(dir) // Legacy log directories did not store the session ID.
 	}
-	size := state.size
-	path := filepath.Join(dir, sessionLogName)
+	activeSize := state.size
+	size := activeSize
+	last := state.last
 	f, err := openSessionLog(dir)
 	if err == nil && prefix.rolled {
-		size += f.previousSize - prefixSize
+		size += f.previousSize - prefix.size()
 	}
 	mu.Unlock()
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	p, start, err := logStart(f)
+	p, start, err := f.start()
 	if err != nil {
 		return err
 	}
-	// Inspect only fully acknowledged bytes from this view. Incoming appends may
-	// proceed during bucket I/O. Sequence and byte cursors remain absolute.
+	active := &compactPlan{file: f.active, original: prefix, prefix: logPrefix{seq: prefix.seq, offset: prefix.offset, rolled: prefix.rolled}}
+	plan := active
+	var previous *compactPlan
+	if prefix.rolled {
+		old := f.previousPrefix
+		previous = &compactPlan{file: f.previous, original: old, prefix: logPrefix{seq: p.seq, offset: p.offset}}
+		plan = previous
+	}
+	// Verify bounded windows without holding the append lock. The plan keeps
+	// only copy intervals, never the payloads of earlier windows.
 	r := bufio.NewReader(io.LimitReader(f, size-start))
-	type frame struct {
-		end          int64
-		seq          uint64
-		key          scopeEpoch
-		first, count int
-	}
-	var frames []frame
-	inputs := map[scopeEpoch][][]byte{}
-	end := start
-	for end < size && end-start < 2*sessionCompactAt {
-		if err := ctx.Err(); err != nil {
-			return err
+	pos, seq, logical := start, p.seq, p.offset
+	for seq < last {
+		var frames []proofFrame
+		inputs := map[scopeEpoch][][]byte{}
+		window := pos
+		for seq < last && pos-window < 128<<20 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if previous != nil && seq == prefix.seq {
+				if pos != f.previousSize || logical != prefix.offset {
+					return fmt.Errorf("spool: bad rotation cursor")
+				}
+				plan = active
+			}
+			if gap, _ := p.lookup(seq); gap.last != 0 {
+				if gap.first != seq+1 || gap.begin != logical || gap.last > last {
+					return fmt.Errorf("spool: misplaced coverage")
+				}
+				frames = append(frames, proofFrame{plan: plan, span: gap})
+				seq, logical = gap.last, gap.end
+				continue
+			}
+			var hdr [12]byte
+			if _, err := io.ReadFull(r, hdr[:]); err != nil {
+				return err
+			}
+			n := int64(binary.BigEndian.Uint32(hdr[:4]))
+			seq++
+			if n < 18 || n+4 > size-pos || n > 128<<20 || binary.BigEndian.Uint64(hdr[4:]) != seq {
+				return fmt.Errorf("spool: invalid compact frame at %d", pos)
+			}
+			raw := make([]byte, n-8)
+			if _, err := io.ReadFull(r, raw); err != nil {
+				return err
+			}
+			fragment, err := decodeSessionFragment(seq, raw)
+			if err != nil {
+				return err
+			}
+			sc, err := cell.ParseScope(fragment.Scope)
+			if err != nil {
+				return err
+			}
+			k := scopeEpoch{sc, fragment.Epoch}
+			off := pos
+			if previous != nil && plan == active {
+				off = pos - f.previousSize + prefix.size()
+			}
+			frames = append(frames, proofFrame{plan: plan, span: coveredRange{first: seq, last: seq, begin: logical, end: logical + n + 4}, pos: off, key: k, first: len(inputs[k]), count: len(fragment.Segments)})
+			inputs[k] = append(inputs[k], fragment.Segments...)
+			pos += n + 4
+			logical += n + 4
 		}
-		var hdr [12]byte
-		if _, err := io.ReadFull(r, hdr[:]); err != nil {
-			return err
-		}
-		n := int64(binary.BigEndian.Uint32(hdr[:4]))
-		seq := binary.BigEndian.Uint64(hdr[4:])
-		if n < 18 || n+4 > size-end || n > 128<<20 || seq != p.seq+uint64(len(frames))+1 {
-			return fmt.Errorf("spool: invalid compact frame at %d", end)
-		}
-		raw := make([]byte, n-8)
-		if _, err := io.ReadFull(r, raw); err != nil {
-			return err
-		}
-		fragment, err := decodeSessionFragment(seq, raw)
-		if err != nil {
-			return err
-		}
-		sc, err := cell.ParseScope(fragment.Scope)
-		if err != nil {
-			return err
-		}
-		k := scopeEpoch{sc, fragment.Epoch}
-		end += n + 4
-		frames = append(frames, frame{end, seq, k, len(inputs[k]), len(fragment.Segments)})
-		inputs[k] = append(inputs[k], fragment.Segments...)
-	}
-	verified := map[scopeEpoch][]int{}
-	for k, segs := range inputs {
-		matches, err := proof(ctx, k.scope, k.epoch, segs)
-		if err == nil && len(matches) != len(segs) {
-			err = fmt.Errorf("incomplete proof response")
-		}
-		if err == nil {
-			for i, end := range matches {
-				if end < 0 || end > len(segs) || (end != 0 && end <= i) {
-					err = fmt.Errorf("invalid verification group")
-					break
+		verified := map[scopeEpoch][]int{}
+		for k, segs := range inputs {
+			matches, err := proof(ctx, k.scope, k.epoch, segs)
+			if err == nil && len(matches) != len(segs) {
+				err = fmt.Errorf("incomplete proof response")
+			}
+			if err == nil {
+				for i, end := range matches {
+					if end < 0 || end > len(segs) || (end != 0 && end <= i) {
+						err = fmt.Errorf("invalid verification group")
+						break
+					}
 				}
 			}
-		}
-		if err != nil {
-			proofErr = errors.Join(proofErr, fmt.Errorf("spool: proof session=%s scope=%s epoch=%d: %w", session, k.scope, k.epoch, err))
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if err != nil {
+				proofErr = errors.Join(proofErr, fmt.Errorf("spool: proof session=%s scope=%s epoch=%d: %w", session, k.scope, k.epoch, err))
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				continue
 			}
-			continue
+			verified[k] = matches
 		}
-		verified[k] = matches
+		selectVerified(frames, verified)
 	}
-	// Keep every group reproducible after a partial trim, even when another
-	// scope's unconfirmed frame is interleaved with the group.
-	locations := map[scopeEpoch][]int{}
-	for i, fr := range frames {
-		for range fr.count {
-			locations[fr.key] = append(locations[fr.key], i)
-		}
+	if pos != size || logical != prefix.logicalEnd(activeSize) {
+		return fmt.Errorf("spool: compact size mismatch")
 	}
-	end = start
-	requiredFrame := 0
-prefixFrames:
-	for i, fr := range frames {
-		matches := verified[fr.key]
-		if matches == nil {
-			break
-		}
-		for _, last := range matches[fr.first : fr.first+fr.count] {
-			if last == 0 {
-				break prefixFrames
-			}
-			requiredFrame = max(requiredFrame, locations[fr.key][last-1])
-		}
-		if i >= requiredFrame {
-			end = fr.end
-			p.seq = fr.seq
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	p.offset += end - start
-	if end == start || (!prefix.rolled && !pending && proofErr == nil && end-start < threshold/2) {
+	if active.removed == 0 && (previous == nil || previous.removed == 0) {
 		return nil
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	// Seal/reclaim or another compaction may have won while we read the proof.
 	if current, err := sessionMarkerExists(dir, sealName); err != nil || current != sealed {
 		return err
 	}
-	if state.prefix != prefix {
+	if current, ok := s.sessionLogs.Load(dir); !ok || current != state || state.size < activeSize {
 		return nil
 	}
-	if same, err := sameSessionFile(f.active, path); !same || err != nil {
+	if same, err := sameSessionFile(f.active, filepath.Join(dir, sessionLogName)); !same || err != nil {
 		return err
 	}
-	if prefix.rolled {
-		previous := filepath.Join(dir, previousLogName)
-		if same, err := sameSessionFile(f.previous, previous); !same || err != nil {
+	if previous != nil {
+		if same, err := sameSessionFile(f.previous, filepath.Join(dir, previousLogName)); !same || err != nil {
 			return err
 		}
-		if end >= f.previousSize {
-			activeEnd := prefixSize + end - f.previousSize
-			return s.finishRollover(dir, state, p, activeEnd)
-		}
-		size := f.previousSize - end
-		if err := s.replaceSessionLog(dir, previous, p, io.NewSectionReader(f.previous, end, size), size); err != nil {
+	}
+	detach := previous != nil && previous.prefix.seq == prefix.seq
+	if detach {
+		active.prefix.rolled = false
+		active.foldPrefix()
+	} else if previous != nil && previous.removed > 0 {
+		if _, err := previous.publish(s, dir, f.previousSize); err != nil {
 			return err
 		}
-		state.tail = nil
-		return s.syncSessionLogDir(dir)
+		state.tail, state.index = nil, nil
+		if err := s.syncSessionLogDir(dir); err != nil {
+			return err
+		}
 	}
-	suffix := state.size - end
-	if suffix < 0 {
-		return fmt.Errorf("spool: compact source shrank")
+	if !detach && active.removed == 0 {
+		return nil
 	}
-	if err := s.replaceSessionLog(dir, path, p, io.NewSectionReader(f.active, end, suffix), suffix); err != nil {
+	newSize, err := active.publish(s, dir, state.size)
+	if err != nil {
 		return err
 	}
-	state.size = prefixSize + suffix
-	state.prefix = p
-	state.tail = nil
-	if sealed && state.reclaimPending && suffix == 0 {
+	state.size, state.prefix, state.tail, state.index = newSize, active.prefix, nil, nil
+	if err := s.syncSessionLogDir(dir); err != nil {
+		return err
+	}
+	if sealed && state.reclaimPending && !state.prefix.rolled && state.size == prefixSize {
 		return s.reclaimSessionLogs(dir)
 	}
-	return s.syncSessionLogDir(dir)
+	if detach {
+		if err := os.Remove(filepath.Join(dir, previousLogName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return s.syncSessionLogDir(dir)
+	}
+	return nil
 }
 
+type proofFrame struct {
+	plan         *compactPlan
+	span         coveredRange
+	pos          int64
+	key          scopeEpoch
+	first, count int
+}
+
+// Only drop a whole frame and all frames needed to reproduce its proof.
+// A failed group cannot block independent groups in the same window.
+func selectVerified(frames []proofFrame, verified map[scopeEpoch][]int) {
+	type group struct {
+		end     int
+		failed  bool
+		members []int
+	}
+	groups := map[scopeEpoch]*group{}
+	drop := make([]bool, len(frames))
+	for i, fr := range frames {
+		if fr.count == 0 {
+			drop[i] = true
+			continue
+		}
+		matches := verified[fr.key]
+		if matches == nil {
+			continue
+		}
+		g := groups[fr.key]
+		if g == nil {
+			g = &group{}
+			groups[fr.key] = g
+		}
+		g.members = append(g.members, i)
+		for _, end := range matches[fr.first : fr.first+fr.count] {
+			if end == 0 {
+				g.failed = true
+			}
+			g.end = max(g.end, end)
+		}
+		if fr.first+fr.count >= g.end {
+			if !g.failed {
+				for _, j := range g.members {
+					drop[j] = true
+				}
+			}
+			g.members = g.members[:0]
+			g.failed = false
+		}
+	}
+	for i, fr := range frames {
+		if drop[i] {
+			fr.plan.cover(fr)
+		}
+	}
+}
+
+type compactPlan struct {
+	file             *os.File
+	original, prefix logPrefix
+	cuts             [][2]int64
+	removed          int64
+}
+
+func (c *compactPlan) cover(fr proofFrame) {
+	r := fr.span
+	if fr.count > 0 {
+		end := fr.pos + r.end - r.begin
+		if n := len(c.cuts); n > 0 && c.cuts[n-1][1] == fr.pos {
+			c.cuts[n-1][1] = end
+		} else {
+			c.cuts = append(c.cuts, [2]int64{fr.pos, end})
+		}
+		c.removed += end - fr.pos
+	}
+	p := &c.prefix
+	if !p.rolled && p.seq+1 == r.first {
+		p.seq, p.offset = r.last, r.end
+		return
+	}
+	r.saved = p.saved() + r.end - r.begin
+	if n := len(p.ranges); n > 0 && p.ranges[n-1].last+1 == r.first {
+		old := &p.ranges[n-1]
+		old.last, old.end, old.saved = r.last, r.end, r.saved
+	} else {
+		p.ranges = append(p.ranges, r)
+	}
+}
+func (c *compactPlan) foldPrefix() {
+	p := &c.prefix
+	if len(p.ranges) == 0 || p.ranges[0].first != p.seq+1 {
+		return
+	}
+	first := p.ranges[0]
+	p.seq, p.offset = first.last, first.end
+	p.ranges = p.ranges[1:]
+	for i := range p.ranges {
+		p.ranges[i].saved -= first.saved
+	}
+}
+
+func (c *compactPlan) publish(s *Spool, dir string, size int64) (int64, error) {
+	pos := c.original.size()
+	payload := size - pos - c.removed
+	if c.prefix.logicalEnd(payload+c.prefix.size()) != c.original.logicalEnd(size) || payload < 0 || len(c.prefix.ranges) > maxRanges || payload+c.prefix.size() > s.maxSessionBytes {
+		return 0, fmt.Errorf("spool: invalid compact size")
+	}
+	var parts []io.Reader
+	for _, cut := range c.cuts {
+		if cut[0] < pos || cut[1] > size {
+			return 0, fmt.Errorf("spool: invalid compact interval")
+		}
+		if cut[0] > pos {
+			parts = append(parts, io.NewSectionReader(c.file, pos, cut[0]-pos))
+		}
+		pos = cut[1]
+	}
+	if pos < size {
+		parts = append(parts, io.NewSectionReader(c.file, pos, size-pos))
+	}
+	if err := s.replaceSessionLog(dir, c.file.Name(), c.prefix, io.MultiReader(parts...), payload); err != nil {
+		return 0, err
+	}
+	return c.prefix.size() + payload, nil
+}
 func sessionMarkerExists(dir, name string) (bool, error) {
 	_, err := os.Stat(filepath.Join(dir, name))
 	if errors.Is(err, os.ErrNotExist) {

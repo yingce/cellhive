@@ -222,7 +222,7 @@ func TestTakeoverWaitsForPredecessorRecovery(t *testing.T) {
 		t.Fatalf("first claim: %v", err)
 	}
 	gateErr := errors.New("predecessor recovery incomplete")
-	second.BeforeTakeover = func(_ context.Context, got cell.Owner) error {
+	second.BeforeTakeover = func(_ context.Context, _ cell.Scope, got cell.Owner) error {
 		if got.Node != old.Node || got.Session != old.Session || got.Epoch != old.Epoch {
 			t.Fatalf("predecessor = %+v, want %+v", got, old)
 		}
@@ -489,7 +489,7 @@ func TestSameNodeNewSessionTakesOverImmediately(t *testing.T) {
 	// old owner record now has a session mismatch and is immediately dead.
 	lv["node-1"] = lease.NodeLease{Node: "node-1", Session: "node-1-s2", Expiry: now.Add(time.Hour).UnixMilli()}
 	recovered := false
-	m2.BeforeTakeover = func(context.Context, cell.Owner) error { recovered = true; return nil }
+	m2.BeforeTakeover = func(context.Context, cell.Scope, cell.Owner) error { recovered = true; return nil }
 	o2, err := m2.Claim(ctx, sc, now)
 	if err != nil || !recovered || o2.Epoch != o1.Epoch+1 || o2.Session != "node-1-s2" {
 		t.Fatalf("restart takeover = %+v recovered=%v err=%v", o2, recovered, err)

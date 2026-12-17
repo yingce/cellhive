@@ -43,10 +43,7 @@ func (s *Spool) rollSessionLog(dir string, state *sessionLog) error {
 	if err := s.syncSessionLogDir(dir); err != nil {
 		return err
 	}
-	offset := state.size
-	if state.prefix.seq != 0 {
-		offset += state.prefix.offset - prefixSize
-	}
+	offset := state.prefix.logicalEnd(state.size)
 	p := logPrefix{seq: state.last, offset: offset, rolled: true}
 	if err := s.replaceSessionLog(dir, path, p, nil, 0); err != nil {
 		return err
@@ -55,43 +52,33 @@ func (s *Spool) rollSessionLog(dir string, state *sessionLog) error {
 	return s.syncSessionLogDir(dir)
 }
 
-func (s *Spool) finishRollover(dir string, state *sessionLog, p logPrefix, activeEnd int64) error {
-	if p.seq < state.prefix.seq || p.offset < state.prefix.offset || activeEnd > state.size {
-		return fmt.Errorf("spool: inconsistent rollover boundary")
-	}
-	path := filepath.Join(dir, sessionLogName)
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	size := state.size - activeEnd
-	if err := s.replaceSessionLog(dir, path, p, io.NewSectionReader(f, activeEnd, size), size); err != nil {
-		return err
-	}
-	state.prefix, state.size, state.tail = p, prefixSize+size, nil
-	if err := s.syncSessionLogDir(dir); err != nil {
-		return err
-	}
-	if state.reclaimPending && size == 0 {
-		return s.reclaimSessionLogs(dir)
-	}
-	if err := os.Remove(filepath.Join(dir, previousLogName)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return s.syncSessionLogDir(dir)
-}
-
 // sessionLogFile exposes both physical logs as one ordered stream. The active
 // rollover header is an internal boundary, not a bucket-coverage checkpoint.
 type sessionLogFile struct {
 	*io.SectionReader
-	active       *os.File
-	previous     *os.File
-	previousSize int64
+	activePrefix, previousPrefix logPrefix
+	active                       *os.File
+	previous                     *os.File
+	previousSize                 int64
 }
 
-func (f *sessionLogFile) Name() string { return f.active.Name() }
+// The joined reader hides the active rollover header. The first frame is
+// positioned after the predecessor header, even when that file has no header.
+func (f *sessionLogFile) start() (logPrefix, int64, error) {
+	p := f.activePrefix
+	if f.previous != nil {
+		p = f.previousPrefix
+	}
+	start := p.size()
+	if f.previous != nil {
+		for _, r := range f.activePrefix.ranges {
+			r.saved = p.saved() + r.end - r.begin
+			p.ranges = append(p.ranges, r)
+		}
+	}
+	_, err := f.Seek(start, io.SeekStart)
+	return p, start, err
+}
 func (f *sessionLogFile) Close() {
 	f.active.Close()
 	if f.previous != nil {
@@ -121,6 +108,7 @@ func (f *sessionLogFile) open(dir string) error {
 	if err != nil {
 		return err
 	}
+	f.activePrefix = p
 	if !p.rolled {
 		f.SectionReader = io.NewSectionReader(f.active, 0, info.Size())
 		return nil
@@ -140,29 +128,30 @@ func (f *sessionLogFile) open(dir string) error {
 		return err
 	}
 	f.previousSize = previousInfo.Size()
-	if old.rolled || old.seq >= p.seq || f.previousSize <= start || old.offset+f.previousSize-start != p.offset {
+	f.previousPrefix = old
+	if old.rolled || old.seq >= p.seq || f.previousSize <= start || old.logicalEnd(f.previousSize) != p.offset {
 		return fmt.Errorf("spool: invalid rollover predecessor")
 	}
-	joined := sessionLogsReader{f.previous, f.active, f.previousSize}
-	f.SectionReader = io.NewSectionReader(joined, 0, f.previousSize+info.Size()-prefixSize)
+	joined := sessionLogsReader{f.previous, f.active, f.previousSize, p.size()}
+	f.SectionReader = io.NewSectionReader(joined, 0, f.previousSize+info.Size()-p.size())
 	return nil
 }
 
 type sessionLogsReader struct {
 	previous, active *os.File
-	boundary         int64
+	boundary, start  int64
 }
 
 func (r sessionLogsReader) ReadAt(p []byte, off int64) (int, error) {
 	if off >= r.boundary {
-		return r.active.ReadAt(p, prefixSize+off-r.boundary)
+		return r.active.ReadAt(p, r.start+off-r.boundary)
 	}
 	if remaining := r.boundary - off; int64(len(p)) > remaining {
 		n, err := r.previous.ReadAt(p[:remaining], off)
 		if err != nil {
 			return n, err
 		}
-		m, err := r.active.ReadAt(p[n:], prefixSize)
+		m, err := r.active.ReadAt(p[n:], r.start)
 		return n + m, err
 	}
 	return r.previous.ReadAt(p, off)

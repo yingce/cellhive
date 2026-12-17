@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -59,7 +60,8 @@ func TestSessionRecoveryProcesses(t *testing.T) {
 		return "Bearer " + token
 	}
 	adminToken := func() string { return mint(creds.Admin, "token/admin", "admin", "") }
-	bindingToken := func(name string) string { return mint(creds.Binding, "token/scope", "binding", name) }
+	registeredKV := map[string]control.Resource{}
+	bindingToken := func(name string) string { return mint(creds.Binding, "token/scope", "binding", registeredKV[name].ID) }
 	fs, err := bucket.NewFSBucket(filepath.Join(root, "bucket"))
 	if err != nil {
 		t.Fatal(err)
@@ -152,7 +154,12 @@ func TestSessionRecoveryProcesses(t *testing.T) {
 		for time.Now().Before(deadline) {
 			code, _, err := call(a.rest, "GET", "/readyz", "", "", nil)
 			if err == nil && code == 200 {
-				return
+				// REST readiness can precede the separate admin listener.
+				// Wait for TCP only. Never retry the control request itself.
+				if conn, err := net.DialTimeout("tcp", a.admin, 200*time.Millisecond); err == nil {
+					conn.Close()
+					return
+				}
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
@@ -180,6 +187,11 @@ func TestSessionRecoveryProcesses(t *testing.T) {
 		if err != nil || code != 200 {
 			t.Fatalf("register %s: %d %s %v", name, code, data, err)
 		}
+		var r control.Resource
+		if err := json.Unmarshal(data, &r); err != nil || r.ID == "" || r.Scope == "" {
+			t.Fatalf("registration: %s %v", data, err)
+		}
+		registeredKV[name] = r
 	}
 	put := func(a *agent, name, key, value string) {
 		code, data, err := call(a.rest, "POST", "/v1/kv/put?ns=sessiontest&key="+key, "Authorization", bindingToken(name), []byte(value))
@@ -213,7 +225,7 @@ func TestSessionRecoveryProcesses(t *testing.T) {
 	// Preserve the baseline; subsequent business objects are removed below.
 	snapshots := map[string]map[string][]byte{}
 	for _, name := range []string{"ka", "kb"} {
-		prefix := "cells/sessiontest/__kv__/" + name + "/ltx/"
+		prefix := "cells/" + registeredKV[name].Scope + "/ltx/"
 		snapshots[prefix] = map[string][]byte{}
 		keys, err := b.List(context.Background(), prefix)
 		if err != nil || len(keys) == 0 {
@@ -293,21 +305,17 @@ func TestSessionRecoveryProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	start(a, "a-new")
-	// B is offline; A must expose recovery but cannot serve application traffic.
-	deadline := time.Now().Add(5 * time.Second)
-	seen := false
-	for time.Now().Before(deadline) {
-		code, _, err := call(a.rest, "GET", "/readyz", "", "", nil)
-		if err == nil && code == 503 {
-			seen = true
-			break
+	// The missing follower must block the affected key even though A is ready.
+	assertUnavailable := func() {
+		t.Helper()
+		ready(a)
+		code, body, err := call(a.rest, "GET", "/v1/kv/get?ns=sessiontest&key=key0", "Authorization", bindingToken("ka"), nil)
+		if err != nil || code < 500 {
+			t.Fatalf("missing follower should block ka: %d %q %v", code, body, err)
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
-	if !seen {
-		t.Fatal("A did not enter recovery-only startup")
-	}
-	// Interrupt startup recovery itself, then restart A once more.
+	assertUnavailable()
+	// Interrupt recovery and verify that no partial read was published.
 	stop(a)
 	rec, _, err := nodelog.New(b, "a").Get(context.Background(), "a", "a-old")
 	if err != nil || rec.Status == nodelog.StatusSealed {
@@ -321,7 +329,7 @@ func TestSessionRecoveryProcesses(t *testing.T) {
 	empty := &agent{node: "b", dir: filepath.Join(root, "b-empty")}
 	t.Cleanup(func() { stop(empty) })
 	start(empty, "b-empty")
-	deadline = time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	published := false
 	for time.Now().Before(deadline) {
 		l, lerr := lease.NewManager(b, "observer", "observer", "", "", time.Second).Get(context.Background(), "b")
@@ -335,10 +343,7 @@ func TestSessionRecoveryProcesses(t *testing.T) {
 		d, _ := os.ReadFile(empty.log)
 		t.Fatalf("empty B failed to publish replacement identity: %s", d)
 	}
-	code, _, err := call(a.rest, "GET", "/readyz", "", "", nil)
-	if err != nil || code != 503 {
-		t.Fatalf("A accepted replacement empty disk: %d %v", code, err)
-	}
+	assertUnavailable()
 	rec, _, err = nodelog.New(b, "a").Get(context.Background(), "a", "a-old")
 	if err != nil || rec.Status == nodelog.StatusSealed {
 		t.Fatalf("empty replacement sealed missing data: %+v %v", rec, err)
@@ -370,15 +375,26 @@ func TestSessionRecoveryProcesses(t *testing.T) {
 		}
 	}
 	for _, v := range []*agent{a, c} {
-		rec, _, err := nodelog.New(b, v.node).Get(context.Background(), v.node, v.node+"-old")
-		if err != nil || rec.Status != nodelog.StatusSealed || len(rec.CoveredSeq) == 0 {
-			t.Fatalf("old session not durably covered: %+v %v", rec, err)
+		// Background discovery runs independently every 30 seconds.
+		deadline := time.Now().Add(70 * time.Second)
+		for {
+			rec, _, err := nodelog.New(b, v.node).Get(context.Background(), v.node, v.node+"-old")
+			if err == nil && rec.Status == nodelog.StatusSealed && len(rec.CoveredSeq) > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("old session not durably covered: %+v %v", rec, err)
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
 	}
 	t.Log("PASS: both addresses changed; interrupted recovery restarted; empty replacement disk refused; original follower disk restored; 80 acknowledged values restored; stale pinned control registrations restored; both old sessions sealed")
 	// Pause the actual owner beyond its published lease, let its peer recover
 	// and take over, then resume it. Its late renewal must not resurrect it.
-	scope := cell.Scope{Namespace: "sessiontest", Class: "__kv__", ID: "ka"}
+	scope, err := cell.ParseScope(registeredKV["ka"].Scope)
+	if err != nil {
+		t.Fatal(err)
+	}
 	raw, _, err := b.Get(context.Background(), owner.Key(scope))
 	if err != nil {
 		t.Fatal(err)
@@ -441,7 +457,7 @@ func TestSessionRecoveryProcesses(t *testing.T) {
 	// epoch's payload must still exist after the takeover and restart.
 	keptEpochs := 0
 	for epoch := uint64(1); epoch < current.Epoch; epoch++ {
-		prefix := fmt.Sprintf("cells/sessiontest/__kv__/ka/ltx/e%d/", epoch)
+		prefix := fmt.Sprintf("cells/%s/ltx/e%d/", scope.String(), epoch)
 		keys, lerr := b.List(context.Background(), prefix)
 		if lerr != nil {
 			t.Fatal(lerr)

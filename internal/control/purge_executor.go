@@ -10,13 +10,19 @@ import (
 // Commit must establish current control ownership and return only after remote
 // durability covers write.
 type PurgeExecutor struct {
-	Store     *Store
-	Holder    string
-	Commit    func(context.Context, func() error) error
-	Hook      PurgeHook
-	active    map[string]Purge
-	fullBatch bool
+	Store  *Store
+	Holder string
+	Commit func(context.Context, func() error) error
+	Hook   PurgeHook
+	// StandbyErr is the exact error for a verified live owner on another node.
+	StandbyErr error
+	active     map[string]Purge
+	fullBatch  bool
 }
+
+type idlePurgeStandby struct{ error }
+
+func (s idlePurgeStandby) Unwrap() error { return s.error }
 
 func (e *PurgeExecutor) Pass(ctx context.Context) error {
 	if e.Store == nil || e.Holder == "" || e.Commit == nil || e.Hook == nil {
@@ -25,6 +31,9 @@ func (e *PurgeExecutor) Pass(ctx context.Context) error {
 	// Do not even read a possibly stale local control cell before authority has
 	// been established. The production adapter must check node AND session.
 	if err := e.Commit(ctx, func() error { return nil }); err != nil {
+		if len(e.active) == 0 && err == e.StandbyErr {
+			return idlePurgeStandby{err}
+		}
 		return err
 	}
 	const limit = 20

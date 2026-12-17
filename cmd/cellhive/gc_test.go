@@ -17,3 +17,17 @@ func TestGCScopeRequiresSafeOrDryRun(t *testing.T) {
 		t.Fatal("gc scope without --safe/--dry-run succeeded")
 	}
 }
+
+func TestRetiredCronDefaultPreview(t *testing.T) {
+	adminTestServer(t, http.MethodPost, "/v1/control/gc/retired-cron", nil, map[string]string{"scope": "gone/__cron__/timer", "apply": ""})
+	if err := dispatch([]string{"gc", "retired-cron", "gone/__cron__/timer"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetiredCronResolve(t *testing.T) {
+	adminTestServer(t, http.MethodPost, "/v1/control/gc/retired-cron", nil, map[string]string{"scope": "gone/__cron__/timer", "apply": "", "resolve": "op"})
+	if err := dispatch([]string{"gc", "retired-cron", "gone/__cron__/timer", "--resolve", "op"}); err != nil {
+		t.Fatal(err)
+	}
+}

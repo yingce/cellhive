@@ -126,10 +126,10 @@ type Manager struct {
 	// expiry semantics (tests/DO only).
 	LeaseView LeaseView
 
-	// BeforeTakeover must durably recover the expired predecessor session before
+	// BeforeTakeover must durably recover the scope of the expired predecessor before
 	// its owner record is replaced. Nil is only safe for roles with no fleet
 	// acknowledgement path.
-	BeforeTakeover func(context.Context, cell.Owner) error
+	BeforeTakeover func(context.Context, cell.Scope, cell.Owner) error
 	// BeforeRelease must not reenter same-scope Claim/Release or wait for
 	// admitted requests that might claim. It runs under the per-scope transition
 	// lock while ownership is still valid, immediately before the
@@ -480,7 +480,7 @@ func (m *Manager) claimLocked(ctx context.Context, s cell.Scope, now time.Time, 
 	// A released lineage retains the epoch but has no predecessor session log.
 	// Recovery of an empty tuple would query node-logs//.json on S3.
 	if takeover && (cur.Node != "" || cur.Session != "") && m.BeforeTakeover != nil {
-		if err := m.BeforeTakeover(ctx, cur); err != nil {
+		if err := m.BeforeTakeover(ctx, s, cur); err != nil {
 			m.takeoverFailed.Add(1)
 			return cur, err
 		}

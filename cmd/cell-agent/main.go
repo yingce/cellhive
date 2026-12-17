@@ -299,8 +299,8 @@ func main() {
 	takeoverRecovery := recovery.New(rep, peer.NewHTTPTransport(cfg.TokenPeer, nil))
 	takeoverRecovery.Lease = lm
 	takeoverRecovery.LocalInstanceLocked = true
-	om.BeforeTakeover = func(tctx context.Context, predecessor cell.Owner) error {
-		_, err := takeoverRecovery.Recover(tctx, nodeLog, predecessor.Node, predecessor.Session)
+	om.BeforeTakeover = func(tctx context.Context, scope cell.Scope, predecessor cell.Owner) error {
+		_, err := takeoverRecovery.RecoverScope(tctx, nodeLog, predecessor.Node, predecessor.Session, scope)
 		return err
 	}
 	recoveryServer := server.New(server.Deps{Cfg: cfg, Lease: lm, Spool: spool, Log: log})
@@ -314,7 +314,7 @@ func main() {
 		log.Error("publish recovery address", "err", err)
 		os.Exit(1)
 	}
-	if err := takeoverRecovery.RecoverLocal(ctx, nodeLog, cfg.NodeID, cfg.SessionID, log); err != nil {
+	if err := recovery.CheckFreshSession(ctx, nodeLog, cfg.NodeID, cfg.SessionID); err != nil {
 		log.Error("startup recovery stopped", "err", err)
 		if ctx.Err() == nil {
 			os.Exit(1)
@@ -527,8 +527,7 @@ func main() {
 		return rep.DurableWatermarkChain(hctx, sc, 0)
 	}
 	if nativeCapture {
-		// Startup has already completed BOTH startupUploads.ReplaySpool and
-		// takeoverRecovery.RecoverLocal above. Claim/BeforeTakeover recovers
+		// Startup has replayed the local upload spool. Claim/BeforeTakeover recovers
 		// predecessor followers; this per-open flush covers accepted live spool
 		// entries before an old local image can be replaced.
 		store.NativeSchema = true

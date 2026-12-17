@@ -57,6 +57,8 @@ type Owner struct {
 	Retired       bool   `json:"retired,omitempty"`
 	RetirementJob string `json:"retirement_job,omitempty"`
 	RetiredEpoch  uint64 `json:"retired_epoch,omitempty"`
+	// Invalidates a delayed legacy Cron retirement CAS without changing ownership.
+	CronBackfillCancel string `json:"cron_backfill_cancel,omitempty"`
 	// A committed PITR projection is carried across owner transitions.
 	PITR PITRPublication `json:"pitr,omitempty,omitzero"`
 }

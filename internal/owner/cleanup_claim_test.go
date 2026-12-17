@@ -70,7 +70,7 @@ func TestCleanupClaimAuthorityAndRecovery(t *testing.T) {
 			}
 			sentinel := errors.New("injected failure")
 			recovered, resets, validated := 0, 0, 0
-			m.BeforeTakeover = func(context.Context, cell.Owner) error {
+			m.BeforeTakeover = func(context.Context, cell.Scope, cell.Owner) error {
 				recovered++
 				if mode == "recover-fail" {
 					return sentinel

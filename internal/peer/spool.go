@@ -91,6 +91,7 @@ type sessionTailCursor struct {
 }
 
 type sessionLog struct {
+	index          *sealedIndex
 	reclaimPending bool
 	prefix         logPrefix
 	id             string
@@ -322,10 +323,21 @@ func scanOpenSessionState(f *os.File) (uint64, int64, error) {
 		return 0, 0, err
 	}
 	last := p.seq
+	start := size
 	r := bufio.NewReader(f)
 	for {
+		if gap, saved := p.lookup(last); gap.last != 0 {
+			if gap.first != last+1 || gap.begin != p.offset+size-start+saved {
+				return 0, 0, fmt.Errorf("spool: misplaced coverage after %d", last)
+			}
+			last = gap.last
+			continue
+		}
 		var hdr [12]byte
 		if _, err := io.ReadFull(r, hdr[:]); errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if len(p.ranges) > 0 && last < p.ranges[len(p.ranges)-1].last {
+				return 0, 0, fmt.Errorf("spool: truncated before coverage")
+			}
 			return last, size, nil
 		} else if err != nil {
 			return 0, 0, err
@@ -336,6 +348,9 @@ func scanOpenSessionState(f *os.File) (uint64, int64, error) {
 			return 0, 0, fmt.Errorf("spool: invalid session sequence at %d", last)
 		}
 		if _, err := io.CopyN(io.Discard, r, int64(n)-8); errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if len(p.ranges) > 0 && last < p.ranges[len(p.ranges)-1].last {
+				return 0, 0, fmt.Errorf("spool: truncated before coverage")
+			}
 			return last, size, nil
 		} else if err != nil {
 			return 0, 0, err
@@ -574,7 +589,7 @@ func (s *Spool) TailScopePage(session, scope string, after, final uint64, offset
 		return nil, after, offset, err
 	}
 	defer f.Close()
-	p, start, err := logStart(f)
+	p, start, err := f.start()
 	if err != nil {
 		return nil, after, offset, err
 	}
@@ -584,13 +599,34 @@ func (s *Spool) TailScopePage(session, scope string, after, final uint64, offset
 	if offset < p.offset {
 		return nil, after, offset, fmt.Errorf("spool: stale scope offset")
 	}
-	if _, err := f.Seek(start+(offset-p.offset), io.SeekStart); err != nil {
+	idx, err := s.indexForSeal(s.sessionDir(session), f, p, start, final)
+	if err != nil {
+		return nil, after, offset, err
+	}
+	if idx != nil && idx.scopes != nil {
+		return idx.page(f, scope, after, p.offset-start, maxRecords, maxBytes)
+	}
+	gap, saved := p.lookup(after)
+	if gap.last != 0 {
+		if offset < gap.begin || offset >= gap.end {
+			return nil, after, offset, fmt.Errorf("spool: invalid covered cursor")
+		}
+		return nil, min(final, gap.last), gap.end, nil
+	}
+	if _, err := f.Seek(start+(offset-p.offset)-saved, io.SeekStart); err != nil {
 		return nil, after, offset, err
 	}
 	r := bufio.NewReader(f)
 	out := make([]SessionFragment, 0)
 	next, nextOffset, used := after, offset, 0
 	for next < final && (maxRecords <= 0 || int(next-after) < maxRecords) {
+		if gap, _ := p.lookup(next); gap.last != 0 {
+			if gap.begin != nextOffset {
+				return nil, next, nextOffset, fmt.Errorf("spool: misplaced scope coverage")
+			}
+			next, nextOffset = min(final, gap.last), gap.end
+			continue
+		}
 		var hdr [12]byte
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
 			return nil, next, nextOffset, fmt.Errorf("spool: incomplete scope tail at %d: %w", next, err)
@@ -647,6 +683,10 @@ func (s *Spool) TailOpenPage(session string, after, final uint64, maxFragments, 
 	out := fragments[:0]
 	for _, fragment := range fragments {
 		if fragment.Sequence > final {
+			if fragment.BucketCovered && after < final {
+				fragment.Sequence = final
+				out = append(out, fragment)
+			}
 			break
 		}
 		out = append(out, fragment)
@@ -684,10 +724,11 @@ func (s *Spool) tailPage(session string, after uint64, maxFragments, maxBytes in
 	}
 	cached, _ := s.sessionLogs.LoadOrStore(dir, &sessionLog{})
 	state := cached.(*sessionLog)
-	p, offset, err := logStart(f)
+	p, offset, err := f.start()
 	if err != nil {
 		return nil, err
 	}
+	start := offset
 	sequence := p.seq
 	if sealed != nil && sequence > final {
 		return nil, fmt.Errorf("spool: prefix checkpoint above seal")
@@ -715,6 +756,22 @@ func (s *Spool) tailPage(session string, after uint64, maxFragments, maxBytes in
 	out := make([]SessionFragment, 0)
 	bytes := 0
 	for sealed == nil || sequence < final {
+		if gap, saved := p.lookup(sequence); gap.last != 0 {
+			if gap.first != sequence+1 || gap.begin != p.offset+offset-start+saved || sealed != nil && gap.last > final {
+				return nil, fmt.Errorf("spool: invalid tail coverage")
+			}
+			if gap.last > after {
+				if len(out) > 0 {
+					saveCursor()
+					return out, nil
+				}
+				returnedSequence, returnedOffset = gap.last, offset
+				saveCursor()
+				return []SessionFragment{{Sequence: gap.last, BucketCovered: true}}, nil
+			}
+			sequence = gap.last
+			continue
+		}
 		if maxFragments > 0 && len(out) >= maxFragments {
 			saveCursor()
 			return out, nil
@@ -786,9 +843,9 @@ func (s *Spool) Reclaim(session string) error {
 			return err
 		}
 	}
-	if state.prefix.rolled || state.reclaimPending && state.size > prefixSize {
-		// The coordinator has checkpointed upload. Keep the previous file
-		// until bucket proof also shows its frames are actually restorable.
+	if state.prefix.rolled || len(state.prefix.ranges) > 0 || state.reclaimPending && state.size > prefixSize {
+		// The coordinator has checkpointed upload. Retain sparse or rolled logs
+		// until bucket proof also covers the remaining frames.
 		path := filepath.Join(dir, reclaimPendingName)
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
 		if err != nil {
