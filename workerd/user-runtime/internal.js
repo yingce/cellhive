@@ -457,7 +457,7 @@ async function loadWorkflowWorker(env, ctx, body) {
   const workerCode = {
     compatibilityDate: body.compat_date || spec.compat_date || "2026-06-15",
     compatibilityFlags: [...new Set([...(body.compat_flags || spec.compat_flags || []).filter(f => f !== "no_nodejs_als"), "nodejs_als"])],
-    limits: workerLimits(body.limits || spec.limits),
+    limits: workerLimits(body.limits || spec.limits, env.CH_POOL_MODE === "1"),
     mainModule: "entry.js",
     modules: {
       "entry.js": `export * from "workflow-wrapper.js"; export { CellHiveLifecycle } from "__cellhive-lifecycle.js";`,
@@ -530,7 +530,7 @@ async function loadWorker(env, ctx, body, cron = false) {
   const workerCode = {
     compatibilityDate: body.compat_date || spec.compat_date || "2026-06-15",
     compatibilityFlags: [...new Set([...(body.compat_flags || spec.compat_flags || []).filter(f=>f!=="no_nodejs_als"), "nodejs_als"])],
-    limits: workerLimits(body.limits || spec.limits),
+    limits: workerLimits(body.limits || spec.limits, env.CH_POOL_MODE === "1"),
     mainModule: "entry.js",
     modules: {
       "entry.js": cron ? `

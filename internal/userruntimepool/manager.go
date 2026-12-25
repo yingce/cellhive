@@ -2,6 +2,7 @@ package userruntimepool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -76,6 +77,7 @@ func NewManager(parent context.Context, bin, dir string, cfg userruntime.Config,
 		s.Close(context.Background())
 		return nil, err
 	}
+	m.ensureShared()
 	go m.control()
 	return m, nil
 }
@@ -97,11 +99,7 @@ func (m *Manager) Acquire(ctx context.Context, key workerdpool.FunctionKey) (wor
 	if err := ctx.Err(); err != nil {
 		return workerdpool.Slot{}, err
 	}
-	if !m.Supervisor.Pool.HasIdleShared() && m.Supervisor.Pool.HasCapacity() {
-		if _, err := m.Supervisor.Start(m.ctx, workerdpool.FunctionKey{}, time.Now()); err != nil {
-			return workerdpool.Slot{}, err
-		}
-	}
+	// A concurrent recovery may already have started a usable child.
 	if slot, ok := m.Supervisor.Pool.Select(key, time.Now()); ok {
 		return slot, nil
 	}
@@ -112,6 +110,30 @@ func (m *Manager) Acquire(ctx context.Context, key workerdpool.FunctionKey) (wor
 		return slot, nil
 	}
 	return workerdpool.Slot{}, workerdpool.ErrCapacity
+}
+
+// Keep one spare in pools with room for a shared pair and a dedicated
+// generation. Smaller pools keep their last slot for on-demand isolation.
+// Also rebuild the last shared process without waiting for external traffic:
+// a Pod removed from Endpoints cannot depend on traffic for recovery.
+func (m *Manager) ensureShared() {
+	m.launchShared.Lock()
+	defer m.launchShared.Unlock()
+	s := m.Supervisor
+	want := 1
+	if s.Pool.Config.MaxSlots >= 3 {
+		want = 2
+	}
+	for _, slot := range s.Pool.Slots() {
+		if slot.Mode == workerdpool.Shared && !slot.Draining {
+			want--
+		}
+	}
+	if want > 0 && s.Pool.HasCapacity() && m.ctx.Err() == nil {
+		if _, err := s.Start(m.ctx, workerdpool.FunctionKey{}, time.Now()); err != nil && m.ctx.Err() == nil && !errors.Is(err, workerdpool.ErrCapacity) {
+			log.Printf("shared workerd start failed: %v", err)
+		}
+	}
 }
 
 func (m *Manager) keyLaunch(key workerdpool.FunctionKey) *sync.Mutex {
@@ -156,6 +178,9 @@ func (m *Manager) control() {
 func (m *Manager) reconcile() {
 	if r, err := (workerdpool.ResourceReader{}).Read(); err == nil {
 		m.Supervisor.Pool.UpdateResources(r)
+	}
+	if !m.Supervisor.Pool.HasReadyShared() {
+		m.ensureShared()
 	}
 	now := time.Now()
 	m.mu.Lock()
@@ -202,10 +227,8 @@ func (m *Manager) reconcile() {
 		}
 		if mode == workerdpool.Shared {
 			for _, slot := range slots {
-				if slot.Mode == workerdpool.Dedicated && slot.Key == key && slot.Inflight == 0 {
-					ctx, cancel := context.WithTimeout(m.ctx, poolDrainGrace)
-					m.Supervisor.Stop(ctx, slot.ID, slot.Generation)
-					cancel()
+				if slot.Mode == workerdpool.Dedicated && !slot.Draining && slot.Key == key && slot.Inflight == 0 {
+					m.retireIdle(slot)
 				}
 			}
 		}
@@ -213,16 +236,37 @@ func (m *Manager) reconcile() {
 	// Budget shrink evicts idle generations only; active requests remain valid.
 	slots := m.Supervisor.Pool.Slots()
 	target := m.Supervisor.Pool.TargetSlots()
+	// A draining generation still counts for launch admission, but it will
+	// exit on its own. Never evict its replacement to satisfy a shrink.
+	live := 0
 	for _, slot := range slots {
-		if len(m.Supervisor.Pool.Slots()) <= target {
-			break
-		}
-		if slot.Inflight == 0 {
-			ctx, cancel := context.WithTimeout(m.ctx, poolDrainGrace)
-			m.Supervisor.Stop(ctx, slot.ID, slot.Generation)
-			cancel()
+		if !slot.Draining {
+			live++
 		}
 	}
+	for _, slot := range slots {
+		if live <= target {
+			break
+		}
+		if m.retireIdle(slot) {
+			live--
+		}
+	}
+	m.ensureShared()
+}
+
+// Stop includes a grace period for background work. Close admission before
+// starting that wait so the control loop can still replace a failed peer.
+func (m *Manager) retireIdle(slot workerdpool.Slot) bool {
+	if !m.Supervisor.Pool.DrainIdle(slot.ID, slot.Generation) {
+		return false
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(m.ctx, poolDrainGrace)
+		defer cancel()
+		m.Supervisor.Stop(ctx, slot.ID, slot.Generation)
+	}()
+	return true
 }
 
 func (m *Manager) Close(ctx context.Context) error {
@@ -245,10 +289,5 @@ func (m *Manager) Ready() bool {
 	if closed || m.Supervisor == nil {
 		return false
 	}
-	for _, slot := range m.Supervisor.Pool.Slots() {
-		if slot.Ready && !slot.Draining {
-			return true
-		}
-	}
-	return false
+	return m.Supervisor.Pool.HasReadyShared()
 }

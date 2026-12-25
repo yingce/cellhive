@@ -36,7 +36,7 @@ Wrangler 的并发静态资源上传逐文件记录收据。发布 Worker 时校
 | 绑定 | `vars` `secrets`(声明) `kv_namespaces` `d1_databases` `r2_buckets` `queues.producers/consumers` `workflows` `services` `durable_objects.bindings` `ai` `hyperdrive` `assets` `triggers.crons` | ✅ 映射到 binding/cell（hyperdrive：origin URL 存为注册资源（信封加密），`id` 按资源名解析；平台不池化，ADR-125/129；service 的 `service` 可为 `ns/worker`，跨 ns 由目标侧 `service-acl` 授权，ADR-144）|
 | DO 生命周期 | 新 `exports`（声明式）+ 旧 `migrations`（命令式） | ✅ `created`/`sqlite`（及 `new_classes`/`new_sqlite_classes`）、`renamed_classes`、`deleted_classes`、同 worker `transferred_classes {from,to}`；**拒绝**带 `script_name` 的跨 worker transfer |
 | 路由 | `workers_dev` `route`/`routes` `custom_domain` `preview_urls` | `workers_dev` → `<ns>.<domain>/<worker>/`；自定义域/routes 可选映射到 Traefik host 路由（由 user-runtime 解析 ns/worker），否则拒绝；`preview_urls` 拒绝 |
-| 观测/限制 | `observability` `logpush` `limits` `tail_consumers` | `limits.cpu_ms` 与 `limits.subrequests` 接受正整数并保存在版本；`cpu_ms` 当前不执行 CPU 限额（ADR-213）。其余字段部分映射或拒绝 |
+| 观测/限制 | `observability` `logpush` `limits` `tail_consumers` | `limits.cpu_ms` 与 `limits.subrequests` 接受正整数并保存在版本；`cpu_ms` 由 adaptive user-runtime 传给支持该限额的 cellhive-workerd，stock workerd 不保证执行。其余字段部分映射或拒绝 |
 | 环境 | `env.<name>` | 每环境独立 app/namespace |
 | 自动 provisioning | Wrangler 部署时查找、继承或创建资源 | CellHive 原生部署要求资源已登记。D1 省略 `database_id` 时可用 `database_name` 查已有库。原版 Wrangler 可能在上传前另发资源创建请求，兼容上传入口也会登记随 Worker 声明的 Workflow |
 | Images | `images.binding` | 支持 Go user-runtime 的图片变换、叠图、文字和 CellHive 托管。详见 [Bindings](bindings.md) |

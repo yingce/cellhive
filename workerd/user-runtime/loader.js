@@ -667,14 +667,14 @@ function workerPlan(env, version, source, spec) {
     directWorkerCode: directFetch ? {
       compatibilityDate: version.compat_date || "2026-06-15",
       compatibilityFlags,
-      limits: workerLimits(version.limits),
+      limits: workerLimits(version.limits, env.CH_POOL_MODE === "1"),
       mainModule: "tenant.js",
       modules,
     } : null,
     workerCode: {
       compatibilityDate: version.compat_date || "2026-06-15",
       compatibilityFlags: [...new Set([...compatibilityFlags.filter(f=>f!=="no_nodejs_als"), "nodejs_als"])],
-      limits: workerLimits(version.limits),
+      limits: workerLimits(version.limits, env.CH_POOL_MODE === "1"),
       mainModule: "wrapper.js",
       modules: {
         "wrapper.js": platformConsts(spec, tailKey) + env.WRAPPER_SRC,

@@ -50,11 +50,18 @@ type Slot struct {
 	LastUsed         time.Time
 	ActiveSSE        int
 	ActiveWebSockets int
+	rssEstimate      int64
+	// At most one candidate per busy interval. Never infer a culprit
+	// from the last arrival in a multiplexed child.
+	soleKey  FunctionKey
+	suspect  bool
+	probeKey FunctionKey
 }
 
 type functionState struct {
-	mode      Mode
-	hot, cold int
+	mode         Mode
+	hot, cold    int
+	isolateUntil time.Time
 }
 
 // maxFunctionStates bounds the per-function promotion state. Keys include the
@@ -70,7 +77,6 @@ type Pool struct {
 	states           map[FunctionKey]*functionState
 	nextID           int
 	nextGeneration   uint64
-	slotEstimate     int64
 	resources        Resources
 }
 
@@ -96,18 +102,26 @@ func (p *Pool) init() {
 	if p.Config.DemoteSamples <= 0 {
 		p.Config.DemoteSamples = 5
 	}
-	if p.slotEstimate <= 0 {
-		p.slotEstimate = 96 << 20
+}
+
+// ObserveSlot retains each process's own high-water estimate until it exits.
+// A delayed sample for a reaped generation cannot constrain its replacement.
+func (p *Pool) ObserveSlot(id string, generation uint64, bytes int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if s := p.slots[id]; s != nil && s.Generation == generation && bytes > s.rssEstimate {
+		s.rssEstimate = bytes
 	}
 }
 
-func (p *Pool) ObserveSlot(bytes int64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.init()
-	if bytes > p.slotEstimate {
-		p.slotEstimate = bytes
+func (p *Pool) slotEstimate() int64 {
+	estimate := int64(96 << 20)
+	for _, s := range p.slots {
+		if s.rssEstimate > estimate {
+			estimate = s.rssEstimate
+		}
 	}
+	return estimate
 }
 
 func (p *Pool) TargetSlots() int {
@@ -125,7 +139,7 @@ func (p *Pool) targetSlots() int {
 	if budget <= 0 {
 		return 0
 	}
-	n := int(budget / p.slotEstimate)
+	n := int(budget / p.slotEstimate())
 	if n > p.Config.MaxSlots {
 		n = p.Config.MaxSlots
 	}
@@ -133,6 +147,40 @@ func (p *Pool) targetSlots() int {
 		n = 0
 	}
 	return n
+}
+
+// DrainIdle rechecks the lease and shared capacity under the admission
+// lock. A draining child consumes launch capacity but is already leaving.
+// Keep an existing pair while measured usage fits, even when the largest
+// child's RSS would prevent launching a second copy of it today.
+func (p *Pool) DrainIdle(id string, generation uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.slots[id]
+	if s == nil || s.Generation != generation || !s.Ready || s.Draining || s.Inflight != 0 {
+		return false
+	}
+	if s.Mode == Shared {
+		healthy := 0
+		for _, peer := range p.slots {
+			if peer != s && peer.readyShared() {
+				healthy++
+			}
+		}
+		if healthy == 0 {
+			return false
+		}
+		budget := int64(float64(p.MemoryLimitBytes)*p.Config.MemoryUtilization) - p.Config.SupervisorReserveBytes
+		if healthy == 1 && s.readyShared() && (p.MemoryLimitBytes <= 0 || (p.resources.MemoryCurrent > 0 && p.resources.MemoryCurrent <= budget)) {
+			return false
+		}
+	}
+	s.Draining = true
+	return true
+}
+
+func (s *Slot) readyShared() bool {
+	return s.Mode == Shared && s.Ready && !s.Draining && !s.suspect
 }
 
 func (p *Pool) UpdateResources(r Resources) {
@@ -155,7 +203,7 @@ func (p *Pool) ReserveSlot(key FunctionKey, mode Mode, now time.Time) (Slot, err
 	}
 	if p.MemoryLimitBytes > 0 && p.resources.MemoryCurrent > 0 {
 		budget := int64(float64(p.MemoryLimitBytes) * p.Config.MemoryUtilization)
-		if p.resources.MemoryCurrent > budget-p.slotEstimate-p.Config.SupervisorReserveBytes {
+		if p.resources.MemoryCurrent > budget-p.slotEstimate()-p.Config.SupervisorReserveBytes {
 			return Slot{}, ErrCapacity
 		}
 	}
@@ -183,6 +231,7 @@ func (p *Pool) Acquire(id string, g uint64, now time.Time) bool {
 	if s == nil || s.Generation != g || !s.Ready || s.Draining {
 		return false
 	}
+	s.soleKey = FunctionKey{} // unkeyed admission
 	s.Inflight++
 	s.Busy = true
 	s.LastUsed = now
@@ -197,6 +246,10 @@ func (p *Pool) Release(id string, g uint64, now time.Time) bool {
 	}
 	s.Inflight--
 	s.Busy = s.Inflight > 0
+	if !s.Busy {
+		s.soleKey = FunctionKey{}
+		s.probeKey = FunctionKey{}
+	}
 	s.LastUsed = now
 	return true
 }
@@ -248,11 +301,67 @@ func (p *Pool) Drain(id string, g uint64) bool {
 	s.Draining = true
 	return true
 }
+
+// probeResult records the first missed probe immediately. A later success
+// restores preference, but can never resurrect a drained generation.
+func (p *Pool) probeResult(id string, generation uint64, misses, threshold int, now time.Time) FunctionKey {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.slots[id]
+	if s == nil || s.Generation != generation || s.Draining {
+		return FunctionKey{}
+	}
+	s.suspect = misses > 0
+	if misses == 1 {
+		s.probeKey = s.soleKey
+	}
+	if misses < threshold {
+		return FunctionKey{}
+	}
+	s.Draining = true
+	if k := s.probeKey; k.Worker != "" && k.Version > 0 && k == s.soleKey && s.Inflight > 0 {
+		state := p.state(k)
+		state.mode = Dedicated
+		state.isolateUntil = now.Add(time.Minute)
+		state.cold = 0
+		return k
+	}
+	return FunctionKey{}
+}
+
+// HasReadyShared reports general admission capacity. A pinned child cannot
+// handle unrelated versions even if its own health check succeeds.
+func (p *Pool) HasReadyShared() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, s := range p.slots {
+		if s.readyShared() {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Pool) CanStop(id string, g uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.slots[id]
 	return s != nil && s.Generation == g && s.Inflight == 0
+}
+
+func (s *Slot) preferredTo(other *Slot, score, rank uint64) bool {
+	// A single missed probe on a dedicated process must not move its
+	// workload onto the shared pair. Prefer health within the same mode.
+	if s.Mode != other.Mode {
+		return s.Mode == Dedicated
+	}
+	if s.suspect != other.suspect {
+		return !s.suspect
+	}
+	if s.Inflight != other.Inflight {
+		return s.Inflight < other.Inflight
+	}
+	return score > rank
 }
 
 // Select acquires a lease while holding the same lock as drain/admission.
@@ -271,13 +380,18 @@ func (p *Pool) Select(key FunctionKey, now time.Time) (Slot, bool) {
 		h := fnv.New64a()
 		h.Write([]byte(key.Namespace + "/" + key.Worker + "\x00" + s.ID))
 		score := h.Sum64()
-		if selected == nil || s.Mode > selected.Mode || (s.Mode == selected.Mode && (s.Inflight < selected.Inflight || (s.Inflight == selected.Inflight && score > rank))) {
+		if selected == nil || s.preferredTo(selected, score, rank) {
 			selected = s
 			rank = score
 		}
 	}
 	if selected == nil {
 		return Slot{}, false
+	}
+	if selected.Inflight == 0 {
+		selected.soleKey = key
+	} else if selected.soleKey != key {
+		selected.soleKey = FunctionKey{}
 	}
 	selected.Inflight++
 	selected.Busy = true
@@ -289,6 +403,30 @@ func (p *Pool) ObserveFunction(key FunctionKey, hot bool) Mode {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.init()
+	s := p.state(key)
+	if time.Now().Before(s.isolateUntil) {
+		return Dedicated
+	}
+	if hot {
+		s.hot++
+		s.cold = 0
+		if s.mode == Shared && s.hot >= p.Config.PromoteSamples {
+			s.mode = Dedicated
+			s.hot = 0
+		}
+	} else {
+		s.cold++
+		s.hot = 0
+		if s.mode == Dedicated && s.cold >= p.Config.DemoteSamples {
+			s.mode = Shared
+			s.cold = 0
+		}
+	}
+	return s.mode
+}
+
+// state requires p.mu.
+func (p *Pool) state(key FunctionKey) *functionState {
 	s := p.states[key]
 	if s == nil {
 		if len(p.states) >= maxFunctionStates {
@@ -308,23 +446,9 @@ func (p *Pool) ObserveFunction(key FunctionKey, hot bool) Mode {
 		s = &functionState{}
 		p.states[key] = s
 	}
-	if hot {
-		s.hot++
-		s.cold = 0
-		if s.mode == Shared && s.hot >= p.Config.PromoteSamples {
-			s.mode = Dedicated
-			s.hot = 0
-		}
-	} else {
-		s.cold++
-		s.hot = 0
-		if s.mode == Dedicated && s.cold >= p.Config.DemoteSamples {
-			s.mode = Shared
-			s.cold = 0
-		}
-	}
-	return s.mode
+	return s
 }
+
 func (p *Pool) Mode(key FunctionKey) Mode {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -343,23 +467,9 @@ func (p *Pool) Finish(id string, generation uint64) bool {
 		return false
 	}
 	delete(p.slots, id)
-	if len(p.slots) == 0 {
-		p.slotEstimate = 96 << 20
-	}
 	return true
 }
 
-func (p *Pool) HasIdleShared() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.init()
-	for _, s := range p.slots {
-		if s.Mode == Shared && s.Ready && !s.Draining && s.Inflight == 0 {
-			return true
-		}
-	}
-	return false
-}
 func (p *Pool) HasCapacity() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -69,6 +69,7 @@ user-runtime loader：
 
 ## 限制
 
+- Adaptive user-runtime 向 CellHive fork 的动态 Worker 传递显式正整数 `cpuMs`，未设置时不添加默认值。将 `CELLHIVE_WORKERD` 指向 fork 二进制，在仓库 Go 构建标签下运行 `CELLHIVE_TEST_FORK=1 go test ./internal/userruntimepool -run "TestExplicitAdaptiveCPU|TestBlockedChild"`，可验证同步计算、异步等待和故障恢复。
 - **standalone enforcement 边界**：当前 pinned standalone workerd 使用 `NullIsolateLimitEnforcer` 和空的 subrequest enforcement；`WorkerCode.limits.cpuMs/subRequests` 仅被 API 接受，实测 `cpuMs=1` 的 250ms 忙循环与 `subRequests=1` 的五次请求均完成。没有可配置的 per-isolate heap quota；不能把 Cloudflare 托管运行时的限额当作本地保证。
 - **进程级保护**：Helm/Kustomize 的 runtime container resources 与 Compose 的 `cpus/mem_limit` 提供 cgroup CPU 速率和内存总量限制，包含 Go 宿主/supervisor 与 workerd。CPU 配额不会中止同步死循环，内存超限可能 OOMKilled；见 [`deployment.md`](deployment.md) 的容器资源配额。
 - 不支持：Python Workers、Cache API、Browser Rendering、Email Workers、Analytics Engine；Vectorize 与 Hyperdrive 的 CellHive 兼容子集见兼容矩阵；

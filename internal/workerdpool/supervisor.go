@@ -177,8 +177,9 @@ func (s *Supervisor) monitor(p *running) {
 				misses++
 			}
 			if sample, err := ReadProcess(p.h.PID); err == nil {
-				s.Pool.ObserveSlot(sample.RSSBytes + sample.RSSBytes/4)
+				s.Pool.ObserveSlot(p.slot.ID, p.slot.Generation, sample.RSSBytes+sample.RSSBytes/4)
 			}
+			candidate := s.Pool.probeResult(p.slot.ID, p.slot.Generation, misses, w.Failures, time.Now())
 			if misses >= w.Failures {
 				s.mu.Lock()
 				current := s.processes[p.slot.ID] == p
@@ -188,7 +189,9 @@ func (s *Supervisor) monitor(p *running) {
 				s.mu.Unlock()
 				if current {
 					log.Printf("workerd unhealthy slot=%s generation=%d pid=%d probe_error=%v; draining", p.slot.ID, p.slot.Generation, p.h.PID, err)
-					s.Pool.Drain(p.slot.ID, p.slot.Generation)
+					if candidate.Worker != "" {
+						log.Printf("workerd isolation requested slot=%s generation=%d namespace=%q worker=%q version=%d", p.slot.ID, p.slot.Generation, candidate.Namespace, candidate.Worker, candidate.Version)
+					}
 					s.drainUnhealthy(p)
 				}
 				return

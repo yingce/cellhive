@@ -8,9 +8,12 @@ export const ENV_MAX_BYTES = ENV_UPSTREAM_MAX_BYTES - ENV_HEADROOM_BYTES;
 export const CODE_TOO_LARGE = "worker_code_too_large";
 export const ENV_TOO_LARGE = "worker_env_too_large";
 
-export function workerLimits(value) {
+export function workerLimits(value, adaptive = false) {
   if (!value || typeof value !== "object") return undefined;
   const out = {};
+  // Only adaptive user-runtime opts into the fork's native invocation CPU budget.
+  // Do not wrap a large compatibility value through the UInt32 boundary.
+  if (adaptive && Number.isInteger(value.cpuMs) && value.cpuMs > 0) out.cpuMs = Math.min(value.cpuMs, 0xffffffff);
   if (Number.isInteger(value.subrequests) && value.subrequests > 0) out.subRequests = value.subrequests;
   return Object.keys(out).length ? out : undefined;
 }

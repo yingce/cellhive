@@ -791,6 +791,12 @@ stock workerd Tail 事件入站后，cell-agent 保留有界 Tail 事件。`CELL
 
 Tail session 创建仍用管理员鉴权；返回的 WebSocket URL 仅包含 10 分钟有效、按 namespace/worker/session 限定的 HMAC 凭据，不再包含 AdminToken。凭据用共享 `ScopeSecret` 派生独立 issuer key，内含搜索条件，因此任一 cell-agent 均可校验，不依赖创建节点的内存 session 表；过期、错 namespace/worker/session 拒绝。DELETE 是幂等的客户端生命周期结束信号，已签发凭据在到期前不会跨节点即时吊销。Tail 日志 ring 仍在各 cell-agent 本地，跨节点凭据校验不等于全节点日志聚合。
 
+## Adaptive user-runtime 共享进程故障隔离（2026-12-25，本地修订）
+
+- MaxSlots 至少为 3 且预算允许时预热两个共享 workerd。每个进程的内存峰值只参与其存活期间的容量估算。缩容时按 cgroup 实际使用量和预留量判断能否保留已驻留的两个共享进程。首次探测失败后优先选择健康进程，连续失败仍按原阈值排空，已派发请求继续持有原进程，禁止切换后重放。只有共享进程可用时才报告通用就绪。
+- 共享进程在探测失败期间只有同一不可变版本在执行时，在接下来一分钟内优先给该版本分配独立进程，受原有进程数和内存预算约束。多版本混跑或缺少归属时不猜测责任。只影响本机调度，不修改插件、路由或用户配置。
+- Adaptive 模式向动态 Worker 传递已有的正整数 cpuMs。只有支持该能力的 workerd 才会执行限额，未设置时不新增默认值。保护共享进程不能依赖单一租户的 CPU 配置。
+
 ## ADR-213 Worker CPU 参数先兼容、执行限额后置（2026-10-19）
 
 `WorkerLimits.cpuMs`（Wrangler 配置与 Cloudflare 上传元数据使用 `limits.cpu_ms`）在部署时要求正整数，保存在不可变版本并在原生版本环境与 Cloudflare 版本查询中读回。`subrequests` 保持现有执行语义。当前固定的 stock workerd 未执行逐调用 CPU 限额：`cpuMs` 不传给 workerd，不产生 `exceededCpu` 保证；后续验证可强制的 workerd 能力时再单独验收。配置接受不代表限额生效，兼容矩阵必须显式标为 Partial。

@@ -131,3 +131,13 @@ test("worker limits translate positive subrequest values", () => {
   assert.equal(budget.workerLimits({ subrequests: 0 }), undefined);
   assert.equal(budget.workerLimits({ subrequests: "7" }), undefined);
 });
+
+test("only adaptive workers forward an explicit positive CPU limit", () => {
+  const limits = { cpuMs: 6000, subrequests: 42 };
+  assert.deepEqual(budget.workerLimits(limits), { subRequests: 42 });
+  assert.deepEqual(budget.workerLimits(limits, true), { cpuMs: 6000, subRequests: 42 });
+  for (const cpuMs of [undefined, null, 0, -1, 0.5, "100", Infinity]) {
+    assert.equal(budget.workerLimits({ cpuMs }, true), undefined);
+  }
+  assert.equal(budget.workerLimits({ cpuMs: 2 ** 32 + 1 }, true).cpuMs, 0xffffffff);
+});

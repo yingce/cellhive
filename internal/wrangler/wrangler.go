@@ -167,8 +167,8 @@ func Load(path, envName string) (*Deploy, error) {
 }
 
 // mapLimits accepts Wrangler's cpu_ms spelling and the native cpuMs spelling.
-// CpuMs is metadata only until the production workerd supports an invocation
-// CPU watchdog; it must not be forwarded as an enforced runtime limit yet.
+// Adaptive user-runtime forwards this value to the CellHive fork. Other
+// runtimes can preserve the metadata without enforcing a CPU budget.
 func (d *Deploy) mapLimits(m map[string]any) error {
 	v, ok := m["limits"]
 	if !ok {
